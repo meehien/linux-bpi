@@ -269,8 +269,8 @@ int mtk_wed_mcu_msg_update(struct mtk_wed_device *dev, int id, void *data,
 }
 
 static int
-mtk_wed_get_memory_region(struct mtk_wed_hw *hw, const char *name,
-			  struct mtk_wed_wo_memory_region *region)
+mtk_wed_get_reserved_memory_region(struct mtk_wed_hw *hw, const char *name,
+				   struct mtk_wed_wo_memory_region *region)
 {
 	const char *fallback_phandle = mtk_wed_region_fallback_phandle(name);
 	struct resource res;
@@ -352,7 +352,8 @@ mtk_wed_mcu_load_firmware(struct mtk_wed_wo *wo)
 
 	/* load firmware region metadata */
 	for (i = 0; i < ARRAY_SIZE(mem_region); i++) {
-		ret = mtk_wed_get_memory_region(wo->hw, mem_region[i].name, &mem_region[i]);
+		ret = mtk_wed_get_reserved_memory_region(wo->hw, mem_region[i].name,
+							 &mem_region[i]);
 		if (ret)
 			return ret;
 	}
