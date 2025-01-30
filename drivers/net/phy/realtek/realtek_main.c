@@ -171,6 +171,9 @@
 #define RTL822X_VND2_TO_C22_REG(reg)		(((reg) - 0xa400) / 2)
 #define RTL822X_VND2_C22_REG(reg)		(0xa400 + 2 * (reg))
 
+#define RTL8221B_PHYCR1				0xa430
+#define RTL8221B_PHYCR1_PHYAD_0_EN		BIT(13)
+
 #define RTL8221B_VND2_INER			0xa4d2
 #define RTL8221B_VND2_INER_LINK_STATUS		BIT(4)
 
@@ -2093,7 +2096,19 @@ static int rtl822x_set_serdes_option_mode(struct phy_device *phydev, bool gen1)
 	if (ret < 0)
 		return ret;
 
-	return phy_write_mmd(phydev, MDIO_MMD_VEND1, 0x6f11, 0x8020);
+	ret = phy_write_mmd(phydev, MDIO_MMD_VEND1, 0x6f11, 0x8020);
+	if (ret < 0)
+		return ret;
+
+	/* The controller in some SFP modules uses MDIO address 0 to access the
+	 * PHY. Leave the MDIO broadcast configuration bit alone for SFP
+	 * modules, as it won't cause any issues there anyways.
+	 */
+	if (phydev->is_on_sfp_module)
+		return 0;
+
+	return phy_clear_bits_mmd(phydev, MDIO_MMD_VEND2, RTL8221B_PHYCR1,
+				  RTL8221B_PHYCR1_PHYAD_0_EN);
 }
 
 static int rtl822x_config_init(struct phy_device *phydev)
