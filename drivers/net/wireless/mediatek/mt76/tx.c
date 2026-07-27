@@ -851,7 +851,8 @@ mt76_txq_schedule_pending_wcid(struct mt76_phy *phy, struct mt76_wcid *wcid,
 				qid = MT_TXQ_PSD;
 			else if (mt76_tx_disconnect_bufferable(dev, wcid, skb))
 				qid = mt76_tx_disconnect_qid(wcid, skb);
-			else if (ieee80211_is_deauth(hdr->frame_control))
+			else if (ieee80211_is_deauth(hdr->frame_control) ||
+				 ieee80211_is_disassoc(hdr->frame_control))
 				qid = MT_TXQ_PSD;
 		}
 
