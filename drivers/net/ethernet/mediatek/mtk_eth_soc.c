@@ -1870,7 +1870,7 @@ static int mtk_tx_map(struct sk_buff *skb, struct net_device *dev,
 	txq = netdev_get_tx_queue(dev, queue);
 	itxd = ring->next_free;
 	itxd_pdma = qdma_to_pdma(ring, itxd);
-	if (itxd == ring->last_free)
+	if (itxd == READ_ONCE(ring->last_free))
 		return -ENOMEM;
 
 	itx_buf = mtk_desc_to_tx_buf(ring, itxd, soc->tx.desc_size);
@@ -1904,7 +1904,7 @@ static int mtk_tx_map(struct sk_buff *skb, struct net_device *dev,
 			    (i & 0x1)) {
 				txd = mtk_qdma_phys_to_virt(ring, txd->txd2);
 				txd_pdma = qdma_to_pdma(ring, txd);
-				if (txd == ring->last_free)
+				if (txd == READ_ONCE(ring->last_free))
 					goto err_dma;
 
 				n_desc++;
@@ -2092,6 +2092,12 @@ static netdev_tx_t mtk_start_xmit(struct sk_buff *skb, struct net_device *dev)
 		return NETDEV_TX_BUSY;
 	}
 
+	/* Pairs with the smp_wmb() in the completion path: a free_count
+	 * read that already reflects a reclaim must not be combined with a
+	 * stale ring->last_free when the descriptors are laid down below.
+	 */
+	smp_rmb();
+
 	/* TSO: fill MSS info in tcp checksum field */
 	if (skb_is_gso(skb)) {
 		if (skb_cow_head(skb, 0)) {
@@ -2260,10 +2266,13 @@ static int mtk_xdp_submit_frame(struct mtk_eth *eth, struct xdp_frame *xdpf,
 	if (unlikely(atomic_read(&ring->free_count) <= 1 + nr_frags))
 		return -EBUSY;
 
+	/* As in mtk_start_xmit(). The lock lets the read above sink below it. */
+	smp_rmb();
+
 	spin_lock(&eth->page_lock);
 
 	txd = ring->next_free;
-	if (txd == ring->last_free) {
+	if (txd == READ_ONCE(ring->last_free)) {
 		spin_unlock(&eth->page_lock);
 		return -ENOMEM;
 	}
@@ -2284,7 +2293,7 @@ static int mtk_xdp_submit_frame(struct mtk_eth *eth, struct xdp_frame *xdpf,
 
 		if (MTK_HAS_CAPS(soc->caps, MTK_QDMA) || (index & 0x1)) {
 			txd = mtk_qdma_phys_to_virt(ring, txd->txd2);
-			if (txd == ring->last_free)
+			if (txd == READ_ONCE(ring->last_free))
 				goto unmap;
 
 			tx_buf = mtk_desc_to_tx_buf(ring, txd,
@@ -2742,7 +2751,7 @@ static int mtk_poll_tx_qdma(struct mtk_eth *eth, int budget,
 	struct mtk_tx_dma *desc;
 	u32 cpu, dma;
 
-	cpu = ring->last_free_ptr;
+	cpu = READ_ONCE(ring->last_free_ptr);
 	dma = mtk_r32(eth, reg_map->qdma.drx_ptr);
 
 	desc = mtk_qdma_phys_to_virt(ring, cpu);
@@ -2769,14 +2778,21 @@ static int mtk_poll_tx_qdma(struct mtk_eth *eth, int budget,
 		}
 		mtk_tx_unmap(eth, tx_buf, &bq, true);
 
-		ring->last_free = desc;
+		WRITE_ONCE(ring->last_free, desc);
+		/* Publish the reclaimed descriptor before the higher
+		 * free_count the producer keys its overflow check on, so a
+		 * producer that observes the new count cannot still be
+		 * looking at a stale last_free.  Pairs with the smp_rmb()
+		 * in mtk_start_xmit().
+		 */
+		smp_wmb();
 		atomic_inc(&ring->free_count);
 
 		cpu = next_cpu;
 	}
 	xdp_flush_frame_bulk(&bq);
 
-	ring->last_free_ptr = cpu;
+	WRITE_ONCE(ring->last_free_ptr, cpu);
 	mtk_w32(eth, cpu, reg_map->qdma.crx_ptr);
 
 	return budget;
@@ -2808,7 +2824,11 @@ static int mtk_poll_tx_pdma(struct mtk_eth *eth, int budget,
 		mtk_tx_unmap(eth, tx_buf, &bq, true);
 
 		desc = ring->dma + cpu * eth->soc->tx.desc_size;
-		ring->last_free = desc;
+		WRITE_ONCE(ring->last_free, desc);
+		/* Publish the reclaimed descriptor before the free_count
+		 * increment; pairs with the smp_rmb() in mtk_start_xmit().
+		 */
+		smp_wmb();
 		atomic_inc(&ring->free_count);
 
 		cpu = NEXT_DESP_IDX(cpu, ring->dma_size);
