@@ -4902,6 +4902,7 @@ static void phylink_del_sfp_mod_port(struct phylink *pl)
 
 static int phylink_sfp_module_start(void *upstream)
 {
+	const struct sfp_module_caps *caps;
 	struct phylink *pl = upstream;
 	int ret;
 
@@ -4920,6 +4921,14 @@ static int phylink_sfp_module_start(void *upstream)
 	 */
 	if (!pl->sfp_may_have_phy)
 		return 0;
+
+	/* A PHY that attached after an earlier start cleared the interfaces of
+	 * the module. This start is without the PHY again, so take them back.
+	 */
+	caps = sfp_get_module_caps(pl->sfp_bus);
+	mutex_lock(&pl->state_mutex);
+	phy_interface_copy(pl->sfp_module_interfaces, caps->interfaces);
+	mutex_unlock(&pl->state_mutex);
 
 	ret = phylink_sfp_config_optical(pl);
 	if (ret)
@@ -4976,6 +4985,7 @@ static void phylink_sfp_link_up(void *upstream)
 static int phylink_sfp_connect_phy(void *upstream, struct phy_device *phy)
 {
 	struct phylink *pl = upstream;
+	int ret;
 
 	if (!phy->drv) {
 		phylink_err(pl, "PHY %s (id 0x%.8lx) has no driver loaded\n",
@@ -5000,7 +5010,16 @@ static int phylink_sfp_connect_phy(void *upstream, struct phy_device *phy)
 	phy_set_upstream_port(phy, pl->sfp_cage_port);
 
 	/* Do the initial configuration */
-	return phylink_sfp_config_phy(pl, phy);
+	ret = phylink_sfp_config_phy(pl, phy);
+	if (ret)
+		return ret;
+
+	/* The PHY brings its own port. If the module was started before the
+	 * PHY was found, drop the port that stood for the module.
+	 */
+	phylink_del_sfp_mod_port(pl);
+
+	return 0;
 }
 
 static void phylink_sfp_disconnect_phy(void *upstream,
