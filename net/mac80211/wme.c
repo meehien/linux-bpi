@@ -145,7 +145,8 @@ u16 ieee80211_select_queue_80211(struct ieee80211_sub_if_data *sdata,
 }
 
 u16 ieee80211_select_queue(struct ieee80211_sub_if_data *sdata,
-			   struct sta_info *sta, struct sk_buff *skb)
+			   struct sta_info *sta, struct sk_buff *skb,
+			   u32 *ctrl_flags)
 {
 	const struct ethhdr *eth = (void *)skb->data;
 	struct mac80211_qos_map *qos_map;
@@ -173,6 +174,13 @@ u16 ieee80211_select_queue(struct ieee80211_sub_if_data *sdata,
 		skb->priority = 7;
 		goto downgrade;
 	}
+
+	/* A stream priority overrides the received one of a forwarded frame */
+	if (sta &&
+	    (sdata->vif.type == NL80211_IFTYPE_AP ||
+	     sdata->vif.type == NL80211_IFTYPE_AP_VLAN) &&
+	    ieee80211_flow_classify(sta, skb))
+		goto downgrade;
 
 	/* use the data classifier to determine what 802.1d tag the
 	 * data frame has */
