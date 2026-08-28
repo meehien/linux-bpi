@@ -1645,7 +1645,9 @@ ieee80211_tx_info_clear_status(struct ieee80211_tx_info *info)
  *	in &struct ieee80211_rx_status.  Note that if this value isn't
  *	known the frame shouldn't be reported.
  * @RX_FLAG_8023: the frame has an 802.3 header (decap offload performed by
- *	hardware or driver)
+ *	hardware or driver). With %NL80211_EXT_FEATURE_MSCS, the driver sets
+ *	skb->priority to the TID of a QoS Data frame and sets
+ *	&ieee80211_rx_status.no_flow_learn where it applies.
  * @RX_FLAG_RADIOTAP_VHT: VHT radiotap data is present
  */
 enum mac80211_rx_flags {
@@ -1774,6 +1776,10 @@ enum mac80211_rx_encoding {
  *	is set only when connection is MLO.
  * @link_id: id of the link used to receive the packet. This is used along with
  *	@link_valid.
+ * @no_flow_learn: MSCS learns no flow from this frame: a non-QoS Data frame,
+ *	a frame of a traffic stream or a No Ack frame. A driver that classifies
+ *	the user priority of a frame itself (for example of an %RX_FLAG_8023
+ *	frame) sets it, since mac80211 sees no 802.11 header then.
  */
 struct ieee80211_rx_status {
 	u64 mactime;
@@ -1813,7 +1819,7 @@ struct ieee80211_rx_status {
 	u8 chains;
 	s8 chain_signal[IEEE80211_MAX_CHAINS];
 	u8 zero_length_psdu_type;
-	u8 link_valid:1, link_id:4;
+	u8 link_valid:1, link_id:4, no_flow_learn:1;
 };
 
 static_assert(sizeof(struct ieee80211_rx_status) <= sizeof_field(struct sk_buff, cb));

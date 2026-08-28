@@ -994,6 +994,10 @@ static void ieee80211_parse_qos(struct ieee80211_rx_data *rx)
 		tid = *qc & IEEE80211_QOS_CTL_TID_MASK;
 		if (*qc & IEEE80211_QOS_CTL_A_MSDU_PRESENT)
 			status->rx_flags |= IEEE80211_RX_AMSDU;
+		if (tid >= IEEE80211_NUM_UPS ||
+		    (*qc & IEEE80211_QOS_CTL_ACK_POLICY_MASK) ==
+		    IEEE80211_QOS_CTL_ACK_POLICY_NOACK)
+			status->rx_flags |= IEEE80211_RX_NO_FLOW_LEARN;
 
 		seqno_idx = tid;
 		security_idx = tid;
@@ -1014,6 +1018,7 @@ static void ieee80211_parse_qos(struct ieee80211_rx_data *rx)
 		if (ieee80211_is_mgmt(hdr->frame_control))
 			security_idx = IEEE80211_NUM_TIDS;
 		tid = 0;
+		status->rx_flags |= IEEE80211_RX_NO_FLOW_LEARN;
 	}
 
 	rx->seqno_idx = seqno_idx;
@@ -2821,6 +2826,9 @@ ieee80211_deliver_skb(struct ieee80211_rx_data *rx)
 		u64_stats_update_end(&rx->link_sta->rx_stats.syncp);
 	}
 
+	if (rx->sta)
+		ieee80211_flow_learn(rx);
+
 	if ((sdata->vif.type == NL80211_IFTYPE_AP ||
 	     sdata->vif.type == NL80211_IFTYPE_AP_VLAN) &&
 	    !(sdata->flags & IEEE80211_SDATA_DONT_BRIDGE_PACKETS) &&
@@ -3157,6 +3165,8 @@ __ieee80211_rx_h_amsdu(struct ieee80211_rx_data *rx, u8 data_offset)
 	struct sk_buff_head frame_list;
 	struct ethhdr ethhdr;
 	const u8 *check_da = ethhdr.h_dest, *check_sa = ethhdr.h_source;
+	u8 no_learn = IEEE80211_SKB_RXCB(skb)->rx_flags &
+		      IEEE80211_RX_NO_FLOW_LEARN;
 
 	if (unlikely(ieee80211_has_a4(hdr->frame_control))) {
 		check_da = NULL;
@@ -3215,6 +3225,7 @@ __ieee80211_rx_h_amsdu(struct ieee80211_rx_data *rx, u8 data_offset)
 
 	while (!skb_queue_empty(&frame_list)) {
 		rx->skb = __skb_dequeue(&frame_list);
+		IEEE80211_SKB_RXCB(rx->skb)->rx_flags |= no_learn;
 
 		switch (ieee80211_rx_mesh_data(rx->sdata, rx->sta, rx->skb)) {
 		case RX_QUEUED:
@@ -5000,6 +5011,10 @@ static void ieee80211_rx_8023(struct ieee80211_rx_data *rx,
 	u64_stats_inc(&stats->msdu[rx->seqno_idx]);
 	u64_stats_add(&stats->bytes, orig_len);
 	u64_stats_update_end(&stats->syncp);
+
+	if (status->no_flow_learn)
+		status->rx_flags |= IEEE80211_RX_NO_FLOW_LEARN;
+	ieee80211_flow_learn(rx);
 
 	if (fast_rx->internal_forward) {
 		struct sk_buff *xmit_skb = NULL;
