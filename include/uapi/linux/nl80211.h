@@ -7368,6 +7368,10 @@ enum nl80211_feature_flags {
  *	Key Caching.
  * @NL80211_EXT_FEATURE_UPDATE_BEACON: Driver supports
  *	%NL80211_CMD_UPDATE_BEACON.
+ * @NL80211_EXT_FEATURE_SCS: Driver supports the stream classification
+ *	service, configured with %NL80211_CMD_SET_SCS.
+ * @NL80211_EXT_FEATURE_MSCS: Driver supports the mirrored stream
+ *	classification service, configured with %NL80211_CMD_SET_MSCS.
  * @NL80211_EXT_FEATURE_BEACON_CRIT_UPDATE: The driver clears the Critical
  *	Update flag (IEEE 802.11be-2024, 9.4.1.4) in the Beacon frames of an
  *	AP link after the next DTIM Beacon frame (35.3.10), and reports it with
@@ -7478,6 +7482,8 @@ enum nl80211_ext_feature_index {
 	NL80211_EXT_FEATURE_PROBE_AP,
 	NL80211_EXT_FEATURE_FAST_ROAM_OFFLOAD,
 	NL80211_EXT_FEATURE_UPDATE_BEACON,
+	NL80211_EXT_FEATURE_SCS,
+	NL80211_EXT_FEATURE_MSCS,
 	NL80211_EXT_FEATURE_BEACON_CRIT_UPDATE,
 	NL80211_EXT_FEATURE_AP_ADV_TTLM,
 
