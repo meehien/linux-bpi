@@ -322,11 +322,74 @@ static void ieee80211_flow_gc_work(struct wiphy *wiphy, struct wiphy_work *work)
 		wiphy_delayed_work_queue(wiphy, &ap->flow_gc_work, 1);
 }
 
+static void ieee80211_flow_entry_flush(struct ieee80211_sub_if_data *sdata,
+				       struct sta_info *sta,
+				       struct ieee80211_mscs_sta *mscs,
+				       struct ieee80211_flow_entry *entry)
+{
+	struct ieee80211_flow_match match = {
+		.key = &entry->hkey.key,
+		.fields = mscs->layout,
+	};
+
+	drv_flow_offload_flush(sdata->local, sta->sdata, sta, &match);
+}
+
+/*
+ * Entries are freed only under the wiphy lock, so @entry stays valid outside
+ * the spinlock. Each flag that is set queues the work again, so one pass is
+ * enough.
+ */
+static void ieee80211_flow_flush_sta(struct ieee80211_sub_if_data *sdata,
+				     struct sta_info *sta)
+{
+	struct ieee80211_flow_entry *entry;
+	struct ieee80211_mscs_sta *mscs;
+
+	mscs = wiphy_dereference(sdata->local->hw.wiphy, sta->mscs);
+	if (!mscs)
+		return;
+
+	spin_lock_bh(&mscs->lock);
+	list_for_each_entry(entry, &mscs->entries, list) {
+		if (!READ_ONCE(entry->flush))
+			continue;
+
+		WRITE_ONCE(entry->flush, false);
+		spin_unlock_bh(&mscs->lock);
+
+		ieee80211_flow_entry_flush(sdata, sta, mscs, entry);
+
+		spin_lock_bh(&mscs->lock);
+	}
+	spin_unlock_bh(&mscs->lock);
+}
+
+static void ieee80211_flow_flush_work(struct wiphy *wiphy,
+				      struct wiphy_work *work)
+{
+	struct ieee80211_sub_if_data *sdata;
+	struct ieee80211_if_ap *ap;
+	struct sta_info *sta;
+
+	ap = container_of(work, struct ieee80211_if_ap, flow_flush_work);
+	sdata = container_of(ap, struct ieee80211_sub_if_data, u.ap);
+
+	list_for_each_entry(sta, &sdata->local->sta_list, list) {
+		if (sta->sdata->bss != ap)
+			continue;
+
+		ieee80211_flow_flush_sta(sdata, sta);
+	}
+}
+
 int ieee80211_flow_tbl_init(struct ieee80211_sub_if_data *sdata)
 {
 	wiphy_delayed_work_init(&sdata->u.ap.flow_gc_work,
 				ieee80211_flow_gc_work);
 	sdata->u.ap.flow_gc_last = jiffies - IEEE80211_MSCS_GC_INTERVAL;
+	wiphy_work_init(&sdata->u.ap.flow_flush_work,
+			ieee80211_flow_flush_work);
 
 	return rhashtable_init(&sdata->u.ap.flow_tbl, &flow_rht_params);
 }
@@ -342,8 +405,17 @@ void ieee80211_flow_tbl_destroy(struct ieee80211_sub_if_data *sdata)
 {
 	wiphy_delayed_work_cancel(sdata->local->hw.wiphy,
 				  &sdata->u.ap.flow_gc_work);
+	wiphy_work_cancel(sdata->local->hw.wiphy, &sdata->u.ap.flow_flush_work);
 	rhashtable_free_and_destroy(&sdata->u.ap.flow_tbl,
 				    ieee80211_flow_tbl_free, NULL);
+}
+
+static void ieee80211_flow_flush_schedule(struct ieee80211_sub_if_data *sdata)
+{
+	struct ieee80211_local *local = sdata->local;
+
+	if (local->ops->flow_offload_flush)
+		wiphy_work_queue(local->hw.wiphy, &sdata->bss->flow_flush_work);
 }
 
 static void ieee80211_flow_insert(struct ieee80211_sub_if_data *sdata,
@@ -351,6 +423,7 @@ static void ieee80211_flow_insert(struct ieee80211_sub_if_data *sdata,
 				  const struct ieee80211_flow_hkey *hkey, u8 up)
 {
 	struct ieee80211_flow_entry *entry, *other;
+	bool flush = false;
 	bool first;
 
 	/* Avoid an allocation per frame for a full MSCS */
@@ -365,6 +438,8 @@ static void ieee80211_flow_insert(struct ieee80211_sub_if_data *sdata,
 	entry->hkey.key = hkey->key;
 	entry->up = up;
 	entry->last_update = jiffies;
+	/* The hardware entries of this flow were bound without this priority */
+	entry->flush = true;
 
 	spin_lock_bh(&mscs->lock);
 
@@ -381,8 +456,11 @@ static void ieee80211_flow_insert(struct ieee80211_sub_if_data *sdata,
 	if (other) {
 		/* Concurrent insert of the same key, the last writer wins */
 		if (!IS_ERR(other)) {
+			flush = READ_ONCE(other->up) != up;
 			WRITE_ONCE(other->up, up);
 			WRITE_ONCE(other->last_update, jiffies);
+			if (flush)
+				WRITE_ONCE(other->flush, true);
 		}
 
 		goto drop;
@@ -401,11 +479,16 @@ static void ieee80211_flow_insert(struct ieee80211_sub_if_data *sdata,
 					 &sdata->bss->flow_gc_work, 1);
 	}
 
+	ieee80211_flow_flush_schedule(sdata);
+
 	return;
 
 drop:
 	spin_unlock_bh(&mscs->lock);
 	kfree(entry);
+
+	if (flush)
+		ieee80211_flow_flush_schedule(sdata);
 }
 
 /**
@@ -453,13 +536,18 @@ void ieee80211_flow_learn(struct ieee80211_rx_data *rx)
 
 	entry = rhashtable_lookup(&sdata->bss->flow_tbl, &hkey,
 				  flow_rht_params);
-	if (entry) {
-		WRITE_ONCE(entry->up, up);
-		WRITE_ONCE(entry->last_update, jiffies);
+	if (!entry) {
+		ieee80211_flow_insert(sdata, mscs, &hkey, up);
 		return;
 	}
 
-	ieee80211_flow_insert(sdata, mscs, &hkey, up);
+	WRITE_ONCE(entry->last_update, jiffies);
+	if (READ_ONCE(entry->up) == up)
+		return;
+
+	WRITE_ONCE(entry->up, up);
+	WRITE_ONCE(entry->flush, true);
+	wiphy_work_queue(sdata->local->hw.wiphy, &sdata->bss->flow_flush_work);
 }
 
 int ieee80211_set_scs(struct wiphy *wiphy, struct net_device *dev,
@@ -555,6 +643,8 @@ int ieee80211_set_scs(struct wiphy *wiphy, struct net_device *dev,
 	if (old)
 		kvfree_rcu(old, rcu_head);
 
+	drv_flow_offload_flush(sdata->local, sdata, sta, NULL);
+
 	return 0;
 
 free:
@@ -614,6 +704,8 @@ int ieee80211_set_mscs(struct wiphy *wiphy, struct net_device *dev,
 
 		kfree_rcu(old, rcu_head);
 	}
+
+	drv_flow_offload_flush(sdata->local, sdata, sta, NULL);
 
 	return 0;
 }

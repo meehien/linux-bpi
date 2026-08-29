@@ -361,6 +361,7 @@ struct ieee80211_if_ap {
 	struct wiphy_delayed_work flow_gc_work;
 	unsigned long flow_gc_last;
 	atomic_t flow_gc_kick;
+	struct wiphy_work flow_flush_work;
 };
 
 struct ieee80211_if_vlan {
