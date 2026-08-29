@@ -9,7 +9,10 @@
 #include <linux/unaligned.h>
 #include <linux/if_ether.h>
 #include <linux/if_vlan.h>
+#include <linux/if_pppox.h>
+#include <linux/ppp_defs.h>
 
+#include <net/cfg80211.h>
 #include <net/dst_metadata.h>
 #include <net/dsa.h>
 #include <net/ipv6.h>
@@ -19,6 +22,7 @@
 #include <linux/jhash.h>
 #include <linux/soc/mediatek/mtk_tops.h>
 #include <net/dsa.h>
+#include "mtk_wed.h"
 #include "mtk_ppe.h"
 #include "mtk_ppe_regs.h"
 
@@ -480,6 +484,192 @@ int mtk_foe_entry_set_wdma(struct mtk_eth *eth, struct mtk_foe_entry *entry,
 	return 0;
 }
 
+/*
+ * Only report the fields that the entry matches on, since the answer has to
+ * hold for every packet that hits it. This excludes the DSCP and the ports of
+ * 3-tuple entries. An entry with @rx set carries the frames of a station, so
+ * its tuple is taken before NAT, as the station sent it.
+ */
+static void
+mtk_foe_entry_get_flow(struct mtk_eth *eth, struct mtk_foe_entry *entry,
+		       bool rx, struct cfg80211_flow_info *info)
+{
+	int type = mtk_get_ib1_pkt_type(eth, entry->ib1);
+	struct mtk_foe_mac_info *l2;
+	struct mtk_ipv4_tuple *t;
+	int i;
+
+	memset(info, 0, sizeof(*info));
+	info->key.proto = entry->ib1 & MTK_FOE_IB1_UDP ? IPPROTO_UDP
+						       : IPPROTO_TCP;
+
+	l2 = mtk_foe_entry_l2(eth, entry);
+	put_unaligned_be32(l2->dest_mac_hi, info->key.da);
+	put_unaligned_be16(l2->dest_mac_lo, info->key.da + 4);
+	put_unaligned_be32(l2->src_mac_hi, info->key.sa);
+	put_unaligned_be16(l2->src_mac_lo, info->key.sa + 4);
+	info->present = BIT(CFG80211_FLOW_F_ETH_DA) |
+			BIT(CFG80211_FLOW_F_ETH_SA);
+
+	switch (type) {
+	case MTK_PPE_PKT_TYPE_IPV4_HNAPT:
+	case MTK_PPE_PKT_TYPE_IPV4_ROUTE:
+		if (type == MTK_PPE_PKT_TYPE_IPV4_HNAPT && !rx)
+			t = &entry->ipv4.new;
+		else
+			t = &entry->ipv4.orig;
+		info->key.eth_type = htons(ETH_P_IP);
+		info->key.ip_version = 4;
+		info->key.src.s6_addr32[0] = cpu_to_be32(t->src_ip);
+		info->key.dst.s6_addr32[0] = cpu_to_be32(t->dest_ip);
+
+		if (type == MTK_PPE_PKT_TYPE_IPV4_ROUTE) {
+			info->key.proto = t->protocol;
+			break;
+		}
+
+		info->key.src_port = cpu_to_be16(t->src_port);
+		info->key.dst_port = cpu_to_be16(t->dest_port);
+		info->present |= BIT(CFG80211_FLOW_F_SRC_PORT) |
+				 BIT(CFG80211_FLOW_F_DST_PORT);
+		break;
+	case MTK_PPE_PKT_TYPE_IPV6_ROUTE_3T:
+	case MTK_PPE_PKT_TYPE_IPV6_ROUTE_5T:
+		info->key.eth_type = htons(ETH_P_IPV6);
+		info->key.ip_version = 6;
+		for (i = 0; i < 4; i++) {
+			info->key.src.s6_addr32[i] =
+				cpu_to_be32(entry->ipv6.src_ip[i]);
+			info->key.dst.s6_addr32[i] =
+				cpu_to_be32(entry->ipv6.dest_ip[i]);
+		}
+
+		if (type == MTK_PPE_PKT_TYPE_IPV6_ROUTE_3T) {
+			info->key.proto = entry->ipv6.protocol;
+			break;
+		}
+
+		info->key.src_port = cpu_to_be16(entry->ipv6.src_port);
+		info->key.dst_port = cpu_to_be16(entry->ipv6.dest_port);
+		info->present |= BIT(CFG80211_FLOW_F_SRC_PORT) |
+				 BIT(CFG80211_FLOW_F_DST_PORT);
+		break;
+	default:
+		info->key.proto = 0;
+		return;
+	}
+
+	info->present |= BIT(CFG80211_FLOW_F_ETH_TYPE) |
+			 BIT(CFG80211_FLOW_F_IP_VERSION) |
+			 BIT(CFG80211_FLOW_F_IP_SRC) |
+			 BIT(CFG80211_FLOW_F_IP_DST) |
+			 BIT(CFG80211_FLOW_F_PROTO);
+}
+
+static void
+mtk_foe_entry_set_tid(struct mtk_eth *eth, struct mtk_foe_entry *entry, u8 tid)
+{
+	struct mtk_foe_mac_info *l2 = mtk_foe_entry_l2(eth, entry);
+
+	l2->amsdu &= ~MTK_FOE_WINFO_AMSDU_TID;
+	l2->amsdu |= FIELD_PREP(MTK_FOE_WINFO_AMSDU_TID, tid);
+}
+
+/* The DSCP of the packet that binds an entry, for the QoS map fallback */
+static int mtk_ppe_skb_dscp(struct sk_buff *skb)
+{
+	int off = skb_mac_header(skb) - skb->data + 2 * ETH_ALEN;
+	__be16 proto = skb->protocol;
+	u8 buf[2], *p;
+
+	if (proto == htons(ETH_P_XDSA)) {
+#if IS_ENABLED(CONFIG_NET_DSA)
+		if (!netdev_uses_dsa(skb->dev))
+			return -1;
+
+		switch (skb->dev->dsa_ptr->tag_ops->proto) {
+		case DSA_TAG_PROTO_MTK:
+			if (!skb_metadata_dst(skb))
+				off += 4;
+			break;
+		case DSA_TAG_PROTO_MXL862_8021Q:
+			off += 4;
+			break;
+		default:
+			return -1;
+		}
+#else
+		return -1;
+#endif
+
+		p = skb_header_pointer(skb, off, 2, buf);
+		if (!p)
+			return -1;
+
+		proto = get_unaligned((__be16 *)p);
+	}
+
+	while (eth_type_vlan(proto)) {
+		p = skb_header_pointer(skb, off + 4, 2, buf);
+		if (!p)
+			return -1;
+
+		proto = get_unaligned((__be16 *)p);
+		off += 4;
+	}
+
+	if (proto == htons(ETH_P_PPP_SES)) {
+		p = skb_header_pointer(skb, off + PPPOE_SES_HLEN, 2, buf);
+		if (!p)
+			return -1;
+
+		switch (get_unaligned((__be16 *)p)) {
+		case htons(PPP_IP):
+			proto = htons(ETH_P_IP);
+			break;
+		case htons(PPP_IPV6):
+			proto = htons(ETH_P_IPV6);
+			break;
+		default:
+			return -1;
+		}
+		off += PPPOE_SES_HLEN;
+	}
+
+	p = skb_header_pointer(skb, off + 2, 2, buf);
+	if (!p)
+		return -1;
+
+	switch (proto) {
+	case htons(ETH_P_IP):
+		return p[1] >> 2;
+	case htons(ETH_P_IPV6):
+		return ((p[0] & 0xf) << 2) | (p[1] >> 6);
+	default:
+		return -1;
+	}
+}
+
+static bool
+mtk_foe_entry_set_prio(struct mtk_ppe *ppe, struct mtk_flow_entry *base,
+		       struct mtk_foe_entry *foe, int dscp)
+{
+	struct cfg80211_flow_info info;
+	u8 tid = 0;
+
+	/* Only netsys v3 can store the answer */
+	if (base->wed_index < 0 || !mtk_is_netsys_v3_or_greater(ppe->eth))
+		return true;
+
+	mtk_foe_entry_get_flow(ppe->eth, foe, false, &info);
+	if (mtk_wed_flow_prio(base->wed_index, base->wcid, &info, dscp, &tid))
+		return false;
+
+	mtk_foe_entry_set_tid(ppe->eth, foe, tid);
+
+	return true;
+}
+
 int mtk_foe_entry_set_queue(struct mtk_eth *eth, struct mtk_foe_entry *entry,
 			    unsigned int queue)
 {
@@ -527,6 +717,22 @@ mtk_flow_entry_match(struct mtk_eth *eth, struct mtk_flow_entry *entry,
 }
 
 static void
+__mtk_foe_entry_unbind(struct mtk_ppe *ppe, struct mtk_flow_entry *entry)
+{
+	struct mtk_foe_entry *hwe;
+
+	if (entry->hash == 0xffff)
+		return;
+
+	hwe = mtk_foe_get_entry(ppe, entry->hash);
+	hwe->ib1 &= ~MTK_FOE_IB1_STATE;
+	hwe->ib1 |= FIELD_PREP(MTK_FOE_IB1_STATE, MTK_FOE_STATE_INVALID);
+	dma_wmb();
+	mtk_ppe_cache_clear(ppe);
+	entry->hash = 0xffff;
+}
+
+static void
 __mtk_foe_entry_clear(struct mtk_ppe *ppe, struct mtk_flow_entry *entry,
 		      bool set_state)
 {
@@ -541,14 +747,8 @@ __mtk_foe_entry_clear(struct mtk_ppe *ppe, struct mtk_flow_entry *entry,
 		return;
 	}
 
-	if (entry->hash != 0xffff && set_state) {
-		struct mtk_foe_entry *hwe = mtk_foe_get_entry(ppe, entry->hash);
-
-		hwe->ib1 &= ~MTK_FOE_IB1_STATE;
-		hwe->ib1 |= FIELD_PREP(MTK_FOE_IB1_STATE, MTK_FOE_STATE_INVALID);
-		dma_wmb();
-		mtk_ppe_cache_clear(ppe);
-	}
+	if (set_state)
+		__mtk_foe_entry_unbind(ppe, entry);
 	entry->hash = 0xffff;
 
 	if (entry->type != MTK_FLOW_TYPE_L2_SUBFLOW)
@@ -557,6 +757,66 @@ __mtk_foe_entry_clear(struct mtk_ppe *ppe, struct mtk_flow_entry *entry,
 	hlist_del_init(&entry->l2_list);
 	hlist_del_init(&entry->list);
 	kfree(entry);
+}
+
+static bool
+mtk_foe_entry_flow_match(struct mtk_ppe *ppe, struct mtk_foe_entry *foe,
+			 bool rx, bool bridged,
+			 const struct mtk_flow_match *match)
+{
+	struct cfg80211_flow_info info;
+
+	if (!match->fn)
+		return true;
+
+	mtk_foe_entry_get_flow(ppe->eth, foe, rx, &info);
+
+	/* A routed entry holds the MAC addresses of the next hop */
+	if (rx && !bridged)
+		info.present &= ~(BIT(CFG80211_FLOW_F_ETH_SA) |
+				  BIT(CFG80211_FLOW_F_ETH_DA));
+
+	return match->fn(&info, rx, match->arg);
+}
+
+/* The hardware can reuse the entry of a bound subflow for another flow */
+static bool
+mtk_foe_subflow_match(struct mtk_ppe *ppe, struct mtk_flow_entry *subflow,
+		      bool rx, const struct mtk_flow_match *match)
+{
+	struct mtk_foe_entry *hwe = mtk_foe_get_entry(ppe, subflow->hash);
+
+	if (FIELD_GET(MTK_FOE_IB1_STATE, hwe->ib1) != MTK_FOE_STATE_BIND)
+		return false;
+
+	return mtk_foe_entry_flow_match(ppe, hwe, rx, true, match);
+}
+
+/* A bridge entry has no hardware entry, so drop its subflows instead */
+void mtk_foe_entry_unbind(struct mtk_ppe *ppe, struct mtk_flow_entry *entry,
+			  bool rx, const struct mtk_flow_match *match)
+{
+	struct mtk_flow_entry *cur;
+	struct hlist_node *tmp;
+
+	spin_lock_bh(&ppe_lock);
+
+	if (entry->type != MTK_FLOW_TYPE_L2) {
+		if (mtk_foe_entry_flow_match(ppe, &entry->data, rx, false,
+					     match))
+			__mtk_foe_entry_unbind(ppe, entry);
+		goto out;
+	}
+
+	hlist_for_each_entry_safe(cur, tmp, &entry->l2_flows, l2_list) {
+		if (match->fn && !mtk_foe_subflow_match(ppe, cur, rx, match))
+			continue;
+
+		__mtk_foe_entry_clear(ppe, cur, true);
+	}
+
+out:
+	spin_unlock_bh(&ppe_lock);
 }
 
 static int __mtk_foe_entry_idle_time(struct mtk_ppe *ppe, u32 ib1)
@@ -1040,117 +1300,9 @@ int mtk_foe_entry_commit(struct mtk_ppe *ppe, struct mtk_flow_entry *entry)
 	return 0;
 }
 
-/* Wi-Fi TID (802.1d priority) for a DSCP value: the default of
- * cfg80211_classify8021d() (RFC 8325), which mac80211 uses for the same
- * packets when they take the CPU path and the BSS has no QoS map.
- */
-static u8 mtk_ppe_dscp_to_tid(u8 dscp)
-{
-	switch (dscp) {
-	case 10: case 12: case 14:	/* AF11-AF13 */
-	case 16:			/* CS2 */
-		return 0;
-	case 18: case 20: case 22:	/* AF21-AF23 */
-		return 3;
-	case 24:			/* CS3 */
-	case 26: case 28: case 30:	/* AF31-AF33 */
-		return 4;
-	case 44:			/* VA */
-	case 46:			/* EF */
-		return 6;
-	case 48:			/* CS6 */
-		return 7;
-	default:
-		return dscp >> 3;
-	}
-}
-
-/* TID from the DSCP of the packet that binds an entry, or -1. Works for
- * both callers of mtk_ppe_check_skb(): the ethernet rx path (skb->data at
- * the network header, DSA/VLAN tags in front of it) and the WED rx path
- * (skb->data at the MAC header).
- */
-static int mtk_ppe_skb_tid(struct sk_buff *skb)
-{
-	int off = skb_mac_offset(skb) + 2 * ETH_ALEN;
-	__be16 _proto, *proto;
-	int i;
-
-#if IS_ENABLED(CONFIG_NET_DSA)
-	if (skb->protocol == htons(ETH_P_XDSA)) {
-		if (!netdev_uses_dsa(skb->dev))
-			return -1;
-
-		switch (skb->dev->dsa_ptr->tag_ops->proto) {
-		case DSA_TAG_PROTO_MTK:
-			if (!skb_metadata_dst(skb))
-				off += 4;
-			break;
-		case DSA_TAG_PROTO_MXL862_8021Q:
-			off += 4;
-			break;
-		default:
-			return -1;
-		}
-	}
-#endif
-
-	for (i = 0; i < 3; i++) {
-		proto = skb_header_pointer(skb, off, sizeof(_proto), &_proto);
-		if (!proto)
-			return -1;
-		if (*proto != htons(ETH_P_8021Q) && *proto != htons(ETH_P_8021AD))
-			break;
-		off += VLAN_HLEN;
-	}
-	off += sizeof(*proto);
-
-	switch (*proto) {
-	case htons(ETH_P_IP): {
-		struct iphdr _iph;
-		const struct iphdr *iph;
-
-		iph = skb_header_pointer(skb, off, sizeof(*iph), &_iph);
-		if (!iph || iph->version != 4)
-			return -1;
-		return mtk_ppe_dscp_to_tid(ipv4_get_dsfield(iph) >> 2);
-	}
-	case htons(ETH_P_IPV6): {
-		struct ipv6hdr _ip6h;
-		const struct ipv6hdr *ip6h;
-
-		ip6h = skb_header_pointer(skb, off, sizeof(*ip6h), &_ip6h);
-		if (!ip6h || ip6h->version != 6)
-			return -1;
-		return mtk_ppe_dscp_to_tid(ipv6_get_dsfield(ip6h) >> 2);
-	}
-	default:
-		return -1;
-	}
-}
-
-/* For an entry towards Wi-Fi (WDMA), carry the TID to WED, which puts it in
- * the TXD; without it every offloaded packet goes out as TID 0.
- */
-static void mtk_foe_entry_set_wdma_tid(struct mtk_eth *eth,
-				       struct mtk_foe_entry *entry, int tid)
-{
-	struct mtk_foe_mac_info *l2;
-
-	if (tid < 0 || eth->soc->version < 3)
-		return;
-
-	if (!(*mtk_foe_entry_ib2(eth, entry) & MTK_FOE_IB2_WDMA_WINFO_V2))
-		return;
-
-	l2 = mtk_foe_entry_l2(eth, entry);
-	l2->amsdu &= ~MTK_FOE_WINFO_AMSDU_TID;
-	l2->amsdu |= FIELD_PREP(MTK_FOE_WINFO_AMSDU_TID, tid);
-}
-
 static void
 mtk_foe_entry_commit_subflow(struct mtk_ppe *ppe, struct mtk_flow_entry *entry,
-			     u16 hash, int tid)
+			     u16 hash, int dscp, int rx_wed_index, u16 rx_wcid)
 {
 	const struct mtk_soc_data *soc = ppe->eth->soc;
 	struct mtk_flow_entry *flow_info;
@@ -1165,9 +1317,12 @@ mtk_foe_entry_commit_subflow(struct mtk_ppe *ppe, struct mtk_flow_entry *entry,
 
 	flow_info->type = MTK_FLOW_TYPE_L2_SUBFLOW;
 	flow_info->hash = hash;
-	hlist_add_head(&flow_info->list,
-		       &ppe->foe_flow[hash / soc->hash_offset]);
-	hlist_add_head(&flow_info->l2_list, &entry->l2_flows);
+	flow_info->wed_index = entry->wed_index;
+	flow_info->wcid = entry->wcid;
+
+	/* all subflows of a bridge entry come from one station */
+	entry->rx_wed_index = rx_wed_index;
+	entry->rx_wcid = rx_wcid;
 
 	hwe = mtk_foe_get_entry(ppe, hash);
 	memcpy(&flow_info->data, hwe, soc->foe_entry_size);
@@ -1185,12 +1340,20 @@ mtk_foe_entry_commit_subflow(struct mtk_ppe *ppe, struct mtk_flow_entry *entry,
 		l2->etype = ETH_P_IPV6;
 
 	*mtk_foe_entry_ib2(ppe->eth, &flow_info->data) = entry->data.bridge.ib2;
-	mtk_foe_entry_set_wdma_tid(ppe->eth, &flow_info->data, tid);
+	if (!mtk_foe_entry_set_prio(ppe, flow_info, &flow_info->data, dscp)) {
+		kfree(flow_info);
+		return;
+	}
+
+	hlist_add_head(&flow_info->list,
+		       &ppe->foe_flow[hash / soc->hash_offset]);
+	hlist_add_head(&flow_info->l2_list, &entry->l2_flows);
 
 	__mtk_foe_entry_commit(ppe, &flow_info->data, hash);
 }
 
-void __mtk_ppe_check_skb(struct mtk_ppe *ppe, struct sk_buff *skb, u16 hash)
+void __mtk_ppe_check_skb(struct mtk_ppe *ppe, struct sk_buff *skb, u16 hash,
+			 int rx_wed_index, u16 rx_wcid)
 {
 	const struct mtk_soc_data *soc = ppe->eth->soc;
 	struct hlist_head *head = &ppe->foe_flow[hash / soc->hash_offset];
@@ -1202,10 +1365,8 @@ void __mtk_ppe_check_skb(struct mtk_ppe *ppe, struct sk_buff *skb, u16 hash)
 	struct ethhdr *eh;
 	bool found = false;
 	int entry_len;
-	int tid;
+	int dscp;
 	u8 *tag;
-
-	tid = mtk_ppe_skb_tid(skb);
 
 	spin_lock_bh(&ppe_lock);
 
@@ -1215,6 +1376,8 @@ void __mtk_ppe_check_skb(struct mtk_ppe *ppe, struct sk_buff *skb, u16 hash)
 	entry_len = mtk_flow_entry_match_len(ppe->eth, hwe);
 	memcpy(&foe, hwe, entry_len);
 
+	dscp = mtk_ppe_skb_dscp(skb);
+
 	hlist_for_each_entry_safe(entry, n, head, list) {
 		if (found ||
 		    !mtk_flow_entry_match(ppe->eth, entry, &foe, entry_len)) {
@@ -1223,10 +1386,16 @@ void __mtk_ppe_check_skb(struct mtk_ppe *ppe, struct sk_buff *skb, u16 hash)
 			continue;
 		}
 
-		entry->hash = hash;
-		mtk_foe_entry_set_wdma_tid(ppe->eth, &entry->data, tid);
-		__mtk_foe_entry_commit(ppe, &entry->data, hash);
 		found = true;
+		if (!mtk_foe_entry_set_prio(ppe, entry, &entry->data, dscp)) {
+			entry->hash = 0xffff;
+			continue;
+		}
+
+		entry->rx_wed_index = rx_wed_index;
+		entry->rx_wcid = rx_wcid;
+		entry->hash = hash;
+		__mtk_foe_entry_commit(ppe, &entry->data, hash);
 	}
 
 	if (found)
@@ -1275,7 +1444,8 @@ void __mtk_ppe_check_skb(struct mtk_ppe *ppe, struct sk_buff *skb, u16 hash)
 	if (!entry)
 		goto out;
 
-	mtk_foe_entry_commit_subflow(ppe, entry, hash, tid);
+	mtk_foe_entry_commit_subflow(ppe, entry, hash, dscp, rx_wed_index,
+				     rx_wcid);
 
 out:
 	spin_unlock_bh(&ppe_lock);

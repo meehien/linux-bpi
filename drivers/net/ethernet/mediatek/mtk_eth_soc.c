@@ -3017,7 +3017,7 @@ static int mtk_poll_rx(struct napi_struct *napi, int budget,
 		}
 
 		if (reason == MTK_PPE_CPU_REASON_HIT_UNBIND_RATE_REACHED)
-			mtk_ppe_check_skb(eth->ppe[ppe_idx], skb, hash);
+			mtk_ppe_check_skb(eth->ppe[ppe_idx], skb, hash, -1, 0);
 
 		if (mtk_is_netsys_v3_or_greater(eth) && eth->hwlro) {
 			if (IS_HW_LRO_RING(eth, ring->ring_no)) {
