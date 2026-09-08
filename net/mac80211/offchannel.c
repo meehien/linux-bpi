@@ -828,6 +828,7 @@ ieee80211_mgmt_tx_need_offchan(struct ieee80211_sub_if_data *sdata,
 	/* Check all the links first */
 	for (i = 0; i < ARRAY_SIZE(sdata->vif.link_conf); i++) {
 		struct ieee80211_bss_conf *conf;
+		bool pin;
 
 		conf = rcu_dereference(sdata->vif.link_conf[i]);
 		if (!conf)
@@ -837,12 +838,17 @@ ieee80211_mgmt_tx_need_offchan(struct ieee80211_sub_if_data *sdata,
 		if (!chanctx_conf)
 			continue;
 
-		if (mlo_sta && params->chan == chanctx_conf->def.chan &&
-		    ether_addr_equal(sdata->vif.addr, mgmt->sa)) {
+		pin = (mlo_sta || (sdata->vif.active_links & BIT(i))) &&
+		      ether_addr_equal(sdata->vif.addr, mgmt->sa);
+		if (pin && params->chan == chanctx_conf->def.chan) {
 			*link_id = i;
 			break;
 		}
 
+		if (pin && params->chan) {
+			chanctx_conf = NULL;
+			continue;
+		}
 		if (ether_addr_equal(conf->addr, mgmt->sa)) {
 			/* If userspace requested Tx on a specific link
 			 * use the same link id if the link bss is matching
