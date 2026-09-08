@@ -743,6 +743,7 @@ static ssize_t ieee80211_if_parse_active_links(struct ieee80211_sub_if_data *sda
 IEEE80211_IF_FILE_RW(active_links);
 
 IEEE80211_IF_LINK_FILE(addr, conf->addr, MAC);
+IEEE80211_IF_LINK_FILE(link_bssid, u.mgd.bssid, MAC);
 
 #ifdef CONFIG_MAC80211_MESH
 IEEE80211_IF_FILE(estab_plinks, u.mesh.estab_plinks, ATOMIC);
@@ -1068,6 +1069,11 @@ void ieee80211_link_debugfs_add(struct ieee80211_link_data *link)
 				   link->sdata->vif.debugfs_dir);
 
 	DEBUGFS_ADD(link->debugfs_dir, addr);
+
+	if (link->sdata->vif.type == NL80211_IFTYPE_STATION)
+		debugfs_create_file("bssid", 0400, link->debugfs_dir, link,
+				    &link_link_bssid_ops);
+
 	add_link_files(link, link->debugfs_dir);
 }
 
