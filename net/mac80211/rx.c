@@ -3630,6 +3630,19 @@ ieee80211_process_rx_twt_action(struct ieee80211_rx_data *rx)
 	return false;
 }
 
+/*
+ * ieee80211_prepare_and_rx_handle() gives an individually addressed frame
+ * of an MLO association the AP MLD address as BSSID.
+ */
+static const u8 *ieee80211_rx_mgd_bssid(struct ieee80211_rx_data *rx,
+					const struct ieee80211_mgmt *mgmt)
+{
+	if (is_multicast_ether_addr(mgmt->da))
+		return rx->link->u.mgd.bssid;
+
+	return rx->sdata->vif.cfg.ap_addr;
+}
+
 static ieee80211_rx_result debug_noinline
 ieee80211_rx_h_action(struct ieee80211_rx_data *rx)
 {
@@ -3737,7 +3750,8 @@ ieee80211_rx_h_action(struct ieee80211_rx_data *rx)
 			break;
 		if (!rx->sta)
 			break;
-		if (!ether_addr_equal(mgmt->bssid, sdata->deflink.u.mgd.bssid))
+		if (!ether_addr_equal(mgmt->bssid,
+				      ieee80211_rx_mgd_bssid(rx, mgmt)))
 			break;
 		if (mgmt->u.action.action_code !=
 				WLAN_PUB_ACTION_EXT_CHANSW_ANN)
@@ -3826,7 +3840,7 @@ ieee80211_rx_h_action(struct ieee80211_rx_data *rx)
 			ieee80211_process_measurement_req(sdata, mgmt, len);
 			goto handled;
 		case WLAN_ACTION_SPCT_CHL_SWITCH: {
-			u8 *bssid;
+			const u8 *bssid;
 			if (len < IEEE80211_MIN_ACTION_SIZE(chan_switch))
 				break;
 
@@ -3836,7 +3850,7 @@ ieee80211_rx_h_action(struct ieee80211_rx_data *rx)
 				break;
 
 			if (sdata->vif.type == NL80211_IFTYPE_STATION)
-				bssid = sdata->deflink.u.mgd.bssid;
+				bssid = ieee80211_rx_mgd_bssid(rx, mgmt);
 			else if (sdata->vif.type == NL80211_IFTYPE_ADHOC)
 				bssid = sdata->u.ibss.bssid;
 			else if (sdata->vif.type == NL80211_IFTYPE_MESH_POINT)
