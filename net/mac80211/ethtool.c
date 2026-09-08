@@ -109,7 +109,7 @@ static void ieee80211_get_stats(struct net_device *dev,
 	guard(wiphy)(local->hw.wiphy);
 
 	if (sdata->vif.type == NL80211_IFTYPE_STATION) {
-		sta = sta_info_get_bss(sdata, sdata->deflink.u.mgd.bssid);
+		sta = sta_info_get_bss(sdata, sdata->vif.cfg.ap_addr);
 
 		if (!(sta && !WARN_ON(sta->sdata->dev != dev)))
 			goto do_survey;
