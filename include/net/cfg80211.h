@@ -4344,11 +4344,15 @@ struct cfg80211_mscs_desc {
  * struct cfg80211_scs_verdict - result of an SCS evaluation
  *
  * @match: an SCS descriptor matched the MSDU
+ * @undecided: a descriptor that did not match selects a parameter that the
+ *	MSDU lacks. A caller that evaluates a flow instead of a frame must
+ *	not derive a flow rule from this verdict.
  * @scsid: identifier of the matching descriptor
  * @up: user priority to assign
  */
 struct cfg80211_scs_verdict {
 	bool match;
+	bool undecided;
 	u8 scsid;
 	u8 up;
 };
