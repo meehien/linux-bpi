@@ -780,14 +780,18 @@ static bool tclas_filter_offset(const struct cfg80211_flow_info *info,
 }
 
 static bool tclas_filter_match(const struct cfg80211_tclas *t,
-			       const struct cfg80211_flow_info *info)
+			       const struct cfg80211_flow_info *info,
+			       bool *undecided)
 {
 	const struct cfg80211_tclas_filter *f = &t->filter;
 	u8 buf[CFG80211_TCLAS_FILTER_LEN], *p;
 	unsigned int i, off;
 
-	if (!info->skb)
+	if (!info->skb) {
+		*undecided = true;
+
 		return false;
+	}
 
 	if (!tclas_filter_offset(info, f, &off))
 		return false;
@@ -804,16 +808,19 @@ static bool tclas_filter_match(const struct cfg80211_tclas *t,
 }
 
 static bool tclas_match(const struct cfg80211_tclas *t,
-			const struct cfg80211_flow_info *info)
+			const struct cfg80211_flow_info *info, bool *undecided)
 {
 	struct cfg80211_flow_key key;
 
 	if (t->type == CFG80211_TCLAS_FILTER)
-		return tclas_filter_match(t, info);
+		return tclas_filter_match(t, info, undecided);
 
 	if (!cfg80211_flow_key_build(info, t->fields, CFG80211_FLOW_AS_IS,
-				     &key))
+				     &key)) {
+		*undecided = true;
+
 		return false;
+	}
 
 	return !memcmp(&key, &t->key, sizeof(key));
 }
@@ -831,13 +838,14 @@ static u16 tclas_param_count(const struct cfg80211_tclas *t)
 }
 
 static bool scs_desc_match(const struct cfg80211_scs_desc *desc,
-			   const struct cfg80211_flow_info *info)
+			   const struct cfg80211_flow_info *info,
+			   bool *undecided)
 {
 	unsigned int i;
 	bool any = false;
 
 	for (i = 0; i < desc->n_tclas; i++) {
-		if (tclas_match(&desc->tclas[i], info)) {
+		if (tclas_match(&desc->tclas[i], info, undecided)) {
 			any = true;
 			continue;
 		}
@@ -890,10 +898,14 @@ void cfg80211_scs_evaluate(struct cfg80211_scs_desc * const *desc, u8 n_desc,
 	memset(verdict, 0, sizeof(*verdict));
 
 	for (i = 0; i < n_desc; i++) {
+		bool undecided = false;
 		u16 count;
 
-		if (!scs_desc_match(desc[i], info))
+		if (!scs_desc_match(desc[i], info, &undecided)) {
+			/* A missing parameter only matters without a match */
+			verdict->undecided |= undecided;
 			continue;
+		}
 
 		count = scs_desc_param_count(desc[i]);
 		if (count <= best)
