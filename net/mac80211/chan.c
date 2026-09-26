@@ -2339,12 +2339,12 @@ int _ieee80211_link_use_channel(struct ieee80211_link_data *link,
 					   radar_detect_width, -1);
 	if (ret < 0) {
 		/* Let's check if evacuating a NAN channel will help */
-		ret = ieee80211_try_nan_chan_evacuation(local, sdata,
-							&chanreq->oper,
-							mode,
-							radar_detect_width);
-		if (ret < 0)
+		if (ieee80211_try_nan_chan_evacuation(local, sdata,
+						      &chanreq->oper,
+						      mode,
+						      radar_detect_width) < 0)
 			goto out;
+		ret = 0;
 	}
 
 	if (!local->in_reconfig)
