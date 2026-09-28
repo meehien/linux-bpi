@@ -5693,6 +5693,27 @@ const char *ieee80211_get_reason_code_string(u16 reason_code)
 	}
 }
 
+/*
+ * ieee80211_prepare_and_rx_handle() translates the addresses of
+ * individually addressed frames only.
+ */
+static void ieee80211_mgd_group_addrs_to_mld(struct ieee80211_link_data *link,
+					     struct ieee80211_mgmt *mgmt)
+{
+	struct ieee80211_sub_if_data *sdata = link->sdata;
+
+	if (!ieee80211_vif_is_mld(&sdata->vif) ||
+	    !is_multicast_ether_addr(mgmt->da))
+		return;
+
+	if (!ether_addr_equal(mgmt->bssid, link->u.mgd.bssid) ||
+	    !ether_addr_equal(mgmt->sa, link->u.mgd.bssid))
+		return;
+
+	ether_addr_copy(mgmt->sa, sdata->vif.cfg.ap_addr);
+	ether_addr_copy(mgmt->bssid, sdata->vif.cfg.ap_addr);
+}
+
 static void ieee80211_rx_mgmt_deauth(struct ieee80211_sub_if_data *sdata,
 				     struct ieee80211_mgmt *mgmt, size_t len)
 {
@@ -11906,9 +11927,11 @@ void ieee80211_sta_rx_queued_frame(struct ieee80211_sub_if_data *sdata,
 		ieee80211_rx_mgmt_auth(sdata, mgmt, skb->len);
 		break;
 	case IEEE80211_STYPE_DEAUTH:
+		ieee80211_mgd_group_addrs_to_mld(link, mgmt);
 		ieee80211_rx_mgmt_deauth(sdata, mgmt, skb->len);
 		break;
 	case IEEE80211_STYPE_DISASSOC:
+		ieee80211_mgd_group_addrs_to_mld(link, mgmt);
 		ieee80211_rx_mgmt_disassoc(sdata, mgmt, skb->len);
 		break;
 	case IEEE80211_STYPE_ASSOC_RESP:
