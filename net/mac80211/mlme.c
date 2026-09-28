@@ -44,6 +44,7 @@
 #define IEEE80211_ASSOC_TIMEOUT_LONG	(HZ / 2)
 #define IEEE80211_ASSOC_TIMEOUT_SHORT	(HZ / 10)
 #define IEEE80211_ASSOC_MAX_TRIES	3
+#define IEEE80211_4ADDR_NULLFUNC_MAX_TRIES	10
 
 #define IEEE80211_ADV_TTLM_SAFETY_BUFFER_MS (100 * USEC_PER_MSEC)
 #define IEEE80211_ADV_TTLM_ST_UNDERFLOW 0xff00
@@ -2840,15 +2841,20 @@ void ieee80211_send_nullfunc(struct ieee80211_local *local,
 	ieee80211_tx_skb(sdata, skb);
 }
 
-void ieee80211_send_4addr_nullfunc(struct ieee80211_local *local,
-				   struct ieee80211_sub_if_data *sdata)
+static void ieee80211_tx_4addr_nullfunc(struct ieee80211_sub_if_data *sdata)
 {
+	struct ieee80211_local *local = sdata->local;
+	bool ack_status = ieee80211_hw_check(&local->hw, REPORTS_TX_ACK_STATUS);
+	struct ieee80211_tx_info *info;
 	struct sk_buff *skb;
 	struct ieee80211_hdr *nullfunc;
 	__le16 fc;
 
-	if (WARN_ON(sdata->vif.type != NL80211_IFTYPE_STATION))
-		return;
+	if (ack_status &&
+	    ++sdata->u.mgd.nullfunc_4addr_tries <
+	    IEEE80211_4ADDR_NULLFUNC_MAX_TRIES)
+		wiphy_delayed_work_queue(local->hw.wiphy,
+					 &sdata->u.mgd.nullfunc_4addr_work, HZ);
 
 	skb = dev_alloc_skb(local->hw.extra_tx_headroom + 30);
 	if (!skb)
@@ -2865,9 +2871,40 @@ void ieee80211_send_4addr_nullfunc(struct ieee80211_local *local,
 	memcpy(nullfunc->addr3, sdata->vif.cfg.ap_addr, ETH_ALEN);
 	memcpy(nullfunc->addr4, sdata->vif.addr, ETH_ALEN);
 
-	IEEE80211_SKB_CB(skb)->flags |= IEEE80211_TX_INTFL_DONT_ENCRYPT;
-	IEEE80211_SKB_CB(skb)->flags |= IEEE80211_TX_CTL_USE_MINRATE;
+	info = IEEE80211_SKB_CB(skb);
+	info->flags |= IEEE80211_TX_INTFL_DONT_ENCRYPT;
+	info->flags |= IEEE80211_TX_CTL_USE_MINRATE;
+	if (ack_status) {
+		info->flags |= IEEE80211_TX_CTL_REQ_TX_STATUS;
+		info->status_data = IEEE80211_STATUS_TYPE_4ADDR_NULLFUNC;
+	}
 	ieee80211_tx_skb(sdata, skb);
+}
+
+static void ieee80211_nullfunc_4addr_work(struct wiphy *wiphy,
+					  struct wiphy_work *work)
+{
+	struct ieee80211_sub_if_data *sdata =
+		container_of(work, struct ieee80211_sub_if_data,
+			     u.mgd.nullfunc_4addr_work.work);
+	struct ieee80211_if_managed *ifmgd = &sdata->u.mgd;
+
+	if (!ifmgd->associated || !ifmgd->use_4addr ||
+	    READ_ONCE(ifmgd->nullfunc_4addr_acked))
+		return;
+
+	ieee80211_tx_4addr_nullfunc(sdata);
+}
+
+void ieee80211_send_4addr_nullfunc(struct ieee80211_local *local,
+				   struct ieee80211_sub_if_data *sdata)
+{
+	if (WARN_ON(sdata->vif.type != NL80211_IFTYPE_STATION))
+		return;
+
+	WRITE_ONCE(sdata->u.mgd.nullfunc_4addr_acked, false);
+	sdata->u.mgd.nullfunc_4addr_tries = 0;
+	ieee80211_tx_4addr_nullfunc(sdata);
 }
 
 /* spectrum management related things */
@@ -4751,6 +4788,9 @@ static void ieee80211_set_disassoc(struct ieee80211_sub_if_data *sdata,
 
 	wiphy_work_cancel(sdata->local->hw.wiphy,
 			  &ifmgd->teardown_ttlm_work);
+
+	wiphy_delayed_work_cancel(sdata->local->hw.wiphy,
+				  &ifmgd->nullfunc_4addr_work);
 
 	/* if disconnection happens in the middle of the ML reconfiguration
 	 * flow, cfg80211 must called to release the BSS references obtained
@@ -9535,6 +9575,8 @@ void ieee80211_sta_setup_sdata(struct ieee80211_sub_if_data *sdata)
 			ieee80211_teardown_ttlm_work);
 	wiphy_hrtimer_work_init(&ifmgd->uhr_omp.status_work,
 				ieee80211_uhr_omp_req_status_wk);
+	wiphy_delayed_work_init(&ifmgd->nullfunc_4addr_work,
+				ieee80211_nullfunc_4addr_work);
 
 	ifmgd->flags = 0;
 	ifmgd->powersave = sdata->wdev.ps;
@@ -10849,6 +10891,8 @@ void ieee80211_mgd_stop(struct ieee80211_sub_if_data *sdata)
 				  &ifmgd->tdls_peer_del_work);
 	wiphy_hrtimer_work_cancel(sdata->local->hw.wiphy,
 				  &ifmgd->uhr_omp.status_work);
+	wiphy_delayed_work_cancel(sdata->local->hw.wiphy,
+				  &ifmgd->nullfunc_4addr_work);
 
 	if (ifmgd->assoc_data)
 		ieee80211_destroy_assoc_data(sdata, ASSOC_TIMEOUT, NULL);

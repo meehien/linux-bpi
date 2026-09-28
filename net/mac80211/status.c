@@ -756,6 +756,23 @@ ieee80211_handle_uhr_omp_status(struct ieee80211_sub_if_data *sdata, bool acked)
 				 us_to_ktime(sdata->u.mgd.uhr_omp.timeout_us));
 }
 
+static void
+ieee80211_handle_4addr_nullfunc_status(struct ieee80211_sub_if_data *sdata,
+				       bool acked)
+{
+	if (!sdata || !ieee80211_sdata_running(sdata))
+		return;
+
+	if (!acked)
+		return;
+
+	if (sdata->vif.type != NL80211_IFTYPE_STATION)
+		return;
+
+	/* cancelling the retransmit work needs the wiphy mutex */
+	WRITE_ONCE(sdata->u.mgd.nullfunc_4addr_acked, true);
+}
+
 static void ieee80211_report_used_skb(struct ieee80211_local *local,
 				      struct sk_buff *skb, bool dropped,
 				      ktime_t ack_hwtstamp)
@@ -838,6 +855,9 @@ static void ieee80211_report_used_skb(struct ieee80211_local *local,
 			break;
 		case IEEE80211_STATUS_TYPE_UHR_OMP:
 			ieee80211_handle_uhr_omp_status(sdata, acked);
+			break;
+		case IEEE80211_STATUS_TYPE_4ADDR_NULLFUNC:
+			ieee80211_handle_4addr_nullfunc_status(sdata, acked);
 			break;
 		}
 		rcu_read_unlock();

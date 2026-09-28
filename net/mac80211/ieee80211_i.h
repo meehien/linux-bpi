@@ -111,6 +111,7 @@ enum ieee80211_status_data {
 	IEEE80211_STATUS_TYPE_SMPS	= 1,
 	IEEE80211_STATUS_TYPE_NEG_TTLM	= 2,
 	IEEE80211_STATUS_TYPE_UHR_OMP	= 3,
+	IEEE80211_STATUS_TYPE_4ADDR_NULLFUNC = 4,
 	IEEE80211_STATUS_SUBDATA_MASK	= 0x1ff0,
 };
 
@@ -589,6 +590,9 @@ struct ieee80211_if_managed {
 	unsigned int uapsd_max_sp_len;
 
 	u8 use_4addr;
+	bool nullfunc_4addr_acked;
+	u8 nullfunc_4addr_tries;
+	struct wiphy_delayed_work nullfunc_4addr_work;
 
 	/*
 	 * State variables for keeping track of RSSI of the AP currently
