@@ -2039,6 +2039,7 @@ static int ieee80211_stop_ap(struct wiphy *wiphy, struct net_device *dev,
 	struct ieee80211_bss_conf *link_conf = link->conf;
 	u64 changes = BSS_CHANGED_BEACON_ENABLED;
 	LIST_HEAD(keys);
+	bool last;
 
 	lockdep_assert_wiphy(local->hw.wiphy);
 
@@ -2062,11 +2063,11 @@ static int ieee80211_stop_ap(struct wiphy *wiphy, struct net_device *dev,
 
 	ieee80211_free_next_beacon(link);
 
-	/* turn off carrier for this interface and dependent VLANs */
-	list_for_each_entry(vlan, &sdata->u.ap.vlans, u.vlan.list)
-		netif_carrier_off(vlan->dev);
+	last = ieee80211_num_beaconing_links(sdata) <= 1;
+	if (last) {
+		list_for_each_entry(vlan, &sdata->u.ap.vlans, u.vlan.list)
+			netif_carrier_off(vlan->dev);
 
-	if (ieee80211_num_beaconing_links(sdata) <= 1) {
 		netif_carrier_off(dev);
 		sdata->u.ap.active = false;
 	}
@@ -2109,9 +2110,11 @@ static int ieee80211_stop_ap(struct wiphy *wiphy, struct net_device *dev,
 	RCU_INIT_POINTER(link_conf->tx_bss_conf, NULL);
 
 	link_conf->enable_beacon = false;
-	sdata->beacon_rate_set = false;
-	sdata->vif.cfg.ssid_len = 0;
-	sdata->vif.cfg.s1g = false;
+	if (last) {
+		sdata->beacon_rate_set = false;
+		sdata->vif.cfg.ssid_len = 0;
+		sdata->vif.cfg.s1g = false;
+	}
 	clear_bit(SDATA_STATE_OFFCHANNEL_BEACON_STOPPED, &sdata->state);
 	ieee80211_link_info_change_notify(sdata, link, changes);
 
