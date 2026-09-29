@@ -789,60 +789,64 @@ static void ieee80211_do_stop(struct ieee80211_sub_if_data *sdata, bool going_do
 		ieee80211_add_virtual_monitor(local, NULL);
 }
 
-void ieee80211_stop_mbssid(struct ieee80211_sub_if_data *sdata)
+void ieee80211_stop_mbssid_link(struct ieee80211_sub_if_data *sdata,
+				struct ieee80211_bss_conf *link_conf)
 {
 	struct ieee80211_sub_if_data *tx_sdata;
-	struct ieee80211_bss_conf *link_conf, *tx_bss_conf;
+	struct ieee80211_bss_conf *tx_bss_conf;
 	struct ieee80211_link_data *tx_link, *link;
+
+	lockdep_assert_wiphy(sdata->local->hw.wiphy);
+
+	tx_bss_conf = sdata_dereference(link_conf->tx_bss_conf, sdata);
+	if (!tx_bss_conf)
+		return;
+
+	tx_sdata = vif_to_sdata(tx_bss_conf->vif);
+	RCU_INIT_POINTER(link_conf->tx_bss_conf, NULL);
+
+	/* If we are not tx sdata reset tx sdata's tx_bss_conf to avoid recursion
+	 * when the link of tx sdata stops below.
+	 */
+	if (sdata != tx_sdata) {
+		tx_link = sdata_dereference(tx_sdata->link[tx_bss_conf->link_id],
+					    tx_sdata);
+		if (!tx_link)
+			return;
+
+		RCU_INIT_POINTER(tx_link->conf->tx_bss_conf, NULL);
+	}
+
+	/* loop through sdatas to find if any of their links
+	 * belong to same MBSSID set as the one getting deleted.
+	 */
+	for_each_sdata_link(tx_sdata->local, link) {
+		struct ieee80211_sub_if_data *link_sdata = link->sdata;
+
+		if (link_sdata == sdata || link_sdata == tx_sdata ||
+		    rcu_access_pointer(link->conf->tx_bss_conf) != tx_bss_conf)
+			continue;
+
+		RCU_INIT_POINTER(link->conf->tx_bss_conf, NULL);
+		cfg80211_stop_link(link_sdata->wdev.wiphy, &link_sdata->wdev,
+				   link->link_id, GFP_KERNEL);
+	}
+
+	/* If we are not tx sdata, stop the link of tx sdata */
+	if (sdata != tx_sdata && ieee80211_sdata_running(tx_sdata))
+		cfg80211_stop_link(tx_sdata->wdev.wiphy, &tx_sdata->wdev,
+				   tx_bss_conf->link_id, GFP_KERNEL);
+}
+
+void ieee80211_stop_mbssid(struct ieee80211_sub_if_data *sdata)
+{
+	struct ieee80211_bss_conf *link_conf;
 	unsigned int link_id;
 
 	lockdep_assert_wiphy(sdata->local->hw.wiphy);
 
-	/* Check if any of the links of current sdata is an MBSSID. */
-	for_each_vif_active_link(&sdata->vif, link_conf, link_id) {
-		tx_bss_conf = sdata_dereference(link_conf->tx_bss_conf, sdata);
-		if (!tx_bss_conf)
-			continue;
-
-		tx_sdata = vif_to_sdata(tx_bss_conf->vif);
-		RCU_INIT_POINTER(link_conf->tx_bss_conf, NULL);
-
-		/* If we are not tx sdata reset tx sdata's tx_bss_conf to avoid recusrion
-		 * while closing tx sdata at the end of outer loop below.
-		 */
-		if (sdata != tx_sdata) {
-			tx_link = sdata_dereference(tx_sdata->link[tx_bss_conf->link_id],
-						    tx_sdata);
-			if (!tx_link)
-				continue;
-
-			RCU_INIT_POINTER(tx_link->conf->tx_bss_conf, NULL);
-		}
-
-		/* loop through sdatas to find if any of their links
-		 * belong to same MBSSID set as the one getting deleted.
-		 */
-		for_each_sdata_link(tx_sdata->local, link) {
-			struct ieee80211_sub_if_data *link_sdata = link->sdata;
-
-			if (link_sdata == sdata || link_sdata == tx_sdata ||
-			    rcu_access_pointer(link->conf->tx_bss_conf) != tx_bss_conf)
-				continue;
-
-			RCU_INIT_POINTER(link->conf->tx_bss_conf, NULL);
-
-			/* Remove all links of matching MLD until dynamic link
-			 * removal can be supported.
-			 */
-			cfg80211_stop_iface(link_sdata->wdev.wiphy, &link_sdata->wdev,
-					    GFP_KERNEL);
-		}
-
-		/* If we are not tx sdata, remove links of tx sdata and proceed */
-		if (sdata != tx_sdata && ieee80211_sdata_running(tx_sdata))
-			cfg80211_stop_iface(tx_sdata->wdev.wiphy,
-					    &tx_sdata->wdev, GFP_KERNEL);
-	}
+	for_each_vif_active_link(&sdata->vif, link_conf, link_id)
+		ieee80211_stop_mbssid_link(sdata, link_conf);
 }
 
 static int ieee80211_stop(struct net_device *dev)
@@ -862,8 +866,8 @@ static int ieee80211_stop(struct net_device *dev)
 
 	wiphy_work_cancel(sdata->local->hw.wiphy, &sdata->activate_links_work);
 
-	/* Close the dependent MBSSID interfaces with wiphy lock as we may be
-	 * terminating its partner links too in case of MLD.
+	/* Under the wiphy lock, before this interface stops, request the stop
+	 * of the links of the other BSSs of each MBSSID set of this interface.
 	 */
 	if (sdata->vif.type == NL80211_IFTYPE_AP)
 		ieee80211_stop_mbssid(sdata);

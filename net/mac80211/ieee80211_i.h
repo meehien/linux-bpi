@@ -2996,6 +2996,8 @@ int ieee80211_mgd_assoc_ml_reconf(struct ieee80211_sub_if_data *sdata,
 				  struct cfg80211_ml_reconf_req *req);
 
 void ieee80211_stop_mbssid(struct ieee80211_sub_if_data *sdata);
+void ieee80211_stop_mbssid_link(struct ieee80211_sub_if_data *sdata,
+				struct ieee80211_bss_conf *link_conf);
 
 void
 ieee80211_uhr_cap_ie_to_sta_uhr_cap(struct ieee80211_sub_if_data *sdata,
