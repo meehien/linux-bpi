@@ -3033,8 +3033,9 @@ static void sta_set_link_sinfo(struct sta_info *sta,
 
 	if (!(link_sinfo->filled & BIT_ULL(NL80211_STA_INFO_TX_BITRATE)) &&
 	    ieee80211_rate_valid(&link_sta_info->tx_stats.last_rate)) {
-		sta_set_rate_info_tx(sta, &link_sta_info->tx_stats.last_rate,
-				     &link_sinfo->txrate);
+		ieee80211_tx_rate_to_rate_info(ieee80211_get_link_sband(link),
+					       &link_sta_info->tx_stats.last_rate,
+					       &link_sinfo->txrate);
 		link_sinfo->filled |= BIT_ULL(NL80211_STA_INFO_TX_BITRATE);
 	}
 
