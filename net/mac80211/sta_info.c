@@ -1572,6 +1572,21 @@ int sta_info_move_state(struct sta_info *sta,
 	return _sta_info_move_state(sta, new_state, true);
 }
 
+static void sta_set_removal_sinfo(struct sta_info *sta,
+				  struct station_info *sinfo)
+{
+	int link_id;
+
+	for (link_id = 0; link_id < IEEE80211_MLD_MAX_NUM_LINKS; link_id++)
+		if (sta->sta.valid_links & BIT(link_id))
+			sinfo->links[link_id] = kzalloc_obj(*sinfo->links[0]);
+
+	sta_set_sinfo(sta, sinfo, true);
+
+	if (sinfo->valid_links)
+		sta_set_accumulated_removed_links_sinfo(sta, sinfo);
+}
+
 static void __sta_info_destroy_part2(struct sta_info *sta, bool recalc)
 {
 	struct ieee80211_local *local = sta->local;
@@ -1629,7 +1644,7 @@ static void __sta_info_destroy_part2(struct sta_info *sta, bool recalc)
 
 	sinfo = kzalloc_obj(*sinfo);
 	if (sinfo)
-		sta_set_sinfo(sta, sinfo, true);
+		sta_set_removal_sinfo(sta, sinfo);
 
 	if (sta->uploaded) {
 		ret = drv_sta_state(local, sdata, sta, IEEE80211_STA_NONE,
