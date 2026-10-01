@@ -8305,6 +8305,7 @@ static void cfg80211_sta_set_mld_sinfo(struct station_info *sinfo)
 	struct link_station_info *link_sinfo;
 	int link_id, init = 0;
 	u32 link_inactive_time;
+	u32 txrate_inactive_time = U32_MAX, rxrate_inactive_time = U32_MAX;
 
 	sinfo->signal = -99;
 
@@ -8431,31 +8432,27 @@ static void cfg80211_sta_set_mld_sinfo(struct station_info *sinfo)
 		/* Update MLO rates as per last updated link rate */
 		if ((link_sinfo->filled &
 		     BIT_ULL(NL80211_STA_INFO_TX_BITRATE)) &&
-		    (!init ||
-		     link_inactive_time > link_sinfo->inactive_time)) {
+		    link_sinfo->inactive_time <= txrate_inactive_time) {
+			txrate_inactive_time = link_sinfo->inactive_time;
 			sinfo->txrate = link_sinfo->txrate;
 			sinfo->filled |= BIT_ULL(NL80211_STA_INFO_TX_BITRATE);
 		}
 		if ((link_sinfo->filled &
 		     BIT_ULL(NL80211_STA_INFO_RX_BITRATE)) &&
-		    (!init ||
-		     link_inactive_time > link_sinfo->inactive_time)) {
+		    link_sinfo->inactive_time <= rxrate_inactive_time) {
+			rxrate_inactive_time = link_sinfo->inactive_time;
 			sinfo->rxrate = link_sinfo->rxrate;
 			sinfo->filled |= BIT_ULL(NL80211_STA_INFO_RX_BITRATE);
 		}
 
 		if (link_sinfo->filled &
-		    BIT_ULL(NL80211_STA_INFO_TX_DURATION) &&
-		    (!init ||
-		     link_inactive_time > link_sinfo->inactive_time)) {
+		    BIT_ULL(NL80211_STA_INFO_TX_DURATION)) {
 			sinfo->tx_duration += link_sinfo->tx_duration;
 			sinfo->filled |=
 				BIT_ULL(NL80211_STA_INFO_TX_DURATION);
 		}
 		if (link_sinfo->filled &
-		    BIT_ULL(NL80211_STA_INFO_RX_DURATION) &&
-		    (!init ||
-		     link_inactive_time > link_sinfo->inactive_time)) {
+		    BIT_ULL(NL80211_STA_INFO_RX_DURATION)) {
 			sinfo->rx_duration += link_sinfo->rx_duration;
 			sinfo->filled |=
 				BIT_ULL(NL80211_STA_INFO_RX_DURATION);
