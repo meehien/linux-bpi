@@ -1024,6 +1024,7 @@ void ieee80211_tx_rate_to_rate_info(const struct ieee80211_supported_band *sband
 	if (rate->flags & IEEE80211_TX_RC_SHORT_GI)
 		rinfo->flags |= RATE_INFO_FLAGS_SHORT_GI;
 }
+EXPORT_SYMBOL(ieee80211_tx_rate_to_rate_info);
 
 static int __ieee80211_dump_station(struct ieee80211_sub_if_data *sdata,
 				    int idx, u8 *mac,
