@@ -21894,6 +21894,9 @@ void cfg80211_del_sta_sinfo(struct wireless_dev *wdev, const u8 *mac_addr,
 		return;
 	}
 
+	if (sinfo->valid_links)
+		cfg80211_sta_set_mld_sinfo(sinfo);
+
 	if (nl80211_send_station(msg, NL80211_CMD_DEL_STATION, 0, 0, 0,
 				 rdev, wdev, mac_addr, sinfo) < 0) {
 		nlmsg_free(msg);
