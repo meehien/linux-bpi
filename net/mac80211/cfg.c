@@ -997,6 +997,7 @@ void ieee80211_tx_rate_to_rate_info(struct ieee80211_supported_band *sband,
 	if (rate->flags & IEEE80211_TX_RC_SHORT_GI)
 		rinfo->flags |= RATE_INFO_FLAGS_SHORT_GI;
 }
+EXPORT_SYMBOL(ieee80211_tx_rate_to_rate_info);
 
 void sta_set_rate_info_tx(struct sta_info *sta,
 			  const struct ieee80211_tx_rate *rate,

@@ -5637,6 +5637,17 @@ void ieee80211_tx_rate_update(struct ieee80211_hw *hw,
 			      struct ieee80211_tx_info *info);
 
 /**
+ * ieee80211_tx_rate_to_rate_info - convert a TX rate to a rate info
+ *
+ * @sband: the band the frame was sent on, for a legacy rate; may be %NULL
+ * @rate: the TX rate, as in &struct ieee80211_tx_info
+ * @rinfo: the rate info to fill, zeroed by the caller
+ */
+void ieee80211_tx_rate_to_rate_info(struct ieee80211_supported_band *sband,
+				    const struct ieee80211_tx_rate *rate,
+				    struct rate_info *rinfo);
+
+/**
  * ieee80211_tx_status_skb - transmit status callback
  *
  * Call this function for all transmitted frames after they have been
