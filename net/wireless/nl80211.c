@@ -8244,6 +8244,22 @@ nla_put_failure:
 	return -EMSGSIZE;
 }
 
+static int nl80211_put_sta_mlo_params(struct sk_buff *msg,
+				      struct station_info *sinfo)
+{
+	if (!sinfo->mlo_params_valid)
+		return 0;
+
+	if (nla_put_u8(msg, NL80211_ATTR_MLO_LINK_ID, sinfo->assoc_link_id))
+		return -EMSGSIZE;
+
+	if (!is_zero_ether_addr(sinfo->mld_addr) &&
+	    nla_put(msg, NL80211_ATTR_MLD_ADDR, ETH_ALEN, sinfo->mld_addr))
+		return -EMSGSIZE;
+
+	return 0;
+}
+
 static int nl80211_send_station(struct sk_buff *msg, u32 cmd, u32 portid,
 				u32 seq, int flags,
 				struct cfg80211_registered_device *rdev,
@@ -8279,16 +8295,8 @@ static int nl80211_send_station(struct sk_buff *msg, u32 cmd, u32 portid,
 		    sinfo->assoc_resp_ies))
 		goto nla_put_failure;
 
-	if (sinfo->mlo_params_valid) {
-		if (nla_put_u8(msg, NL80211_ATTR_MLO_LINK_ID,
-			       sinfo->assoc_link_id))
-			goto nla_put_failure;
-
-		if (!is_zero_ether_addr(sinfo->mld_addr) &&
-		    nla_put(msg, NL80211_ATTR_MLD_ADDR, ETH_ALEN,
-			    sinfo->mld_addr))
-			goto nla_put_failure;
-	}
+	if (nl80211_put_sta_mlo_params(msg, sinfo))
+		goto nla_put_failure;
 
 	cfg80211_sinfo_release_content(sinfo);
 	genlmsg_end(msg, hdr);
@@ -8683,6 +8691,8 @@ static int nl80211_dump_station(struct sk_buff *skb,
 		switch (ctx->phase) {
 		case NL80211_DUMP_STA_PHASE_AGGREGATED:
 			ret = nl80211_put_sta_info_common(skb, rdev, &ctx->sinfo);
+			if (!ret)
+				ret = nl80211_put_sta_mlo_params(skb, &ctx->sinfo);
 			if (ret) {
 				genlmsg_cancel(skb, hdr);
 				err = ret;
