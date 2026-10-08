@@ -5394,6 +5394,37 @@ static bool ieee80211_rx_for_link_sta(struct ieee80211_rx_data *rx,
 	return ieee80211_prepare_and_rx_handle(rx, skb, consume);
 }
 
+static bool ieee80211_rx_for_sta(struct ieee80211_rx_data *rx,
+				 struct sta_info *sta, struct sk_buff *skb,
+				 bool consume)
+{
+	struct ieee80211_rx_status *status = IEEE80211_SKB_RXCB(skb);
+	struct ieee80211_hdr *hdr = (void *)skb->data;
+	int link_id = -1;
+
+	/*
+	 * When the driver or hardware already translated the addresses, it
+	 * must pass the link_id in the status.
+	 */
+	rx->sdata = sta->sdata;
+	if (status->link_valid) {
+		link_id = status->link_id;
+	} else if (sta->sta.mlo) {
+		struct link_sta_info *link_sta;
+
+		link_sta = link_sta_info_get_bss(rx->sdata, hdr->addr2);
+		if (!link_sta)
+			return false;
+
+		link_id = link_sta->link_id;
+	}
+
+	if (!ieee80211_rx_data_set_sta(rx, sta, link_id))
+		return false;
+
+	return ieee80211_prepare_and_rx_handle(rx, skb, consume);
+}
+
 /*
  * This is the actual Rx frames handler. as it belongs to Rx path it must
  * be called with rcu_read_lock protection.
@@ -5404,7 +5435,6 @@ static void __ieee80211_rx_handle_packet(struct ieee80211_hw *hw,
 					 struct list_head *list)
 {
 	struct ieee80211_local *local = hw_to_local(hw);
-	struct ieee80211_rx_status *status = IEEE80211_SKB_RXCB(skb);
 	struct ieee80211_sub_if_data *sdata;
 	struct ieee80211_hdr *hdr;
 	__le16 fc;
@@ -5461,38 +5491,10 @@ static void __ieee80211_rx_handle_packet(struct ieee80211_hw *hw,
 	if (ieee80211_is_data(fc)) {
 		struct link_sta_info *link_sta, *prev_link_sta;
 		struct sta_info *sta, *prev_sta;
-		int link_id = -1;
-
-		if (status->link_valid)
-			link_id = status->link_id;
 
 		if (pubsta) {
 			sta = container_of(pubsta, struct sta_info, sta);
-			if (!ieee80211_rx_data_set_sta(&rx, sta, link_id))
-				goto out;
-
-			/*
-			 * In MLO connection, fetch the link_id using addr2
-			 * when the driver does not pass link_id in status.
-			 * When the address translation is already performed by
-			 * driver/hw, the valid link_id must be passed in
-			 * status.
-			 */
-
-			if (!status->link_valid && pubsta->mlo) {
-				struct link_sta_info *link_sta;
-
-				link_sta = link_sta_info_get_bss(rx.sdata,
-								 hdr->addr2);
-				if (!link_sta)
-					goto out;
-
-				if (!ieee80211_rx_data_set_link(&rx,
-								link_sta->link_id))
-					goto out;
-			}
-
-			if (ieee80211_prepare_and_rx_handle(&rx, skb, true))
+			if (ieee80211_rx_for_sta(&rx, sta, skb, true))
 				return;
 			goto out;
 		}
@@ -5505,43 +5507,13 @@ static void __ieee80211_rx_handle_packet(struct ieee80211_hw *hw,
 				continue;
 			}
 
-			rx.sdata = prev_sta->sdata;
-			if (!status->link_valid && prev_sta->sta.mlo) {
-				struct link_sta_info *link_sta;
-
-				link_sta = link_sta_info_get_bss(rx.sdata,
-								 hdr->addr2);
-				if (!link_sta)
-					continue;
-
-				link_id = link_sta->link_id;
-			}
-
-			if (!ieee80211_rx_data_set_sta(&rx, prev_sta, link_id))
-				goto out;
-
-			ieee80211_prepare_and_rx_handle(&rx, skb, false);
+			ieee80211_rx_for_sta(&rx, prev_sta, skb, false);
 
 			prev_sta = sta;
 		}
 
 		if (prev_sta) {
-			rx.sdata = prev_sta->sdata;
-			if (!status->link_valid && prev_sta->sta.mlo) {
-				struct link_sta_info *link_sta;
-
-				link_sta = link_sta_info_get_bss(rx.sdata,
-								 hdr->addr2);
-				if (!link_sta)
-					goto out;
-
-				link_id = link_sta->link_id;
-			}
-
-			if (!ieee80211_rx_data_set_sta(&rx, prev_sta, link_id))
-				goto out;
-
-			if (ieee80211_prepare_and_rx_handle(&rx, skb, true))
+			if (ieee80211_rx_for_sta(&rx, prev_sta, skb, true))
 				return;
 			goto out;
 		}
