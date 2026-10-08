@@ -5383,6 +5383,17 @@ static bool ieee80211_rx_for_interface(struct ieee80211_rx_data *rx,
 	return ieee80211_prepare_and_rx_handle(rx, skb, consume);
 }
 
+static bool ieee80211_rx_for_link_sta(struct ieee80211_rx_data *rx,
+				      struct link_sta_info *link_sta,
+				      struct sk_buff *skb, bool consume)
+{
+	rx->sdata = link_sta->sta->sdata;
+	if (!ieee80211_rx_data_set_sta(rx, link_sta->sta, link_sta->link_id))
+		return false;
+
+	return ieee80211_prepare_and_rx_handle(rx, skb, consume);
+}
+
 /*
  * This is the actual Rx frames handler. as it belongs to Rx path it must
  * be called with rcu_read_lock protection.
@@ -5448,6 +5459,7 @@ static void __ieee80211_rx_handle_packet(struct ieee80211_hw *hw,
 		ieee80211_scan_rx(local, skb);
 
 	if (ieee80211_is_data(fc)) {
+		struct link_sta_info *link_sta, *prev_link_sta;
 		struct sta_info *sta, *prev_sta;
 		int link_id = -1;
 
@@ -5530,6 +5542,27 @@ static void __ieee80211_rx_handle_packet(struct ieee80211_hw *hw,
 				goto out;
 
 			if (ieee80211_prepare_and_rx_handle(&rx, skb, true))
+				return;
+			goto out;
+		}
+
+		prev_link_sta = NULL;
+
+		for_each_link_sta_info(local, hdr->addr2, link_sta, tmp) {
+			if (!prev_link_sta) {
+				prev_link_sta = link_sta;
+				continue;
+			}
+
+			ieee80211_rx_for_link_sta(&rx, prev_link_sta, skb,
+						  false);
+
+			prev_link_sta = link_sta;
+		}
+
+		if (prev_link_sta) {
+			if (ieee80211_rx_for_link_sta(&rx, prev_link_sta, skb,
+						      true))
 				return;
 			goto out;
 		}
