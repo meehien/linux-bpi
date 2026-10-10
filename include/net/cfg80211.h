@@ -1483,6 +1483,9 @@ struct cfg80211_rnr_elems {
  * @he_oper: HE operation IE (or %NULL if HE isn't enabled)
  * @eht_oper: EHT operation IE (or %NULL if EHT isn't enabled)
  * @uhr_oper: UHR operation (or %NULL if UHR isn't enabled)
+ * @crit_update_id: ID of the critical update to which the Critical Update
+ *	flag in @head belongs, 0 if none is given, see
+ *	%NL80211_ATTR_CRIT_UPDATE_ID
  */
 struct cfg80211_beacon_data {
 	unsigned int link_id;
@@ -1514,6 +1517,8 @@ struct cfg80211_beacon_data {
 	const struct ieee80211_he_operation *he_oper;
 	const struct ieee80211_eht_operation *eht_oper;
 	const struct ieee80211_uhr_operation *uhr_oper;
+
+	u32 crit_update_id;
 };
 
 struct mac_address {
@@ -10774,6 +10779,20 @@ cfg80211_6ghz_power_type(u8 control, u32 client_flags)
  * Also note that the wdev mutex must be held.
  */
 void cfg80211_links_removed(struct net_device *dev, u16 link_mask);
+
+/**
+ * cfg80211_crit_update_done - notify that the Critical Update flag is clear
+ * @dev: network device of the AP
+ * @link_id: link ID of the AP link, 0 for an AP that is not an AP MLD
+ * @crit_update_id: ID of the critical update, 0 if it has none, see
+ *	%NL80211_ATTR_CRIT_UPDATE_ID
+ *
+ * A driver with %NL80211_EXT_FEATURE_BEACON_CRIT_UPDATE calls this after the
+ * DTIM Beacon frame that ends the Critical Update flag of the link, see
+ * %NL80211_CMD_CRIT_UPDATE_DONE. The wiphy mutex must be held.
+ */
+void cfg80211_crit_update_done(struct net_device *dev, unsigned int link_id,
+			       u32 crit_update_id);
 
 /**
  * struct cfg80211_mlo_reconf_done_data - MLO reconfiguration data

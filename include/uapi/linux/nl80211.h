@@ -1550,6 +1550,14 @@
  *	addresses (%NL80211_ATTR_MLO_LINKS, each nested link with
  *	%NL80211_ATTR_MLO_LINK_ID, %NL80211_ATTR_BSSID and %NL80211_ATTR_MAC).
  *
+ * @NL80211_CMD_CRIT_UPDATE_DONE: Notify user space that the Critical Update
+ *	flag is clear in the Beacon frames of an AP link, after the DTIM Beacon
+ *	frame that followed the start of the critical update. The event carries
+ *	%NL80211_ATTR_WIPHY, %NL80211_ATTR_IFINDEX, %NL80211_ATTR_WDEV, for an
+ *	AP MLD %NL80211_ATTR_MLO_LINK_ID, and %NL80211_ATTR_CRIT_UPDATE_ID if
+ *	the critical update has an ID. See
+ *	%NL80211_EXT_FEATURE_BEACON_CRIT_UPDATE.
+ *
  * @NL80211_CMD_MAX: highest used command number
  * @__NL80211_CMD_AFTER_LAST: internal use
  */
@@ -1836,6 +1844,8 @@ enum nl80211_commands {
 	NL80211_CMD_ABANDON_SMD_TRANSITION,
 	NL80211_CMD_EXECUTE_SMD_TRANSITION,
 	NL80211_CMD_COMPLETED_SMD_TRANSITION,
+
+	NL80211_CMD_CRIT_UPDATE_DONE,
 
 	/* add new commands above here */
 
@@ -3329,6 +3339,12 @@ enum nl80211_commands {
  *
  * @NL80211_ATTR_ASSOC_PROTECTED_TWT: Enable protected TWT for the association,
  *	requires protected TWT support (flag attribute)
+ * @NL80211_ATTR_CRIT_UPDATE_ID: u32 ID, not 0, of the critical update to
+ *	which the Critical Update flag in the beacon head belongs. Used with
+ *	the beacon of %NL80211_CMD_START_AP, %NL80211_CMD_SET_BEACON and the
+ *	other commands that carry a beacon, and in
+ *	%NL80211_CMD_CRIT_UPDATE_DONE. See
+ *	%NL80211_EXT_FEATURE_BEACON_CRIT_UPDATE.
  *
  * @NUM_NL80211_ATTR: total number of nl80211_attrs available
  * @NL80211_ATTR_MAX: highest attribute number currently defined
@@ -3936,6 +3952,7 @@ enum nl80211_attrs {
 	NL80211_ATTR_CIP_CAPABILITIES,
 
 	NL80211_ATTR_ASSOC_PROTECTED_TWT,
+	NL80211_ATTR_CRIT_UPDATE_ID,
 
 	/* add attributes here, update the policy in nl80211.c */
 
@@ -7267,6 +7284,22 @@ enum nl80211_feature_flags {
  *	Key Caching.
  * @NL80211_EXT_FEATURE_UPDATE_BEACON: Driver supports
  *	%NL80211_CMD_UPDATE_BEACON.
+ * @NL80211_EXT_FEATURE_BEACON_CRIT_UPDATE: The driver clears the Critical
+ *	Update flag (IEEE 802.11be-2024, 9.4.1.4) in the Beacon frames of an
+ *	AP link after the next DTIM Beacon frame (35.3.10), and reports it with
+ *	%NL80211_CMD_CRIT_UPDATE_DONE. User space sets the flag in the beacon
+ *	head of each link that a critical update affects, with an
+ *	%NL80211_ATTR_CRIT_UPDATE_ID other than that of the previous critical
+ *	update of the link. A beacon update with a new ID starts a critical
+ *	update, also when the previous one is done, and the next DTIM Beacon
+ *	frame after it ends it. A beacon update with the flag and the same ID,
+ *	or without an ID, continues the current critical update, or starts one
+ *	if there is none. After the DTIM Beacon frame, the driver keeps the
+ *	flag out of the Beacon frames until a beacon update without the flag
+ *	or with a new ID. User space keeps the flag until the event with the
+ *	ID of the current critical update. The driver does not track the flag
+ *	of a nontransmitted BSSID and reports no event for it.
+ *
  * @NUM_NL80211_EXT_FEATURES: number of extended features.
  * @MAX_NL80211_EXT_FEATURES: highest extended feature index.
  */
@@ -7351,6 +7384,7 @@ enum nl80211_ext_feature_index {
 	NL80211_EXT_FEATURE_PROBE_AP,
 	NL80211_EXT_FEATURE_FAST_ROAM_OFFLOAD,
 	NL80211_EXT_FEATURE_UPDATE_BEACON,
+	NL80211_EXT_FEATURE_BEACON_CRIT_UPDATE,
 
 	/* add new features before the definition below */
 	NUM_NL80211_EXT_FEATURES,

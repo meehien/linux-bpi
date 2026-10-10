@@ -4232,6 +4232,24 @@ TRACE_EVENT(cfg80211_links_removed,
 		  __entry->link_mask)
 );
 
+TRACE_EVENT(cfg80211_crit_update_done,
+	TP_PROTO(struct net_device *netdev, unsigned int link_id,
+		 u32 crit_update_id),
+	TP_ARGS(netdev, link_id, crit_update_id),
+	TP_STRUCT__entry(
+		NETDEV_ENTRY
+		__field(unsigned int, link_id)
+		__field(u32, crit_update_id)
+	),
+	TP_fast_assign(
+		NETDEV_ASSIGN;
+		__entry->link_id = link_id;
+		__entry->crit_update_id = crit_update_id;
+	),
+	TP_printk(NETDEV_PR_FMT ", link_id:%u, crit_update_id:%u",
+		  NETDEV_PR_ARG, __entry->link_id, __entry->crit_update_id)
+);
+
 TRACE_EVENT(cfg80211_mlo_reconf_add_done,
 	TP_PROTO(struct net_device *netdev, u16 link_mask,
 		 const u8 *buf, size_t len, bool driver_initiated),
