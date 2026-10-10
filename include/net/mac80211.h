@@ -5767,6 +5767,9 @@ void ieee80211_report_low_ack(struct ieee80211_sta *sta, u32 num_packets);
  *	to countdown counters.  This array can contain zero values which
  *	should be ignored.
  * @mbssid_off: position of the multiple bssid element
+ * @crit_update_id: ID of the critical update whose Critical Update flag the
+ *	beacon carries (%NL80211_ATTR_CRIT_UPDATE_ID), 0 if mac80211 tracks no
+ *	flag in it or user space gave no ID. See ieee80211_crit_update_done().
  */
 struct ieee80211_mutable_offsets {
 	u16 tim_offset;
@@ -5774,6 +5777,7 @@ struct ieee80211_mutable_offsets {
 
 	u16 cntdwn_counter_offs[IEEE80211_MAX_CNTDWN_COUNTERS_NUM];
 	u16 mbssid_off;
+	u32 crit_update_id;
 };
 
 /**
@@ -5978,6 +5982,36 @@ bool ieee80211_beacon_cntdwn_is_complete(struct ieee80211_vif *vif,
  * notify mac80211 that the color can be changed
  */
 void ieee80211_color_change_finish(struct ieee80211_vif *vif, u8 link_id);
+
+/**
+ * ieee80211_crit_update_done - notify mac80211 that the Critical Update flag
+ *	of an AP link is clear
+ * @vif: &struct ieee80211_vif pointer from the add_interface callback.
+ * @link_id: link ID of the AP link
+ * @crit_update_id: &ieee80211_mutable_offsets.crit_update_id of the beacon
+ *	template whose DTIM Beacon frame ended the flag
+ *
+ * For a link of an AP MLD whose beacon template has the Critical Update flag
+ * (%WLAN_CAPABILITY_CRITICAL_UPDATE), a driver with
+ * %NL80211_EXT_FEATURE_BEACON_CRIT_UPDATE that builds its Beacon frames from
+ * ieee80211_beacon_get_template() clears the flag in the frames after the
+ * next DTIM Beacon frame and then calls this function. mac80211 then keeps
+ * the flag out of the beacon template until user space updates the beacon
+ * without it or starts a new critical update, and reports
+ * %NL80211_CMD_CRIT_UPDATE_DONE.
+ * mac80211 ignores the call if @crit_update_id is not that of the current
+ * critical update of the link, so the driver passes the ID of the template
+ * that the device used for the DTIM Beacon frame. A device that does not
+ * name the template in its report lets the driver keep that order itself,
+ * for example by passing the ID of the last template that the device
+ * accepted before the report.
+ * For Beacon frames from ieee80211_beacon_get(), mac80211 does this itself.
+ * mac80211 does not track the flag of a nontransmitted BSSID.
+ *
+ * This function can be called from any context.
+ */
+void ieee80211_crit_update_done(struct ieee80211_vif *vif,
+				unsigned int link_id, u32 crit_update_id);
 
 /**
  * ieee80211_proberesp_get - retrieve a Probe Response template

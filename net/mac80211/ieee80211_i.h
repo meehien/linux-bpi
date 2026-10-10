@@ -299,6 +299,8 @@ struct beacon_data {
 	u8 cntdwn_current_counter;
 	struct cfg80211_mbssid_elems *mbssid_ies;
 	struct cfg80211_rnr_elems *rnr_ies;
+	/* IEEE80211_CRIT_UPDATE() of the critical update of the beacon */
+	s64 crit_update;
 	struct rcu_head rcu_head;
 };
 
@@ -1102,6 +1104,34 @@ struct ieee80211_link_data_managed {
 	int mu_edca_last_param_set;
 };
 
+/**
+ * enum ieee80211_crit_update - Critical Update flag of an AP link
+ * @IEEE80211_CRIT_UPDATE_IDLE: the beacon does not set the flag
+ * @IEEE80211_CRIT_UPDATE_ACTIVE: the beacon sets the flag, and the
+ *	DTIM Beacon frame that ends it is still to come
+ * @IEEE80211_CRIT_UPDATE_DONE: the DTIM Beacon frame went out; the
+ *	flag stays out of the Beacon frames until user space updates
+ *	the beacon without it
+ */
+enum ieee80211_crit_update {
+	IEEE80211_CRIT_UPDATE_IDLE,
+	IEEE80211_CRIT_UPDATE_ACTIVE,
+	IEEE80211_CRIT_UPDATE_DONE,
+};
+
+/* the state and the ID of a critical update change together */
+#define IEEE80211_CRIT_UPDATE(state, id)	((s64)((u64)(id) << 32 | (state)))
+
+static inline enum ieee80211_crit_update ieee80211_crit_update_state(s64 val)
+{
+	return (u32)val;
+}
+
+static inline u32 ieee80211_crit_update_id(s64 val)
+{
+	return (u64)val >> 32;
+}
+
 struct ieee80211_link_data_ap {
 	struct beacon_data __rcu *beacon;
 	struct probe_resp __rcu *probe_resp;
@@ -1113,6 +1143,9 @@ struct ieee80211_link_data_ap {
 	struct cfg80211_beacon_data *next_beacon;
 
 	int dtim_count;
+
+	/* IEEE80211_CRIT_UPDATE() */
+	atomic64_t crit_update;
 };
 
 struct ieee80211_link_data {
@@ -1138,6 +1171,8 @@ struct ieee80211_link_data {
 	struct wiphy_work color_change_finalize_work;
 	struct wiphy_delayed_work color_collision_detect_work;
 	u64 color_bitmap;
+
+	struct wiphy_work crit_update_done_work;
 
 	/* context reservation -- protected with wiphy mutex */
 	struct ieee80211_chanctx *reserved_chanctx;
@@ -2189,6 +2224,12 @@ void ieee80211_color_change_finalize_work(struct wiphy *wiphy,
 					  struct wiphy_work *work);
 void ieee80211_color_collision_detection_work(struct wiphy *wiphy,
 					      struct wiphy_work *work);
+
+/* Critical Update flag handling */
+void ieee80211_crit_update_done_work(struct wiphy *wiphy,
+				     struct wiphy_work *work);
+void ieee80211_link_crit_update_done(struct ieee80211_link_data *link,
+				     s64 crit_update);
 
 /* interface handling */
 #define MAC80211_SUPPORTED_FEATURES_TX	(NETIF_F_IP_CSUM | NETIF_F_IPV6_CSUM | \

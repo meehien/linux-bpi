@@ -1471,6 +1471,40 @@ static void ieee80211_update_ap_bandwidth(struct ieee80211_link_data *link,
 	ieee80211_recalc_chanctx_min_def(local, chanctx);
 }
 
+static bool
+ieee80211_beacon_has_crit_update(struct ieee80211_sub_if_data *sdata,
+				 const struct beacon_data *beacon)
+{
+	const struct ieee80211_mgmt *mgmt = (const void *)beacon->head;
+
+	if (!ieee80211_vif_is_mld(&sdata->vif) ||
+	    beacon->head_len < offsetofend(struct ieee80211_mgmt,
+					   u.beacon.capab_info))
+		return false;
+
+	return mgmt->u.beacon.capab_info &
+	       cpu_to_le16(WLAN_CAPABILITY_CRITICAL_UPDATE);
+}
+
+/* A nontransmitted BSSID sends no Beacon frame of its own, so no DTIM Beacon
+ * frame ends its flag.
+ */
+static s64 ieee80211_link_crit_update_next(struct ieee80211_link_data *link,
+					   const struct beacon_data *beacon,
+					   s64 old, u32 crit_update_id)
+{
+	if (link->conf->nontransmitted ||
+	    !ieee80211_beacon_has_crit_update(link->sdata, beacon))
+		return IEEE80211_CRIT_UPDATE(IEEE80211_CRIT_UPDATE_IDLE, 0);
+
+	if ((crit_update_id && crit_update_id != ieee80211_crit_update_id(old)) ||
+	    ieee80211_crit_update_state(old) == IEEE80211_CRIT_UPDATE_IDLE)
+		return IEEE80211_CRIT_UPDATE(IEEE80211_CRIT_UPDATE_ACTIVE,
+					     crit_update_id);
+
+	return old;
+}
+
 static int
 ieee80211_assign_beacon(struct ieee80211_sub_if_data *sdata,
 			struct ieee80211_link_data *link,
@@ -1486,6 +1520,7 @@ ieee80211_assign_beacon(struct ieee80211_sub_if_data *sdata,
 	int size, err;
 	u64 _changed = BSS_CHANGED_BEACON;
 	struct ieee80211_bss_conf *link_conf = link->conf;
+	s64 crit_update;
 
 	old = sdata_dereference(link->u.ap.beacon, sdata);
 
@@ -1603,8 +1638,16 @@ ieee80211_assign_beacon(struct ieee80211_sub_if_data *sdata,
 		_changed |= BSS_CHANGED_FTM_RESPONDER;
 	}
 
+	crit_update = atomic64_read(&link->u.ap.crit_update);
+	new->crit_update = ieee80211_link_crit_update_next(link, new, crit_update,
+							   params->crit_update_id);
+
 	rcu_assign_pointer(link->u.ap.beacon, new);
 	sdata->u.ap.active = true;
+
+	/* keep the end that a Beacon frame of the old beacon set meanwhile */
+	if (new->crit_update != crit_update)
+		atomic64_set(&link->u.ap.crit_update, new->crit_update);
 
 	if (old)
 		kfree_rcu(old, rcu_head);
@@ -2085,6 +2128,9 @@ static int ieee80211_stop_ap(struct wiphy *wiphy, struct net_device *dev,
 	RCU_INIT_POINTER(link->u.ap.fils_discovery, NULL);
 	RCU_INIT_POINTER(link->u.ap.unsol_bcast_probe_resp, NULL);
 	RCU_INIT_POINTER(link->u.ap.s1g_short_beacon, NULL);
+	atomic64_set(&link->u.ap.crit_update,
+		     IEEE80211_CRIT_UPDATE(IEEE80211_CRIT_UPDATE_IDLE, 0));
+	wiphy_work_cancel(wiphy, &link->crit_update_done_work);
 	kfree_rcu(old_beacon, rcu_head);
 	if (old_probe_resp)
 		kfree_rcu(old_probe_resp, rcu_head);
@@ -4387,6 +4433,7 @@ cfg80211_beacon_dup(struct cfg80211_beacon_data *beacon)
 
 	/* might copy -1, meaning no changes requested */
 	new_beacon->ftm_responder = beacon->ftm_responder;
+	new_beacon->crit_update_id = beacon->crit_update_id;
 	if (beacon->lci) {
 		new_beacon->lci_len = beacon->lci_len;
 		new_beacon->lci = pos;
@@ -5704,6 +5751,67 @@ void ieee80211_color_change_finish(struct ieee80211_vif *vif, u8 link_id)
 	rcu_read_unlock();
 }
 EXPORT_SYMBOL_GPL(ieee80211_color_change_finish);
+
+void ieee80211_crit_update_done_work(struct wiphy *wiphy,
+				     struct wiphy_work *work)
+{
+	struct ieee80211_link_data *link =
+		container_of(work, struct ieee80211_link_data,
+			     crit_update_done_work);
+	struct ieee80211_sub_if_data *sdata = link->sdata;
+	s64 crit_update;
+
+	lockdep_assert_wiphy(wiphy);
+
+	crit_update = atomic64_read(&link->u.ap.crit_update);
+	if (!ieee80211_sdata_running(sdata) ||
+	    ieee80211_crit_update_state(crit_update) !=
+	    IEEE80211_CRIT_UPDATE_DONE)
+		return;
+
+	/* the beacon template of the driver still holds the flag */
+	ieee80211_link_info_change_notify(sdata, link, BSS_CHANGED_BEACON);
+	cfg80211_crit_update_done(sdata->dev, link->link_id,
+				  ieee80211_crit_update_id(crit_update));
+}
+
+/* @crit_update names the critical update that ended, so that the end of an
+ * older one does not end a newer one.
+ */
+void ieee80211_link_crit_update_done(struct ieee80211_link_data *link,
+				     s64 crit_update)
+{
+	u32 id = ieee80211_crit_update_id(crit_update);
+	s64 active = IEEE80211_CRIT_UPDATE(IEEE80211_CRIT_UPDATE_ACTIVE, id);
+
+	if (atomic64_cmpxchg(&link->u.ap.crit_update, active,
+			     IEEE80211_CRIT_UPDATE(IEEE80211_CRIT_UPDATE_DONE,
+						   id)) != active)
+		return;
+
+	wiphy_work_queue(link->sdata->local->hw.wiphy,
+			 &link->crit_update_done_work);
+}
+
+void ieee80211_crit_update_done(struct ieee80211_vif *vif,
+				unsigned int link_id, u32 crit_update_id)
+{
+	struct ieee80211_sub_if_data *sdata = vif_to_sdata(vif);
+	struct ieee80211_link_data *link;
+
+	if (WARN_ON(vif->type != NL80211_IFTYPE_AP ||
+		    link_id >= IEEE80211_MLD_MAX_NUM_LINKS))
+		return;
+
+	rcu_read_lock();
+	link = rcu_dereference(sdata->link[link_id]);
+	if (link)
+		ieee80211_link_crit_update_done(link,
+			IEEE80211_CRIT_UPDATE(IEEE80211_CRIT_UPDATE_ACTIVE,
+					      crit_update_id));
+	rcu_read_unlock();
+}
+EXPORT_SYMBOL_GPL(ieee80211_crit_update_done);
 
 void
 ieee80211_obss_color_collision_notify(struct ieee80211_vif *vif,

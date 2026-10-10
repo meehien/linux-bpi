@@ -133,6 +133,8 @@ void ieee80211_link_init(struct ieee80211_sub_if_data *sdata,
 			ieee80211_color_change_finalize_work);
 	wiphy_delayed_work_init(&link->color_collision_detect_work,
 				ieee80211_color_collision_detection_work);
+	wiphy_work_init(&link->crit_update_done_work,
+			ieee80211_crit_update_done_work);
 	wiphy_hrtimer_work_init(&link->dfs_cac_timer_work,
 				ieee80211_dfs_cac_timer_work);
 
@@ -170,6 +172,8 @@ void ieee80211_link_stop(struct ieee80211_link_data *link)
 			  &link->color_change_finalize_work);
 	wiphy_work_cancel(link->sdata->local->hw.wiphy,
 			  &link->csa.finalize_work);
+	wiphy_work_cancel(link->sdata->local->hw.wiphy,
+			  &link->crit_update_done_work);
 
 	if (link->sdata->wdev.links[link->link_id].cac_started) {
 		wiphy_hrtimer_work_cancel(link->sdata->local->hw.wiphy,

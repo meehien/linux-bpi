@@ -1395,6 +1395,8 @@ struct ieee80211_tdls_data {
 #define WLAN_CAPABILITY_PRIVACY		(1<<4)
 #define WLAN_CAPABILITY_SHORT_PREAMBLE	(1<<5)
 #define WLAN_CAPABILITY_PBCC		(1<<6)
+/* IEEE 802.11be-2024, 9.4.1.4: in an AP affiliated with an AP MLD */
+#define WLAN_CAPABILITY_CRITICAL_UPDATE	(1<<6)
 #define WLAN_CAPABILITY_CHANNEL_AGILITY	(1<<7)
 
 /* 802.11h */

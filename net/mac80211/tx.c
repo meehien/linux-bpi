@@ -5712,6 +5712,46 @@ ieee80211_beacon_add_mbssid(struct sk_buff *skb, struct beacon_data *beacon,
 			     beacon->mbssid_ies->elem[i].len);
 }
 
+static void ieee80211_beacon_crit_update(struct ieee80211_link_data *link,
+					 const struct beacon_data *beacon,
+					 struct sk_buff *skb, u16 tim_offset,
+					 struct ieee80211_mutable_offsets *offs,
+					 bool is_template)
+{
+	s64 crit_update = atomic64_read(&link->u.ap.crit_update);
+	u32 id = ieee80211_crit_update_id(beacon->crit_update);
+	const struct element *tim = (void *)(skb->data + tim_offset);
+	struct ieee80211_mgmt *mgmt = (void *)skb->data;
+
+	if (ieee80211_crit_update_state(beacon->crit_update) ==
+	    IEEE80211_CRIT_UPDATE_IDLE)
+		return;
+
+	/* a beacon update replaced the beacon of this frame meanwhile */
+	if (ieee80211_crit_update_id(crit_update) != id) {
+		if (offs)
+			offs->crit_update_id = id;
+		return;
+	}
+
+	switch (ieee80211_crit_update_state(crit_update)) {
+	case IEEE80211_CRIT_UPDATE_ACTIVE:
+		if (offs)
+			offs->crit_update_id = id;
+
+		/* the flag ends after the DTIM Beacon frame, which keeps it */
+		if (!is_template && !tim->data[0])
+			ieee80211_link_crit_update_done(link, crit_update);
+		break;
+	case IEEE80211_CRIT_UPDATE_DONE:
+		mgmt->u.beacon.capab_info &=
+			~cpu_to_le16(WLAN_CAPABILITY_CRITICAL_UPDATE);
+		break;
+	case IEEE80211_CRIT_UPDATE_IDLE:
+		break;
+	}
+}
+
 static struct sk_buff *
 __ieee80211_beacon_get_ap(struct ieee80211_hw *hw,
 			  struct ieee80211_vif *vif,
@@ -5753,6 +5793,8 @@ __ieee80211_beacon_get_ap(struct ieee80211_hw *hw,
 	skb_put_data(skb, beacon->head, beacon->head_len);
 
 	ieee80211_beacon_add_tim(sdata, link, &ap->ps, skb, is_template);
+	ieee80211_beacon_crit_update(link, beacon, skb, beacon->head_len, offs,
+				     is_template);
 
 	if (offs) {
 		offs->tim_offset = beacon->head_len;
