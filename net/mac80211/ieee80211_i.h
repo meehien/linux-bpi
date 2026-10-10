@@ -1111,6 +1111,8 @@ struct ieee80211_link_data_ap {
 
 	/* to be used after channel switch. */
 	struct cfg80211_beacon_data *next_beacon;
+
+	int dtim_count;
 };
 
 struct ieee80211_link_data {
@@ -2881,7 +2883,7 @@ void ieee80211_dfs_radar_detected_work(struct wiphy *wiphy,
 int ieee80211_send_action_csa(struct ieee80211_sub_if_data *sdata,
 			      struct cfg80211_csa_settings *csa_settings);
 void ieee80211_recalc_sb_count(struct ieee80211_sub_if_data *sdata, u64 tsf);
-void ieee80211_recalc_dtim(struct ieee80211_sub_if_data *sdata, u64 tsf);
+void ieee80211_recalc_dtim(struct ieee80211_link_data *link, u64 tsf);
 
 struct ieee80211_check_combinations_data {
 	const struct cfg80211_chan_def *chandef;

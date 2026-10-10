@@ -5280,6 +5280,10 @@ static void __ieee80211_beacon_add_tim(struct ieee80211_sub_if_data *sdata,
 	bool mcast_traffic = false, have_bits = false;
 	struct ieee80211_bss_conf *link_conf = link->conf;
 	bool s1g = ieee80211_get_link_sband(link)->band == NL80211_BAND_S1GHZ;
+	int *dtim_count = &ps->dtim_count;
+
+	if (sdata->vif.type == NL80211_IFTYPE_AP)
+		dtim_count = &link->u.ap.dtim_count;
 
 	/* Generate bitmap for TIM only if there are any STAs in power save
 	 * mode. */
@@ -5290,19 +5294,19 @@ static void __ieee80211_beacon_add_tim(struct ieee80211_sub_if_data *sdata,
 					  IEEE80211_MAX_AID + 1);
 
 	if (!is_template) {
-		if (ps->dtim_count == 0)
-			ps->dtim_count = link_conf->dtim_period - 1;
+		if (*dtim_count == 0)
+			*dtim_count = link_conf->dtim_period - 1;
 		else
-			ps->dtim_count--;
+			(*dtim_count)--;
 	}
 
 	/* Length is set after parsing the AID bitmap */
 	tim = skb_put(skb, sizeof(struct element));
 	tim->id = WLAN_EID_TIM;
-	skb_put_u8(skb, ps->dtim_count);
+	skb_put_u8(skb, *dtim_count);
 	skb_put_u8(skb, link_conf->dtim_period);
 
-	if (ps->dtim_count == 0 && !skb_queue_empty(&ps->bc_buf))
+	if (*dtim_count == 0 && !skb_queue_empty(&ps->bc_buf))
 		mcast_traffic = true;
 
 	ps->dtim_bc_mc = mcast_traffic;
@@ -6397,6 +6401,7 @@ ieee80211_get_buffered_bc(struct ieee80211_hw *hw,
 	struct ps_data *ps;
 	struct ieee80211_tx_info *info;
 	struct ieee80211_chanctx_conf *chanctx_conf;
+	int dtim_count;
 
 	sdata = vif_to_sdata(vif);
 
@@ -6414,13 +6419,15 @@ ieee80211_get_buffered_bc(struct ieee80211_hw *hw,
 			goto out;
 
 		ps = &sdata->u.ap.ps;
+		dtim_count = sdata->deflink.u.ap.dtim_count;
 	} else if (ieee80211_vif_is_mesh(&sdata->vif)) {
 		ps = &sdata->u.mesh.ps;
+		dtim_count = ps->dtim_count;
 	} else {
 		goto out;
 	}
 
-	if (ps->dtim_count != 0 || !ps->dtim_bc_mc)
+	if (dtim_count != 0 || !ps->dtim_bc_mc)
 		goto out; /* send buffered bc/mc only after DTIM beacon */
 
 	while (1) {

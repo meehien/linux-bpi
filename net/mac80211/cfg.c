@@ -1923,7 +1923,7 @@ static int ieee80211_start_ap(struct wiphy *wiphy, struct net_device *dev,
 	}
 
 	tsf = drv_get_tsf(local, sdata);
-	ieee80211_recalc_dtim(sdata, tsf);
+	ieee80211_recalc_dtim(link, tsf);
 
 	if (link->u.ap.s1g_short_beacon)
 		ieee80211_recalc_sb_count(sdata, tsf);

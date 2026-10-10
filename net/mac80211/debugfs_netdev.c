@@ -602,7 +602,7 @@ IEEE80211_IF_FILE_RW(tdls_wider_bw);
 /* AP attributes */
 IEEE80211_IF_FILE(num_mcast_sta, u.ap.num_mcast_sta, ATOMIC);
 IEEE80211_IF_FILE(num_sta_ps, u.ap.ps.num_sta_ps, ATOMIC);
-IEEE80211_IF_FILE(dtim_count, u.ap.ps.dtim_count, DEC);
+IEEE80211_IF_LINK_FILE(dtim_count, u.ap.dtim_count, DEC);
 IEEE80211_IF_FILE(num_mcast_sta_vlan, u.vlan.num_mcast_sta, ATOMIC);
 
 static ssize_t ieee80211_if_fmt_num_buffered_multicast(
@@ -709,7 +709,7 @@ static ssize_t ieee80211_if_parse_tsf(
 		}
 	}
 
-	ieee80211_recalc_dtim(sdata, drv_get_tsf(local, sdata));
+	ieee80211_recalc_dtim(&sdata->deflink, drv_get_tsf(local, sdata));
 	return buflen;
 }
 IEEE80211_IF_FILE_RW(tsf);
@@ -862,7 +862,6 @@ static void add_ap_files(struct ieee80211_sub_if_data *sdata)
 {
 	DEBUGFS_ADD(num_mcast_sta);
 	DEBUGFS_ADD(num_sta_ps);
-	DEBUGFS_ADD(dtim_count);
 	DEBUGFS_ADD(num_buffered_multicast);
 	DEBUGFS_ADD_MODE(tkip_mic_test, 0200);
 	DEBUGFS_ADD_MODE(multicast_to_unicast, 0600);
@@ -999,6 +998,9 @@ static void add_link_files(struct ieee80211_link_data *link,
 	switch (link->sdata->vif.type) {
 	case NL80211_IFTYPE_STATION:
 		DEBUGFS_ADD_MODE(dentry, smps, 0600);
+		break;
+	case NL80211_IFTYPE_AP:
+		DEBUGFS_ADD(dentry, dtim_count);
 		break;
 	default:
 		break;
