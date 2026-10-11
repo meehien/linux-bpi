@@ -3194,6 +3194,49 @@ TRACE_EVENT(rdev_set_ttlm,
 		  WIPHY_PR_ARG, NETDEV_PR_ARG)
 );
 
+TRACE_EVENT(rdev_adv_ttlm_request,
+	TP_PROTO(struct wiphy *wiphy, struct net_device *netdev,
+		 struct cfg80211_adv_ttlm_params *params),
+	TP_ARGS(wiphy, netdev, params),
+	TP_STRUCT__entry(
+		WIPHY_ENTRY
+		NETDEV_ENTRY
+		__field(u16, links)
+		__field(u32, switch_time)
+		__field(u32, duration)
+		__field(u64, cookie)
+	),
+	TP_fast_assign(
+		WIPHY_ASSIGN;
+		NETDEV_ASSIGN;
+		__entry->links = params->links;
+		__entry->switch_time = params->switch_time;
+		__entry->duration = params->duration;
+		__entry->cookie = params->cookie;
+	),
+	TP_printk(WIPHY_PR_FMT ", " NETDEV_PR_FMT
+		  ", links: 0x%x, switch_time: %u, duration: %u, cookie: %llu",
+		  WIPHY_PR_ARG, NETDEV_PR_ARG, __entry->links,
+		  __entry->switch_time, __entry->duration, __entry->cookie)
+);
+
+TRACE_EVENT(rdev_adv_ttlm_cancel,
+	TP_PROTO(struct wiphy *wiphy, struct net_device *netdev, u64 cookie),
+	TP_ARGS(wiphy, netdev, cookie),
+	TP_STRUCT__entry(
+		WIPHY_ENTRY
+		NETDEV_ENTRY
+		__field(u64, cookie)
+	),
+	TP_fast_assign(
+		WIPHY_ASSIGN;
+		NETDEV_ASSIGN;
+		__entry->cookie = cookie;
+	),
+	TP_printk(WIPHY_PR_FMT ", " NETDEV_PR_FMT ", cookie: %llu",
+		  WIPHY_PR_ARG, NETDEV_PR_ARG, __entry->cookie)
+);
+
 TRACE_EVENT(rdev_set_epcs,
 	TP_PROTO(struct wiphy *wiphy, struct net_device *netdev,
 		 bool val),
@@ -4248,6 +4291,33 @@ TRACE_EVENT(cfg80211_crit_update_done,
 	),
 	TP_printk(NETDEV_PR_FMT ", link_id:%u, crit_update_id:%u",
 		  NETDEV_PR_ARG, __entry->link_id, __entry->crit_update_id)
+);
+
+TRACE_EVENT(cfg80211_adv_ttlm_notify,
+	TP_PROTO(struct net_device *netdev,
+		 const struct cfg80211_adv_ttlm_event *event),
+	TP_ARGS(netdev, event),
+	TP_STRUCT__entry(
+		NETDEV_ENTRY
+		__field(u32, cmd)
+		__field(u64, cookie)
+		__field(unsigned int, link_id)
+		__field(u16, switch_tsf)
+		__field(u64, tbtt_boottime)
+	),
+	TP_fast_assign(
+		NETDEV_ASSIGN;
+		__entry->cmd = event->cmd;
+		__entry->cookie = event->cookie;
+		__entry->link_id = event->link_id;
+		__entry->switch_tsf = event->switch_tsf;
+		__entry->tbtt_boottime = event->tbtt_boottime;
+	),
+	TP_printk(NETDEV_PR_FMT
+		  ", cmd:%x, cookie:%llu, link_id:%u, switch_tsf:%u, tbtt_boottime:%llu",
+		  NETDEV_PR_ARG, __entry->cmd, __entry->cookie,
+		  __entry->link_id, __entry->switch_tsf,
+		  __entry->tbtt_boottime)
 );
 
 TRACE_EVENT(cfg80211_mlo_reconf_add_done,

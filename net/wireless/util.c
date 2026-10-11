@@ -21,6 +21,7 @@
 #include <linux/bitfield.h>
 #include <linux/nospec.h>
 #include "core.h"
+#include "nl80211.h"
 #include "rdev-ops.h"
 
 
@@ -1317,6 +1318,7 @@ int cfg80211_change_iface(struct cfg80211_registered_device *rdev,
 
 		cfg80211_process_rdev_events(rdev);
 		cfg80211_mlme_purge_registrations(dev->ieee80211_ptr);
+		nl80211_adv_ttlm_drop(dev->ieee80211_ptr);
 
 		memset(&dev->ieee80211_ptr->u, 0,
 		       sizeof(dev->ieee80211_ptr->u));

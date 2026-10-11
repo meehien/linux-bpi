@@ -693,6 +693,11 @@ static const struct netlink_range_validation nl80211_punct_bitmap_range = {
 	.max = 0xffff,
 };
 
+static const struct netlink_range_validation nl80211_adv_ttlm_range[] = {
+	{ .min = 1, .max = 0xffff },	/* NL80211_ATTR_MLO_ADV_TTLM_SWITCH_TIME */
+	{ .min = 1, .max = 0xffffff },	/* NL80211_ATTR_MLO_ADV_TTLM_DURATION */
+};
+
 static const struct netlink_range_validation q_range = {
 	.max = INT_MAX,
 };
@@ -1098,6 +1103,13 @@ static const struct nla_policy nl80211_policy[NUM_NL80211_ATTR] = {
 	[NL80211_ATTR_STA_DUMP_LINK_STATS] = { .type = NLA_FLAG },
 	[NL80211_ATTR_FRAME_NO_STA] = { .type = NLA_FLAG },
 	[NL80211_ATTR_CRIT_UPDATE_ID] = NLA_POLICY_MIN(NLA_U32, 1),
+	[NL80211_ATTR_MLO_ADV_TTLM_LINKS] = NLA_POLICY_MIN(NLA_U16, 1),
+	[NL80211_ATTR_MLO_ADV_TTLM_SWITCH_TIME] =
+		NLA_POLICY_FULL_RANGE(NLA_U32, &nl80211_adv_ttlm_range[0]),
+	[NL80211_ATTR_MLO_ADV_TTLM_DURATION] =
+		NLA_POLICY_FULL_RANGE(NLA_U32, &nl80211_adv_ttlm_range[1]),
+	[NL80211_ATTR_MLO_ADV_TTLM_SWITCH_TSF] = { .type = NLA_U16 },
+	[NL80211_ATTR_MLO_ADV_TTLM_TBTT_BOOTTIME] = { .type = NLA_U64 },
 };
 
 /* policy for the key attributes */
@@ -19325,6 +19337,90 @@ nl80211_set_ttlm(struct sk_buff *skb, struct genl_info *info)
 	return rdev_set_ttlm(rdev, dev, &params);
 }
 
+static int
+nl80211_adv_ttlm_request(struct sk_buff *skb, struct genl_info *info)
+{
+	struct cfg80211_registered_device *rdev = info->user_ptr[0];
+	struct cfg80211_adv_ttlm_params params = {};
+	struct net_device *dev = info->user_ptr[1];
+	struct wireless_dev *wdev = dev->ieee80211_ptr;
+	unsigned int link_id;
+	unsigned long links;
+	struct sk_buff *msg;
+	u64 cookie;
+	void *hdr;
+	int err;
+
+	if (!rdev->ops->adv_ttlm_request ||
+	    !wiphy_ext_feature_isset(&rdev->wiphy,
+				     NL80211_EXT_FEATURE_AP_ADV_TTLM) ||
+	    !wiphy_ext_feature_isset(&rdev->wiphy,
+				     NL80211_EXT_FEATURE_BEACON_CRIT_UPDATE))
+		return -EOPNOTSUPP;
+
+	if (wdev->iftype != NL80211_IFTYPE_AP || !wdev->valid_links)
+		return -EOPNOTSUPP;
+
+	if (!info->attrs[NL80211_ATTR_MLO_ADV_TTLM_LINKS] ||
+	    !info->attrs[NL80211_ATTR_MLO_ADV_TTLM_SWITCH_TIME] ||
+	    !info->attrs[NL80211_ATTR_MLO_ADV_TTLM_DURATION])
+		return -EINVAL;
+
+	params.links = nla_get_u16(info->attrs[NL80211_ATTR_MLO_ADV_TTLM_LINKS]);
+	params.switch_time =
+		nla_get_u32(info->attrs[NL80211_ATTR_MLO_ADV_TTLM_SWITCH_TIME]);
+	params.duration =
+		nla_get_u32(info->attrs[NL80211_ATTR_MLO_ADV_TTLM_DURATION]);
+
+	if ((params.links & ~wdev->valid_links) ||
+	    params.links == wdev->valid_links)
+		return -EINVAL;
+
+	links = params.links;
+	for_each_set_bit(link_id, &links, IEEE80211_MLD_MAX_NUM_LINKS)
+		if (!wdev->links[link_id].ap.beacon_interval)
+			return -ENOLINK;
+
+	msg = nlmsg_new(NLMSG_DEFAULT_SIZE, GFP_KERNEL);
+	if (!msg)
+		return -ENOMEM;
+
+	hdr = nl80211hdr_put(msg, info->snd_portid, info->snd_seq, 0,
+			     NL80211_CMD_ADV_TTLM_REQUEST);
+	if (!hdr) {
+		err = -ENOBUFS;
+		goto free_msg;
+	}
+
+	cookie = cfg80211_assign_cookie(rdev);
+	if (nla_put_u64_64bit(msg, NL80211_ATTR_COOKIE, cookie,
+			      NL80211_ATTR_PAD)) {
+		err = -ENOBUFS;
+		goto free_msg;
+	}
+
+	if (atomic64_cmpxchg(&wdev->u.ap.adv_ttlm_cookie, 0, cookie)) {
+		err = -EBUSY;
+		goto free_msg;
+	}
+
+	params.cookie = cookie;
+
+	err = rdev_adv_ttlm_request(rdev, dev, &params);
+	if (err) {
+		atomic64_set(&wdev->u.ap.adv_ttlm_cookie, 0);
+		goto free_msg;
+	}
+
+	genlmsg_end(msg, hdr);
+
+	return genlmsg_reply(msg, info);
+
+ free_msg:
+	nlmsg_free(msg);
+	return err;
+}
+
 static int nl80211_assoc_ml_reconf(struct sk_buff *skb, struct genl_info *info)
 {
 	struct cfg80211_registered_device *rdev = info->user_ptr[0];
@@ -20629,6 +20725,12 @@ static const struct genl_small_ops nl80211_small_ops[] = {
 		.internal_flags = IFLAGS(NL80211_FLAG_NEED_NETDEV_UP),
 	},
 	{
+		.cmd = NL80211_CMD_ADV_TTLM_REQUEST,
+		.doit = nl80211_adv_ttlm_request,
+		.flags = GENL_UNS_ADMIN_PERM,
+		.internal_flags = IFLAGS(NL80211_FLAG_NEED_NETDEV_UP),
+	},
+	{
 		.cmd = NL80211_CMD_ASSOC_MLO_RECONF,
 		.doit = nl80211_assoc_ml_reconf,
 		.flags = GENL_UNS_ADMIN_PERM,
@@ -21608,6 +21710,142 @@ void cfg80211_crit_update_done(struct net_device *dev, unsigned int link_id,
 	nlmsg_free(msg);
 }
 EXPORT_SYMBOL(cfg80211_crit_update_done);
+
+static struct sk_buff *
+nl80211_adv_ttlm_msg(struct net_device *dev,
+		     const struct cfg80211_adv_ttlm_event *event, gfp_t gfp)
+{
+	struct wireless_dev *wdev = dev->ieee80211_ptr;
+	struct cfg80211_registered_device *rdev = wiphy_to_rdev(wdev->wiphy);
+	struct sk_buff *msg;
+	void *hdr;
+
+	msg = nlmsg_new(NLMSG_DEFAULT_SIZE, gfp);
+	if (!msg)
+		return NULL;
+
+	hdr = nl80211hdr_put(msg, 0, 0, 0, event->cmd);
+	if (!hdr)
+		goto nla_put_failure;
+
+	if (nla_put_u32(msg, NL80211_ATTR_WIPHY, rdev->wiphy_idx) ||
+	    nla_put_u32(msg, NL80211_ATTR_IFINDEX, dev->ifindex) ||
+	    nla_put_u64_64bit(msg, NL80211_ATTR_WDEV, wdev_id(wdev),
+			      NL80211_ATTR_PAD) ||
+	    nla_put_u64_64bit(msg, NL80211_ATTR_COOKIE, event->cookie,
+			      NL80211_ATTR_PAD))
+		goto nla_put_failure;
+
+	if (event->cmd == NL80211_CMD_ADV_TTLM_STARTED &&
+	    (nla_put_u8(msg, NL80211_ATTR_MLO_LINK_ID, event->link_id) ||
+	     nla_put_u16(msg, NL80211_ATTR_MLO_ADV_TTLM_SWITCH_TSF,
+			 event->switch_tsf)))
+		goto nla_put_failure;
+
+	if (event->cmd != NL80211_CMD_ADV_TTLM_ENDED && event->tbtt_boottime &&
+	    nla_put_u64_64bit(msg, NL80211_ATTR_MLO_ADV_TTLM_TBTT_BOOTTIME,
+			      event->tbtt_boottime, NL80211_ATTR_PAD))
+		goto nla_put_failure;
+
+	genlmsg_end(msg, hdr);
+
+	return msg;
+
+ nla_put_failure:
+	nlmsg_free(msg);
+	return NULL;
+}
+
+void cfg80211_adv_ttlm_notify(struct net_device *dev,
+			      const struct cfg80211_adv_ttlm_event *event,
+			      gfp_t gfp)
+{
+	struct wireless_dev *wdev = dev->ieee80211_ptr;
+	atomic64_t *cookie = &wdev->u.ap.adv_ttlm_cookie;
+	struct sk_buff *msg;
+	unsigned long flags;
+
+	trace_cfg80211_adv_ttlm_notify(dev, event);
+
+	if (WARN_ON(event->cmd != NL80211_CMD_ADV_TTLM_STARTED &&
+		    event->cmd != NL80211_CMD_ADV_TTLM_ESTABLISHED &&
+		    event->cmd != NL80211_CMD_ADV_TTLM_ENDED))
+		return;
+
+	/* A late step of a mapping that ended. The interface down and a type
+	 * change end each mapping, and u.ap is void after a type change.
+	 */
+	if (wdev->iftype != NL80211_IFTYPE_AP || !event->cookie ||
+	    atomic64_read(cookie) != event->cookie)
+		return;
+
+	if (WARN_ON(event->cmd == NL80211_CMD_ADV_TTLM_STARTED &&
+		    !(wdev->valid_links & BIT(event->link_id))))
+		return;
+
+	msg = nl80211_adv_ttlm_msg(dev, event, gfp);
+
+	/* No event of a mapping goes out after the end of the mapping. The end
+	 * clears the cookie also where its event cannot go out.
+	 */
+	spin_lock_irqsave(&wdev->event_lock, flags);
+	if (atomic64_read(cookie) != event->cookie ||
+	    (event->cmd == NL80211_CMD_ADV_TTLM_ENDED &&
+	     atomic64_cmpxchg(cookie, event->cookie, 0) != event->cookie)) {
+		spin_unlock_irqrestore(&wdev->event_lock, flags);
+		nlmsg_free(msg);
+		return;
+	}
+
+	if (msg)
+		genlmsg_multicast_netns(&nl80211_fam, wiphy_net(wdev->wiphy),
+					msg, 0, NL80211_MCGRP_MLME, GFP_ATOMIC);
+	spin_unlock_irqrestore(&wdev->event_lock, flags);
+}
+EXPORT_SYMBOL(cfg80211_adv_ttlm_notify);
+
+void nl80211_adv_ttlm_stop(struct cfg80211_registered_device *rdev,
+			   struct wireless_dev *wdev)
+{
+	u64 cookie = atomic64_read(&wdev->u.ap.adv_ttlm_cookie);
+
+	lockdep_assert_wiphy(wdev->wiphy);
+
+	/* the mapping lasts until the driver reports its end */
+	if (!cookie || cookie == wdev->u.ap.adv_ttlm_cancelled)
+		return;
+
+	wdev->u.ap.adv_ttlm_cancelled = cookie;
+	rdev_adv_ttlm_cancel(rdev, wdev->netdev, cookie);
+}
+
+/* An interface that went down or changes its type has no BSS, so no mapping
+ * is in force, and the driver need not report the end any more.
+ */
+void nl80211_adv_ttlm_drop(struct wireless_dev *wdev)
+{
+	struct cfg80211_adv_ttlm_event event = {
+		.cmd = NL80211_CMD_ADV_TTLM_ENDED,
+	};
+	unsigned long flags;
+	struct sk_buff *msg;
+
+	lockdep_assert_wiphy(wdev->wiphy);
+
+	if (wdev->iftype != NL80211_IFTYPE_AP)
+		return;
+
+	spin_lock_irqsave(&wdev->event_lock, flags);
+	event.cookie = atomic64_xchg(&wdev->u.ap.adv_ttlm_cookie, 0);
+	spin_unlock_irqrestore(&wdev->event_lock, flags);
+	if (!event.cookie)
+		return;
+
+	msg = nl80211_adv_ttlm_msg(wdev->netdev, &event, GFP_KERNEL);
+	if (msg)
+		genlmsg_multicast_netns(&nl80211_fam, wiphy_net(wdev->wiphy),
+					msg, 0, NL80211_MCGRP_MLME, GFP_KERNEL);
+}
 
 void nl80211_mlo_reconf_add_done(struct net_device *dev,
 				 struct cfg80211_mlo_reconf_done_data *data)

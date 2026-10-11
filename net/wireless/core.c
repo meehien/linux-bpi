@@ -1768,6 +1768,8 @@ static int cfg80211_netdev_notifier_call(struct notifier_block *nb,
 	case NETDEV_DOWN:
 		wiphy_lock(&rdev->wiphy);
 		cfg80211_update_iface_num(rdev, wdev->iftype, -1);
+		/* after the driver removed the interface in ndo_stop */
+		nl80211_adv_ttlm_drop(wdev);
 		if (rdev->scan_req && rdev->scan_req->req.wdev == wdev) {
 			if (!rdev->scan_req->notified &&
 			    (!rdev->int_scan_req ||

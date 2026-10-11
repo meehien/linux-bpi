@@ -1596,6 +1596,34 @@ rdev_set_ttlm(struct cfg80211_registered_device *rdev,
 	return ret;
 }
 
+static inline int
+rdev_adv_ttlm_request(struct cfg80211_registered_device *rdev,
+		      struct net_device *dev,
+		      struct cfg80211_adv_ttlm_params *params)
+{
+	struct wiphy *wiphy = &rdev->wiphy;
+	int ret = -EOPNOTSUPP;
+
+	trace_rdev_adv_ttlm_request(wiphy, dev, params);
+	if (rdev->ops->adv_ttlm_request)
+		ret = rdev->ops->adv_ttlm_request(wiphy, dev, params);
+	trace_rdev_return_int(wiphy, ret);
+
+	return ret;
+}
+
+static inline void
+rdev_adv_ttlm_cancel(struct cfg80211_registered_device *rdev,
+		     struct net_device *dev, u64 cookie)
+{
+	struct wiphy *wiphy = &rdev->wiphy;
+
+	trace_rdev_adv_ttlm_cancel(wiphy, dev, cookie);
+	if (rdev->ops->adv_ttlm_cancel)
+		rdev->ops->adv_ttlm_cancel(wiphy, dev, cookie);
+	trace_rdev_return_void(wiphy);
+}
+
 static inline u32
 rdev_get_radio_mask(struct cfg80211_registered_device *rdev,
 		    struct net_device *dev)

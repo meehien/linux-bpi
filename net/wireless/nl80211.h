@@ -120,6 +120,9 @@ nl80211_radar_notify(struct cfg80211_registered_device *rdev,
 		     struct net_device *netdev, gfp_t gfp);
 
 void nl80211_send_ap_stopped(struct wireless_dev *wdev, unsigned int link_id);
+void nl80211_adv_ttlm_stop(struct cfg80211_registered_device *rdev,
+			   struct wireless_dev *wdev);
+void nl80211_adv_ttlm_drop(struct wireless_dev *wdev);
 
 void cfg80211_free_coalesce(struct cfg80211_coalesce *coalesce);
 

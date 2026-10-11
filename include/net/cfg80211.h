@@ -1884,6 +1884,49 @@ struct cfg80211_ttlm_params {
 };
 
 /**
+ * struct cfg80211_adv_ttlm_params - advertised TID-to-link mapping
+ *
+ * Used with %NL80211_CMD_ADV_TTLM_REQUEST.
+ *
+ * @links: bitmap of the link IDs to which all TIDs map, in both directions
+ * @switch_time: TUs from the request to the establishment of the mapping, at
+ *	most 0xffff
+ * @duration: TUs that the mapping lasts once established, at most 0xffffff
+ * @cookie: cookie of the mapping, set by cfg80211; the driver passes it back
+ *	in each &struct cfg80211_adv_ttlm_event of the mapping
+ */
+struct cfg80211_adv_ttlm_params {
+	u16 links;
+	u32 switch_time;
+	u32 duration;
+	u64 cookie;
+};
+
+/**
+ * struct cfg80211_adv_ttlm_event - step of an advertised TID-to-link mapping
+ *
+ * Used with cfg80211_adv_ttlm_notify().
+ *
+ * @cmd: %NL80211_CMD_ADV_TTLM_STARTED, %NL80211_CMD_ADV_TTLM_ESTABLISHED or
+ *	%NL80211_CMD_ADV_TTLM_ENDED
+ * @cookie: &cfg80211_adv_ttlm_params.cookie of the mapping
+ * @link_id: link ID, with %NL80211_CMD_ADV_TTLM_STARTED only
+ * @switch_tsf: Mapping Switch Time field of the link, with
+ *	%NL80211_CMD_ADV_TTLM_STARTED only
+ * @tbtt_boottime: CLOCK_BOOTTIME in ns of a TBTT, 0 if not known: with
+ *	%NL80211_CMD_ADV_TTLM_STARTED the first TBTT of the link at or after
+ *	the establishment, with %NL80211_CMD_ADV_TTLM_ESTABLISHED the TBTT at
+ *	which the mapping was established
+ */
+struct cfg80211_adv_ttlm_event {
+	enum nl80211_commands cmd;
+	u64 cookie;
+	unsigned int link_id;
+	u16 switch_tsf;
+	u64 tbtt_boottime;
+};
+
+/**
  * struct station_parameters - station parameters
  *
  * Used to change and create a new station.
@@ -5274,6 +5317,22 @@ struct mgmt_frame_regs {
  *
  * @set_hw_timestamp: Enable/disable HW timestamping of TM/FTM frames.
  * @set_ttlm: set the TID to link mapping.
+ * @adv_ttlm_request: advertise a TID-to-link mapping of an AP MLD, see
+ *	%NL80211_CMD_ADV_TTLM_REQUEST. cfg80211 calls it only while no mapping
+ *	is requested or established. The driver reports each step with
+ *	cfg80211_adv_ttlm_notify(). It also reports the end of a mapping that
+ *	the device lost, for example in a hardware restart, which cfg80211
+ *	does not see. When the interface goes down or changes its type,
+ *	cfg80211 ends the mapping itself and ignores a later report of it.
+ *	(invoked with the wiphy mutex held)
+ * @adv_ttlm_cancel: cancel the advertised TID-to-link mapping with the given
+ *	cookie. cfg80211 calls it once, when a link of the AP MLD stops before
+ *	the end of the mapping. The driver stops the mapping in the device if
+ *	it can. It reports %NL80211_CMD_ADV_TTLM_ENDED when the device ended
+ *	the mapping, which can be at its regular end or after a hardware
+ *	restart. Until then, cfg80211 keeps the mapping and rejects a new
+ *	request. The driver ignores the cookie of a mapping that ended already.
+ *	(invoked with the wiphy mutex held)
  * @set_epcs: Enable/Disable EPCS for station mode.
  * @get_radio_mask: get bitmask of radios in use.
  *	(invoked with the wiphy mutex held)
@@ -5660,6 +5719,10 @@ struct cfg80211_ops {
 				    struct cfg80211_set_hw_timestamp *hwts);
 	int	(*set_ttlm)(struct wiphy *wiphy, struct net_device *dev,
 			    struct cfg80211_ttlm_params *params);
+	int	(*adv_ttlm_request)(struct wiphy *wiphy, struct net_device *dev,
+				    struct cfg80211_adv_ttlm_params *params);
+	void	(*adv_ttlm_cancel)(struct wiphy *wiphy, struct net_device *dev,
+				   u64 cookie);
 	u32	(*get_radio_mask)(struct wiphy *wiphy, struct net_device *dev);
 	int     (*assoc_ml_reconf)(struct wiphy *wiphy, struct net_device *dev,
 				   struct cfg80211_ml_reconf_req *req);
@@ -7321,6 +7384,8 @@ struct wireless_dev {
 			struct cfg80211_chan_def preset_chandef;
 			u8 ssid[IEEE80211_MAX_SSID_LEN];
 			u8 ssid_len;
+			atomic64_t adv_ttlm_cookie;
+			u64 adv_ttlm_cancelled;
 		} ap;
 		struct {
 			struct cfg80211_internal_bss *current_bss;
@@ -10793,6 +10858,19 @@ void cfg80211_links_removed(struct net_device *dev, u16 link_mask);
  */
 void cfg80211_crit_update_done(struct net_device *dev, unsigned int link_id,
 			       u32 crit_update_id);
+
+/**
+ * cfg80211_adv_ttlm_notify - notify about an advertised TID-to-link mapping
+ * @dev: network device of the AP MLD
+ * @event: the step of the mapping
+ * @gfp: allocation flags
+ *
+ * cfg80211 drops a notification whose cookie is not that of the mapping
+ * that is requested or established, see %NL80211_CMD_ADV_TTLM_REQUEST.
+ */
+void cfg80211_adv_ttlm_notify(struct net_device *dev,
+			      const struct cfg80211_adv_ttlm_event *event,
+			      gfp_t gfp);
 
 /**
  * struct cfg80211_mlo_reconf_done_data - MLO reconfiguration data
