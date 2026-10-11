@@ -1780,6 +1780,42 @@ drv_can_neg_ttlm(struct ieee80211_local *local,
 	return res;
 }
 
+static inline int
+drv_adv_ttlm_request(struct ieee80211_local *local,
+		     struct ieee80211_sub_if_data *sdata,
+		     struct cfg80211_adv_ttlm_params *params)
+{
+	int ret = -EOPNOTSUPP;
+
+	might_sleep();
+	lockdep_assert_wiphy(local->hw.wiphy);
+	if (!check_sdata_in_driver(sdata))
+		return -EIO;
+
+	trace_drv_adv_ttlm_request(local, sdata, params);
+	if (local->ops->adv_ttlm_request)
+		ret = local->ops->adv_ttlm_request(&local->hw, &sdata->vif,
+						   params);
+	trace_drv_return_int(local, ret);
+
+	return ret;
+}
+
+static inline void
+drv_adv_ttlm_cancel(struct ieee80211_local *local,
+		    struct ieee80211_sub_if_data *sdata, u64 cookie)
+{
+	might_sleep();
+	lockdep_assert_wiphy(local->hw.wiphy);
+	if (!check_sdata_in_driver(sdata))
+		return;
+
+	trace_drv_adv_ttlm_cancel(local, sdata, cookie);
+	if (local->ops->adv_ttlm_cancel)
+		local->ops->adv_ttlm_cancel(&local->hw, &sdata->vif, cookie);
+	trace_drv_return_void(local);
+}
+
 static inline void
 drv_prep_add_interface(struct ieee80211_local *local,
 		       enum nl80211_iftype type)

@@ -5752,6 +5752,36 @@ void ieee80211_color_change_finish(struct ieee80211_vif *vif, u8 link_id)
 }
 EXPORT_SYMBOL_GPL(ieee80211_color_change_finish);
 
+void ieee80211_adv_ttlm_notify(struct ieee80211_vif *vif,
+			       const struct cfg80211_adv_ttlm_event *event,
+			       gfp_t gfp)
+{
+	struct ieee80211_sub_if_data *sdata = vif_to_sdata(vif);
+
+	cfg80211_adv_ttlm_notify(sdata->dev, event, gfp);
+}
+EXPORT_SYMBOL_GPL(ieee80211_adv_ttlm_notify);
+
+void ieee80211_adv_ttlm_duration_set(struct ieee80211_vif *vif,
+				     unsigned int link_id, s32 duration)
+{
+	struct ieee80211_sub_if_data *sdata = vif_to_sdata(vif);
+	struct ieee80211_link_data *link;
+
+	if (WARN_ON(vif->type != NL80211_IFTYPE_AP ||
+		    link_id >= IEEE80211_MLD_MAX_NUM_LINKS))
+		return;
+
+	rcu_read_lock();
+	link = rcu_dereference(sdata->link[link_id]);
+	if (link)
+		WRITE_ONCE(link->u.ap.adv_ttlm_duration,
+			   duration < 0 ? 0 :
+			   IEEE80211_ADV_TTLM_DURATION_SET | duration);
+	rcu_read_unlock();
+}
+EXPORT_SYMBOL_GPL(ieee80211_adv_ttlm_duration_set);
+
 void ieee80211_crit_update_done_work(struct wiphy *wiphy,
 				     struct wiphy_work *work)
 {
@@ -6070,6 +6100,28 @@ ieee80211_set_ttlm(struct wiphy *wiphy, struct net_device *dev,
 }
 
 static int
+ieee80211_adv_ttlm_request(struct wiphy *wiphy, struct net_device *dev,
+			   struct cfg80211_adv_ttlm_params *params)
+{
+	struct ieee80211_sub_if_data *sdata = IEEE80211_DEV_TO_SUB_IF(dev);
+
+	if (sdata->vif.type != NL80211_IFTYPE_AP ||
+	    !ieee80211_vif_is_mld(&sdata->vif))
+		return -EOPNOTSUPP;
+
+	return drv_adv_ttlm_request(sdata->local, sdata, params);
+}
+
+static void
+ieee80211_adv_ttlm_cancel(struct wiphy *wiphy, struct net_device *dev,
+			  u64 cookie)
+{
+	struct ieee80211_sub_if_data *sdata = IEEE80211_DEV_TO_SUB_IF(dev);
+
+	drv_adv_ttlm_cancel(sdata->local, sdata, cookie);
+}
+
+static int
 ieee80211_assoc_ml_reconf(struct wiphy *wiphy, struct net_device *dev,
 			  struct cfg80211_ml_reconf_req *req)
 {
@@ -6225,6 +6277,8 @@ const struct cfg80211_ops mac80211_config_ops = {
 	.del_link_station = ieee80211_del_link_station,
 	.set_hw_timestamp = ieee80211_set_hw_timestamp,
 	.set_ttlm = ieee80211_set_ttlm,
+	.adv_ttlm_request = ieee80211_adv_ttlm_request,
+	.adv_ttlm_cancel = ieee80211_adv_ttlm_cancel,
 	.get_radio_mask = ieee80211_get_radio_mask,
 	.assoc_ml_reconf = ieee80211_assoc_ml_reconf,
 	.set_epcs = ieee80211_set_epcs,

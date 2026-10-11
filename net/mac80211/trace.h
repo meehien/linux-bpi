@@ -3296,6 +3296,63 @@ TRACE_EVENT(stop_queue,
 	)
 );
 
+TRACE_EVENT(drv_adv_ttlm_request,
+	TP_PROTO(struct ieee80211_local *local,
+		 struct ieee80211_sub_if_data *sdata,
+		 struct cfg80211_adv_ttlm_params *params),
+
+	TP_ARGS(local, sdata, params),
+
+	TP_STRUCT__entry(
+		LOCAL_ENTRY
+		VIF_ENTRY
+		__field(u16, links)
+		__field(u32, switch_time)
+		__field(u32, duration)
+		__field(u64, cookie)
+	),
+
+	TP_fast_assign(
+		LOCAL_ASSIGN;
+		VIF_ASSIGN;
+		__entry->links = params->links;
+		__entry->switch_time = params->switch_time;
+		__entry->duration = params->duration;
+		__entry->cookie = params->cookie;
+	),
+
+	TP_printk(
+		LOCAL_PR_FMT VIF_PR_FMT
+		" links:0x%x switch_time:%u duration:%u cookie:%llu",
+		LOCAL_PR_ARG, VIF_PR_ARG, __entry->links,
+		__entry->switch_time, __entry->duration, __entry->cookie
+	)
+);
+
+TRACE_EVENT(drv_adv_ttlm_cancel,
+	TP_PROTO(struct ieee80211_local *local,
+		 struct ieee80211_sub_if_data *sdata, u64 cookie),
+
+	TP_ARGS(local, sdata, cookie),
+
+	TP_STRUCT__entry(
+		LOCAL_ENTRY
+		VIF_ENTRY
+		__field(u64, cookie)
+	),
+
+	TP_fast_assign(
+		LOCAL_ASSIGN;
+		VIF_ASSIGN;
+		__entry->cookie = cookie;
+	),
+
+	TP_printk(
+		LOCAL_PR_FMT VIF_PR_FMT " cookie:%llu",
+		LOCAL_PR_ARG, VIF_PR_ARG, __entry->cookie
+	)
+);
+
 TRACE_EVENT(drv_can_neg_ttlm,
 	    TP_PROTO(struct ieee80211_local *local,
 		     struct ieee80211_sub_if_data *sdata,

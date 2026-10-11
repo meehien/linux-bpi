@@ -4731,6 +4731,27 @@ struct ieee80211_prep_tx_info {
  *	if the requested TID-To-Link mapping can be accepted or not.
  *	If it's not accepted the driver may suggest a preferred mapping and
  *	modify @ttlm parameter with the suggested TID-to-Link mapping.
+ * @adv_ttlm_request: for an AP MLD, advertise a TID-to-link mapping, see
+ *	%NL80211_CMD_ADV_TTLM_REQUEST. The driver reports each step with
+ *	ieee80211_adv_ttlm_notify(). Once the mapping is established, the
+ *	driver finds the TID-To-Link Mapping element without the Mapping
+ *	Switch Time field in the beacon template and counts its Expected
+ *	Duration field down, or it sets the field with
+ *	ieee80211_adv_ttlm_duration_set(). The driver passes @params->cookie
+ *	back with each step. It also reports the end of a mapping that the
+ *	device lost, for example in a hardware restart, which cfg80211 does
+ *	not see. When the interface goes down or changes its type, cfg80211
+ *	ends the mapping itself and ignores a later report of it. cfg80211
+ *	calls this only while no mapping is requested or established. This
+ *	callback can sleep.
+ * @adv_ttlm_cancel: cancel the advertised TID-to-link mapping of the given
+ *	cookie, when a link of the AP MLD stops before its end. cfg80211 calls
+ *	this once for a mapping. The driver stops the mapping in the device if
+ *	it can, and reports the end with ieee80211_adv_ttlm_notify() when the
+ *	device ended the mapping, which can be at its regular end or after a
+ *	hardware restart. Until then, cfg80211 keeps the mapping and rejects a
+ *	new request. The driver ignores the cookie of a mapping that ended
+ *	already. This callback can sleep.
  * @prep_add_interface: prepare for interface addition. This can be used by
  *      drivers to prepare for the addition of a new interface, e.g., allocate
  *      the needed resources etc. This callback doesn't guarantee that an
@@ -5138,6 +5159,11 @@ struct ieee80211_ops {
 	enum ieee80211_neg_ttlm_res
 	(*can_neg_ttlm)(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 			struct ieee80211_neg_ttlm *ttlm);
+	int (*adv_ttlm_request)(struct ieee80211_hw *hw,
+				struct ieee80211_vif *vif,
+				struct cfg80211_adv_ttlm_params *params);
+	void (*adv_ttlm_cancel)(struct ieee80211_hw *hw,
+				struct ieee80211_vif *vif, u64 cookie);
 	void (*prep_add_interface)(struct ieee80211_hw *hw,
 				   enum nl80211_iftype type);
 	int (*set_eml_op_mode)(struct ieee80211_hw *hw,
@@ -5982,6 +6008,43 @@ bool ieee80211_beacon_cntdwn_is_complete(struct ieee80211_vif *vif,
  * notify mac80211 that the color can be changed
  */
 void ieee80211_color_change_finish(struct ieee80211_vif *vif, u8 link_id);
+
+/**
+ * ieee80211_adv_ttlm_notify - report a step of an advertised TID-to-link mapping
+ * @vif: &struct ieee80211_vif pointer from the add_interface callback.
+ * @event: the step, with the cookie of the request and, for
+ *	%NL80211_CMD_ADV_TTLM_STARTED and %NL80211_CMD_ADV_TTLM_ESTABLISHED,
+ *	the CLOCK_BOOTTIME of the TBTT if the driver knows it
+ * @gfp: allocation flags
+ *
+ * A driver that handles @adv_ttlm_request calls this when it scheduled the
+ * mapping (once for each link), when the mapping is established and when it
+ * ended. cfg80211 drops a notification whose cookie is not that of the
+ * mapping that is requested or established, for example a late step of an
+ * earlier mapping.
+ */
+void ieee80211_adv_ttlm_notify(struct ieee80211_vif *vif,
+			       const struct cfg80211_adv_ttlm_event *event,
+			       gfp_t gfp);
+
+/**
+ * ieee80211_adv_ttlm_duration_set - set the Expected Duration of the
+ *	advertised TID-to-link mapping in the Beacon frames of an AP link
+ * @vif: &struct ieee80211_vif pointer from the add_interface callback.
+ * @link_id: valid link_id during MLO or 0 for non-MLO
+ * @duration: the Expected Duration in TUs, at most 0xffffff, or a negative
+ *	value to keep the field that user space set
+ *
+ * From the next Beacon frame that mac80211 builds for the link, mac80211
+ * writes @duration into the Expected Duration field of each TID-To-Link
+ * Mapping element without the Mapping Switch Time field. mac80211 writes it
+ * before it protects the Beacon frame, so a driver that gets its Beacon
+ * frames from mac80211 uses this instead of a change to the frame.
+ *
+ * This function can be called from any context.
+ */
+void ieee80211_adv_ttlm_duration_set(struct ieee80211_vif *vif,
+				     unsigned int link_id, s32 duration);
 
 /**
  * ieee80211_crit_update_done - notify mac80211 that the Critical Update flag

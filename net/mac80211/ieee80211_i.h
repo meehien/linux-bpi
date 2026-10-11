@@ -1132,6 +1132,8 @@ static inline u32 ieee80211_crit_update_id(s64 val)
 	return (u64)val >> 32;
 }
 
+#define IEEE80211_ADV_TTLM_DURATION_SET	BIT(31)
+
 struct ieee80211_link_data_ap {
 	struct beacon_data __rcu *beacon;
 	struct probe_resp __rcu *probe_resp;
@@ -1146,6 +1148,9 @@ struct ieee80211_link_data_ap {
 
 	/* IEEE80211_CRIT_UPDATE() */
 	atomic64_t crit_update;
+
+	/* IEEE80211_ADV_TTLM_DURATION_SET | duration, or 0 */
+	u32 adv_ttlm_duration;
 };
 
 struct ieee80211_link_data {
