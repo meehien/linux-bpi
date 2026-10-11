@@ -37,6 +37,7 @@ static int ___cfg80211_stop_ap(struct cfg80211_registered_device *rdev,
 	if (!err) {
 		memset(&wdev->links[link_id].ap, 0,
 		       sizeof(wdev->links[link_id].ap));
+		nl80211_adv_ttlm_stop(rdev, wdev);
 
 		if (!cfg80211_beaconing_iface_active(wdev)) {
 			wdev->conn_owner_nlportid = 0;
