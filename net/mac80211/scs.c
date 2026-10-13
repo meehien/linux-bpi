@@ -245,32 +245,96 @@ static void ieee80211_flow_purge(struct ieee80211_if_ap *ap,
 	mscs->n_entries = 0;
 }
 
+static struct ieee80211_flow_entry *
+ieee80211_flow_expired_find(struct ieee80211_mscs_sta *mscs)
+{
+	struct ieee80211_flow_entry *entry;
+
+	lockdep_assert_held(&mscs->lock);
+
+	list_for_each_entry(entry, &mscs->entries, list)
+		if (time_after_eq(jiffies, READ_ONCE(entry->last_update) +
+					   mscs->timeout))
+			return entry;
+
+	return NULL;
+}
+
+/*
+ * An expired entry survives while the hardware still forwards its flow. The
+ * offloaded uplink frames do not reach the learn path, so the flow is dropped
+ * from the hardware, and a changed priority is learned from its next frames.
+ * An entry that does expire is dropped as well, since it carries the learned
+ * priority.
+ */
+static bool ieee80211_flow_entry_refresh(struct ieee80211_sub_if_data *sdata,
+					 struct sta_info *sta,
+					 struct ieee80211_mscs_sta *mscs,
+					 struct ieee80211_flow_entry *entry)
+{
+	struct ieee80211_flow_match match = {
+		.key = &entry->hkey.key,
+		.fields = mscs->layout,
+	};
+	struct ieee80211_flow_stats stats = {};
+	int err;
+
+	err = drv_flow_offload_stats(sdata->local, sta->sdata, sta, &match,
+				     &stats);
+	if (err != -ENOENT)
+		drv_flow_offload_flush(sdata->local, sta->sdata, sta, &match);
+
+	if (err || time_after_eq(jiffies, stats.lastused + mscs->timeout))
+		return false;
+
+	WRITE_ONCE(entry->last_update, stats.lastused);
+
+	return true;
+}
+
 /* Return the time until the next entry expires, zero when none is left */
-static unsigned long ieee80211_flow_gc_sta(struct ieee80211_if_ap *ap,
+static unsigned long ieee80211_flow_gc_sta(struct ieee80211_sub_if_data *sdata,
 					   struct sta_info *sta)
 {
-	struct ieee80211_flow_entry *entry, *tmp;
+	struct ieee80211_flow_entry *entry;
 	struct ieee80211_mscs_sta *mscs;
 	unsigned long delay = 0;
+	unsigned long now;
 
 	mscs = wiphy_dereference(sta->local->hw.wiphy, sta->mscs);
 	if (!mscs)
 		return 0;
 
+	/*
+	 * Entries are freed only by this work and by an MSCS change, both under
+	 * the wiphy lock, so @entry stays valid outside the spinlock.
+	 */
+	while (true) {
+		spin_lock_bh(&mscs->lock);
+		entry = ieee80211_flow_expired_find(mscs);
+		spin_unlock_bh(&mscs->lock);
+		if (!entry)
+			break;
+
+		if (ieee80211_flow_entry_refresh(sdata, sta, mscs, entry))
+			continue;
+
+		spin_lock_bh(&mscs->lock);
+		ieee80211_flow_entry_free(&sdata->u.ap, entry);
+		mscs->n_entries--;
+		spin_unlock_bh(&mscs->lock);
+	}
+
 	spin_lock_bh(&mscs->lock);
 
-	list_for_each_entry_safe(entry, tmp, &mscs->entries, list) {
+	now = jiffies;
+	list_for_each_entry(entry, &mscs->entries, list) {
 		unsigned long dead = READ_ONCE(entry->last_update) +
 				     mscs->timeout;
+		unsigned long left = time_after(dead, now) ? dead - now : 1;
 
-		if (time_after_eq(jiffies, dead)) {
-			ieee80211_flow_entry_free(ap, entry);
-			mscs->n_entries--;
-			continue;
-		}
-
-		if (!delay || time_before(dead, jiffies + delay))
-			delay = dead - jiffies;
+		if (!delay || left < delay)
+			delay = left;
 	}
 
 	spin_unlock_bh(&mscs->lock);
@@ -306,7 +370,7 @@ static void ieee80211_flow_gc_work(struct wiphy *wiphy, struct wiphy_work *work)
 		if (sta->sdata->bss != ap)
 			continue;
 
-		sta_delay = ieee80211_flow_gc_sta(ap, sta);
+		sta_delay = ieee80211_flow_gc_sta(sdata, sta);
 		if (sta_delay && (!delay || sta_delay < delay))
 			delay = sta_delay;
 	}
