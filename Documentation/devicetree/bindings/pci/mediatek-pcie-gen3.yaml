@@ -51,6 +51,7 @@ properties:
               - mediatek,mt7981-pcie
               - mediatek,mt7986-pcie
               - mediatek,mt7987-pcie
+              - mediatek,mt7988-pcie
               - mediatek,mt8188-pcie
               - mediatek,mt8189-pcie
               - mediatek,mt8195-pcie
@@ -290,6 +291,7 @@ allOf:
           contains:
             enum:
               - mediatek,mt7987-pcie
+              - mediatek,mt7988-pcie
     then:
       properties:
         clocks:
