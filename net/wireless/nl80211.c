@@ -22022,23 +22022,32 @@ void cfg80211_links_removed(struct net_device *dev, u16 link_mask)
 	struct wiphy *wiphy = wdev->wiphy;
 	struct cfg80211_registered_device *rdev = wiphy_to_rdev(wiphy);
 	struct sk_buff *msg;
+	bool ap = wdev->iftype == NL80211_IFTYPE_AP;
 	struct nlattr *links;
 	void *hdr;
 
 	lockdep_assert_wiphy(wdev->wiphy);
 	trace_cfg80211_links_removed(dev, link_mask);
 
-	if (WARN_ON(wdev->iftype != NL80211_IFTYPE_STATION &&
-		    wdev->iftype != NL80211_IFTYPE_P2P_CLIENT))
+	if (ap) {
+		if (WARN_ON(!wiphy_ext_feature_isset(wiphy,
+						     NL80211_EXT_FEATURE_AP_REMOVAL_TIMER_OFFLOAD)))
+			return;
+	} else if (WARN_ON(wdev->iftype != NL80211_IFTYPE_STATION &&
+			   wdev->iftype != NL80211_IFTYPE_P2P_CLIENT)) {
 		return;
+	}
 
 	if (WARN_ON(!wdev->valid_links || !link_mask ||
 		    (wdev->valid_links & link_mask) != link_mask ||
 		    wdev->valid_links == link_mask))
 		return;
 
-	cfg80211_wdev_release_link_bsses(wdev, link_mask);
-	wdev->valid_links &= ~link_mask;
+	/* user space removes the links of an AP */
+	if (!ap) {
+		cfg80211_wdev_release_link_bsses(wdev, link_mask);
+		wdev->valid_links &= ~link_mask;
+	}
 
 	msg = nlmsg_new(NLMSG_DEFAULT_SIZE, GFP_KERNEL);
 	if (!msg)

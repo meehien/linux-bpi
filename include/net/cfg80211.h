@@ -11124,6 +11124,10 @@ cfg80211_6ghz_power_type(u8 control, u32 client_flags)
  * AP MLD removing the corresponding affiliated APs with Multi-Link
  * reconfiguration. Note that it's not valid to remove all links, in this
  * case disconnect instead.
+ * On an AP interface, a driver with
+ * %NL80211_EXT_FEATURE_AP_REMOVAL_TIMER_OFFLOAD calls it when the AP Removal
+ * Timer of the affiliated APs of @link_mask expired. The links stay valid
+ * until user space removes them.
  * Also note that the wdev mutex must be held.
  */
 void cfg80211_links_removed(struct net_device *dev, u16 link_mask);

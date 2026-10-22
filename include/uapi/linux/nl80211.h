@@ -1393,6 +1393,10 @@
  *	setup links due to AP MLD removing the corresponding affiliated APs with
  *	Multi-Link reconfiguration. %NL80211_ATTR_MLO_LINKS is used to provide
  *	information about the removed STA MLD setup links.
+ *	On an AP interface, with %NL80211_EXT_FEATURE_AP_REMOVAL_TIMER_OFFLOAD,
+ *	it reports that the AP Removal Timer of the affiliated APs of the links
+ *	in %NL80211_ATTR_MLO_LINKS expired; the links stay until user space
+ *	removes them.
  *
  * @NL80211_CMD_SET_TID_TO_LINK_MAPPING: Set the TID to Link Mapping for a
  *      non-AP MLD station. The %NL80211_ATTR_MLO_TTLM_DLINK and
@@ -7493,6 +7497,15 @@ enum nl80211_feature_flags {
  *	%NL80211_CMD_ADV_TTLM_ENDED. A link that the mapping disables or
  *	enables is a critical update (35.3.10), so the request also needs
  *	%NL80211_EXT_FEATURE_BEACON_CRIT_UPDATE.
+ * @NL80211_EXT_FEATURE_AP_REMOVAL_TIMER_OFFLOAD: The driver counts the AP
+ *	Removal Timer of an affiliated AP that a Reconfiguration Multi-Link
+ *	element in the beacon of an AP MLD link announces (IEEE 802.11be-2024,
+ *	35.3.6.3), in the Beacon frames of every link that carries the element,
+ *	and reports its expiry with %NL80211_CMD_LINKS_REMOVED on the AP
+ *	interface. User space sets the beacons with the element once. The
+ *	expiry comes before the TBTT at which the timer reaches 0, and the
+ *	removed links stay valid until user space removes them. A device can
+ *	stop the transmissions of a removed link at its removal TBTT.
  *
  * @NUM_NL80211_EXT_FEATURES: number of extended features.
  * @MAX_NL80211_EXT_FEATURES: highest extended feature index.
@@ -7582,6 +7595,7 @@ enum nl80211_ext_feature_index {
 	NL80211_EXT_FEATURE_MSCS,
 	NL80211_EXT_FEATURE_BEACON_CRIT_UPDATE,
 	NL80211_EXT_FEATURE_AP_ADV_TTLM,
+	NL80211_EXT_FEATURE_AP_REMOVAL_TIMER_OFFLOAD,
 
 	/* add new features before the definition below */
 	NUM_NL80211_EXT_FEATURES,
