@@ -6173,6 +6173,21 @@ void ieee80211_crit_update_done(struct ieee80211_vif *vif,
 				unsigned int link_id, u32 crit_update_id);
 
 /**
+ * ieee80211_links_removed - notify mac80211 that an AP Removal Timer expired
+ * @vif: &struct ieee80211_vif pointer from the add_interface callback.
+ * @links: bitmap of the link IDs of the affiliated APs whose timer expired
+ *
+ * A driver with %NL80211_EXT_FEATURE_AP_REMOVAL_TIMER_OFFLOAD calls this for
+ * an AP MLD when the AP Removal Timer that the Reconfiguration Multi-Link
+ * element of its beacon templates announces expired. mac80211 reports it with
+ * %NL80211_CMD_LINKS_REMOVED, leaves the links valid and ignores a link that
+ * user space removed before the report.
+ *
+ * This function can be called from any context.
+ */
+void ieee80211_links_removed(struct ieee80211_vif *vif, u16 links);
+
+/**
  * ieee80211_proberesp_get - retrieve a Probe Response template
  * @hw: pointer obtained from ieee80211_alloc_hw().
  * @vif: &struct ieee80211_vif pointer from the add_interface callback.

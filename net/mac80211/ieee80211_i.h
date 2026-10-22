@@ -1309,6 +1309,10 @@ struct ieee80211_sub_if_data {
 	struct wiphy_work activate_links_work;
 	u16 desired_active_links;
 
+	/* for ieee80211_links_removed() */
+	struct wiphy_work links_removed_work;
+	atomic_t links_removed;
+
 	u16 restart_active_links;
 
 #ifdef CONFIG_MAC80211_DEBUGFS

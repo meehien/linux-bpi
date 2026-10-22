@@ -876,6 +876,8 @@ static int ieee80211_stop(struct net_device *dev)
 	guard(wiphy)(sdata->local->hw.wiphy);
 
 	wiphy_work_cancel(sdata->local->hw.wiphy, &sdata->activate_links_work);
+	wiphy_work_cancel(sdata->local->hw.wiphy, &sdata->links_removed_work);
+	atomic_set(&sdata->links_removed, 0);
 
 	/* Under the wiphy lock, before this interface stops, request the stop
 	 * of the links of the other BSSs of each MBSSID set of this interface.
@@ -919,6 +921,9 @@ static void ieee80211_teardown_sdata(struct ieee80211_sub_if_data *sdata)
 {
 	if (WARN_ON(!list_empty(&sdata->work.entry)))
 		wiphy_work_cancel(sdata->local->hw.wiphy, &sdata->work);
+
+	/* the driver can report links until it removes the interface */
+	wiphy_work_cancel(sdata->local->hw.wiphy, &sdata->links_removed_work);
 
 	/* free extra data */
 	ieee80211_free_keys(sdata, false);
@@ -1935,6 +1940,35 @@ static void ieee80211_activate_links_work(struct wiphy *wiphy,
 	sdata->desired_active_links = 0;
 }
 
+static void ieee80211_links_removed_work(struct wiphy *wiphy,
+					 struct wiphy_work *work)
+{
+	struct ieee80211_sub_if_data *sdata =
+		container_of(work, struct ieee80211_sub_if_data,
+			     links_removed_work);
+	u16 links = atomic_xchg(&sdata->links_removed, 0);
+	u16 valid_links = sdata->wdev.valid_links;
+
+	/* a link that user space removed meanwhile is gone already */
+	links &= valid_links;
+	if (!ieee80211_sdata_running(sdata) || !links || links == valid_links)
+		return;
+
+	cfg80211_links_removed(sdata->dev, links);
+}
+
+void ieee80211_links_removed(struct ieee80211_vif *vif, u16 links)
+{
+	struct ieee80211_sub_if_data *sdata = vif_to_sdata(vif);
+
+	if (WARN_ON(vif->type != NL80211_IFTYPE_AP || !links))
+		return;
+
+	atomic_or(links, &sdata->links_removed);
+	wiphy_work_queue(sdata->local->hw.wiphy, &sdata->links_removed_work);
+}
+EXPORT_SYMBOL_GPL(ieee80211_links_removed);
+
 /*
  * Helper function to initialise an interface to a specific type.
  */
@@ -1973,6 +2007,9 @@ static void ieee80211_setup_sdata(struct ieee80211_sub_if_data *sdata,
 	wiphy_work_init(&sdata->work, ieee80211_iface_work);
 	wiphy_work_init(&sdata->activate_links_work,
 			ieee80211_activate_links_work);
+	wiphy_work_init(&sdata->links_removed_work,
+			ieee80211_links_removed_work);
+	atomic_set(&sdata->links_removed, 0);
 
 	switch (type) {
 	case NL80211_IFTYPE_P2P_GO:
