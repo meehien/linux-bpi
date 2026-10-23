@@ -715,8 +715,15 @@ static void ieee80211_do_stop(struct ieee80211_sub_if_data *sdata, bool going_do
 		ieee80211_free_txskb(&local->hw, skb);
 	}
 
-	if (sdata->vif.type == NL80211_IFTYPE_AP_VLAN)
+	if (sdata->vif.type == NL80211_IFTYPE_AP_VLAN) {
 		ieee80211_txq_remove_vlan(local, sdata);
+		/*
+		 * A TXQ dequeue can hold a frame of this VLAN, read sdata->bss
+		 * and queue the further fragments of the frame.
+		 */
+		synchronize_rcu();
+		ieee80211_txq_remove_vlan(local, sdata);
+	}
 
 	if (sdata->vif.txq)
 		ieee80211_txq_purge(sdata->local, to_txq_info(sdata->vif.txq));

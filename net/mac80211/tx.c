@@ -1515,38 +1515,129 @@ static void ieee80211_txq_enqueue(struct ieee80211_local *local,
 	spin_unlock_bh(&fq->lock);
 }
 
+static bool ieee80211_skb_is_vlan(struct sk_buff *skb,
+				  struct ieee80211_vif *vlan)
+{
+	struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
+
+	return info->control.vif == vlan;
+}
+
 static bool fq_vlan_filter_func(struct fq *fq, struct fq_tin *tin,
 				struct fq_flow *flow, struct sk_buff *skb,
 				void *data)
 {
-	struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
+	return ieee80211_skb_is_vlan(skb, data);
+}
 
-	return info->control.vif == data;
+static void ieee80211_txqi_remove_vlan(struct ieee80211_local *local,
+				       struct txq_info *txqi,
+				       struct ieee80211_vif *vlan)
+{
+	struct fq *fq = &local->fq;
+	struct sk_buff *skb, *tmp;
+
+	spin_lock_bh(&fq->lock);
+	fq_tin_filter(fq, &txqi->tin, fq_vlan_filter_func, vlan,
+		      fq_skb_free_func);
+	skb_queue_walk_safe(&txqi->frags, skb, tmp) {
+		if (!ieee80211_skb_is_vlan(skb, vlan))
+			continue;
+
+		__skb_unlink(skb, &txqi->frags);
+		ieee80211_free_txskb(&local->hw, skb);
+	}
+	spin_unlock_bh(&fq->lock);
+}
+
+static int ieee80211_skb_queue_remove_vlan(struct ieee80211_local *local,
+					   struct sk_buff_head *queue,
+					   struct ieee80211_vif *vlan)
+{
+	struct sk_buff_head freeq;
+	struct sk_buff *skb, *tmp;
+	unsigned long flags;
+	int removed;
+
+	__skb_queue_head_init(&freeq);
+
+	spin_lock_irqsave(&queue->lock, flags);
+	skb_queue_walk_safe(queue, skb, tmp) {
+		if (!ieee80211_skb_is_vlan(skb, vlan))
+			continue;
+
+		__skb_unlink(skb, queue);
+		__skb_queue_tail(&freeq, skb);
+	}
+	spin_unlock_irqrestore(&queue->lock, flags);
+
+	removed = skb_queue_len(&freeq);
+	while ((skb = __skb_dequeue(&freeq)))
+		ieee80211_free_txskb(&local->hw, skb);
+
+	return removed;
+}
+
+static void ieee80211_sta_remove_vlan(struct ieee80211_local *local,
+				      struct sta_info *sta,
+				      struct ieee80211_vif *vlan)
+{
+	bool buffered_removed = false;
+	int i, ac, removed;
+
+	for (i = 0; i < ARRAY_SIZE(sta->sta.txq); i++) {
+		if (!sta->sta.txq[i])
+			continue;
+
+		ieee80211_txqi_remove_vlan(local, to_txq_info(sta->sta.txq[i]),
+					   vlan);
+	}
+
+	for (ac = 0; ac < IEEE80211_NUM_ACS; ac++) {
+		removed = ieee80211_skb_queue_remove_vlan(local,
+							  &sta->ps_tx_buf[ac],
+							  vlan);
+		local->total_ps_buffered -= removed;
+		if (removed)
+			buffered_removed = true;
+
+		if (ieee80211_skb_queue_remove_vlan(local, &sta->tx_filtered[ac],
+						    vlan))
+			buffered_removed = true;
+	}
+
+	if (buffered_removed)
+		sta_info_recalc_tim(sta);
 }
 
 void ieee80211_txq_remove_vlan(struct ieee80211_local *local,
 			       struct ieee80211_sub_if_data *sdata)
 {
-	struct fq *fq = &local->fq;
-	struct txq_info *txqi;
-	struct fq_tin *tin;
 	struct ieee80211_sub_if_data *ap;
+	struct sta_info *sta;
+
+	lockdep_assert_wiphy(local->hw.wiphy);
 
 	if (WARN_ON(sdata->vif.type != NL80211_IFTYPE_AP_VLAN))
 		return;
 
 	ap = container_of(sdata->bss, struct ieee80211_sub_if_data, u.ap);
 
-	if (!ap->vif.txq)
-		return;
+	if (ap->vif.txq)
+		ieee80211_txqi_remove_vlan(local, to_txq_info(ap->vif.txq),
+					   &sdata->vif);
 
-	txqi = to_txq_info(ap->vif.txq);
-	tin = &txqi->tin;
+	if (ap->vif.txq_mgmt)
+		ieee80211_txqi_remove_vlan(local, to_txq_info(ap->vif.txq_mgmt),
+					   &sdata->vif);
 
-	spin_lock_bh(&fq->lock);
-	fq_tin_filter(fq, tin, fq_vlan_filter_func, &sdata->vif,
-		      fq_skb_free_func);
-	spin_unlock_bh(&fq->lock);
+	/* a station that left this VLAN keeps the frames queued through it */
+	list_for_each_entry(sta, &local->sta_list, list) {
+		if (sta->sdata->bss != sdata->bss)
+			continue;
+
+		ieee80211_sta_remove_vlan(local, sta, &sdata->vif);
+	}
 }
 
 void ieee80211_txq_init(struct ieee80211_sub_if_data *sdata,
