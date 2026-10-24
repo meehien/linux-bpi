@@ -2313,6 +2313,9 @@ static inline void ieee80211_vif_clear_links(struct ieee80211_sub_if_data *sdata
 
 void ieee80211_apvlan_link_setup(struct ieee80211_sub_if_data *sdata);
 void ieee80211_apvlan_link_clear(struct ieee80211_sub_if_data *sdata);
+int ieee80211_apvlan_set_links(struct ieee80211_sub_if_data *vlan,
+			       u16 new_links);
+int ieee80211_apvlan_sync_sta_links(struct sta_info *sta, u16 sta_links);
 
 /* tx handling */
 void ieee80211_clear_tx_pending(struct ieee80211_local *local);

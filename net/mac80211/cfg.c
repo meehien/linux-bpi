@@ -2797,13 +2797,7 @@ static int ieee80211_set_sta_4addr(struct ieee80211_local *local,
 				   struct ieee80211_sub_if_data *sdata,
 				   struct sta_info *sta)
 {
-	struct ieee80211_vif *vif = &sdata->vif;
-	struct wiphy *wiphy = local->hw.wiphy;
 	struct ieee80211_sub_if_data *master;
-	struct ieee80211_bss_conf *link_conf;
-	struct wireless_dev *wdev;
-	unsigned long master_iter;
-	int link_id;
 	int err;
 
 	lockdep_assert_wiphy(local->hw.wiphy);
@@ -2811,38 +2805,16 @@ static int ieee80211_set_sta_4addr(struct ieee80211_local *local,
 	if (sdata->u.vlan.sta)
 		return -EBUSY;
 
-	wdev = &sdata->wdev;
 	master = container_of(sdata->bss,
 			      struct ieee80211_sub_if_data,
 			      u.ap);
 
 	if (sta->sta.valid_links) {
-		u16 sta_links = sta->sta.valid_links;
-		u16 new_links = master->vif.valid_links & sta_links;
-		u16 orig_links = wdev->valid_links;
-
-		wdev->valid_links = new_links;
-
-		err = ieee80211_vif_set_links(sdata, new_links, 0);
-		if (err) {
-			wdev->valid_links = orig_links;
+		err = ieee80211_apvlan_set_links(sdata,
+						 master->vif.valid_links &
+						 sta->sta.valid_links);
+		if (err)
 			return err;
-		}
-
-		master_iter = master->vif.valid_links;
-
-		for_each_set_bit(link_id, &master_iter,
-				 IEEE80211_MLD_MAX_NUM_LINKS) {
-			if (!(sta_links & BIT(link_id))) {
-				eth_zero_addr(wdev->links[link_id].addr);
-			} else {
-				link_conf = wiphy_dereference(wiphy,
-							      vif->link_conf[link_id]);
-
-				ether_addr_copy(wdev->links[link_id].addr,
-						link_conf->bssid);
-			}
-		}
 	}
 
 	rcu_assign_pointer(sdata->u.vlan.sta, sta);
@@ -6011,14 +5983,19 @@ ieee80211_add_link_station(struct wiphy *wiphy, struct net_device *dev,
 	if (sta->sta.valid_links & BIT(params->link_id))
 		return -EALREADY;
 
-	ret = ieee80211_sta_allocate_link(sta, params->link_id);
+	ret = ieee80211_apvlan_sync_sta_links(sta, sta->sta.valid_links |
+						    BIT(params->link_id));
 	if (ret)
 		return ret;
+
+	ret = ieee80211_sta_allocate_link(sta, params->link_id);
+	if (ret)
+		goto out;
 
 	ret = sta_link_apply_parameters(local, sta, STA_LINK_MODE_NEW, params);
 	if (ret) {
 		ieee80211_sta_free_link(sta, params->link_id);
-		return ret;
+		goto out;
 	}
 
 	if (test_sta_flag(sta, WLAN_STA_ASSOC)) {
@@ -6029,7 +6006,11 @@ ieee80211_add_link_station(struct wiphy *wiphy, struct net_device *dev,
 	}
 
 	/* ieee80211_sta_activate_link frees the link upon failure */
-	return ieee80211_sta_activate_link(sta, params->link_id);
+	ret = ieee80211_sta_activate_link(sta, params->link_id);
+out:
+	if (ret)
+		ieee80211_apvlan_sync_sta_links(sta, sta->sta.valid_links);
+	return ret;
 }
 
 static int
@@ -6074,6 +6055,7 @@ ieee80211_del_link_station(struct wiphy *wiphy, struct net_device *dev,
 		return -EINVAL;
 
 	ieee80211_sta_remove_link(sta, params->link_id);
+	ieee80211_apvlan_sync_sta_links(sta, sta->sta.valid_links);
 
 	return 0;
 }
