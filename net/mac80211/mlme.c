@@ -4514,8 +4514,8 @@ static void ieee80211_ml_reconf_reset(struct ieee80211_sub_if_data *sdata)
 		sdata->u.mgd.reconf.add_links_data;
 
 	if (!ieee80211_vif_is_mld(&sdata->vif) ||
-	    !(sdata->u.mgd.reconf.added_links |
-	      sdata->u.mgd.reconf.removed_links))
+	    (!(sdata->u.mgd.reconf.added_links |
+	       sdata->u.mgd.reconf.removed_links) && !add_links_data))
 		return;
 
 	wiphy_delayed_work_cancel(sdata->local->hw.wiphy,
