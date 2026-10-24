@@ -6368,6 +6368,12 @@ enum nl80211_scs_req_type {
  * @NL80211_SCS_DESC_ATTR_QOS_CHAR: the whole QoS Characteristics element
  *	(binary), header included, as received over the air
  * @NL80211_SCS_DESC_ATTR_STATUS: IEEE status code (u16), kernel to userspace
+ * @NL80211_SCS_DESC_ATTR_CLIENT: MAC address of a host behind a 4-address
+ *	peer (6 octets). The descriptor then applies only to MSDUs with that
+ *	destination address. Without it, the descriptor applies to every MSDU
+ *	sent to the peer. The client does not scope the SCSID: userspace
+ *	assigns each descriptor of the peer an SCSID of its own, also one
+ *	for a host behind it or one that a Multi-AP Controller configures.
  *
  * @__NL80211_SCS_DESC_ATTR_AFTER_LAST: internal use
  * @NL80211_SCS_DESC_ATTR_MAX: highest attribute
@@ -6380,6 +6386,7 @@ enum nl80211_scs_desc_attr {
 	NL80211_SCS_DESC_ATTR_TCLAS,
 	NL80211_SCS_DESC_ATTR_QOS_CHAR,
 	NL80211_SCS_DESC_ATTR_STATUS,
+	NL80211_SCS_DESC_ATTR_CLIENT,
 
 	__NL80211_SCS_DESC_ATTR_AFTER_LAST,
 	NL80211_SCS_DESC_ATTR_MAX = __NL80211_SCS_DESC_ATTR_AFTER_LAST - 1
@@ -6402,6 +6409,15 @@ enum nl80211_scs_desc_attr {
  * @NL80211_MSCS_DESC_ATTR_TCLAS_MASK: one or more TCLAS Mask elements
  *	(binary), as received over the air. An add or change without it,
  *	or a remove with it, is declined with a status code.
+ * @NL80211_MSCS_DESC_ATTR_CLIENT: MAC address of a host behind a 4-address
+ *	peer (6 octets). The AP then learns from uplink MSDUs with that source
+ *	address and applies the result to downlink MSDUs with that
+ *	destination address. Without it, the peer's own address is used.
+ * @NL80211_MSCS_DESC_ATTR_CONFIGURED: flag, the AP configures the MSCS on
+ *	behalf of the network, for example for a Multi-AP Controller, not at
+ *	the request of the peer. An MSCS is identified by its client and this
+ *	flag together, also in a removal. Where both apply to an MSDU, the
+ *	MSCS that the peer requested takes precedence.
  *
  * @__NL80211_MSCS_DESC_ATTR_AFTER_LAST: internal use
  * @NL80211_MSCS_DESC_ATTR_MAX: highest attribute
@@ -6413,6 +6429,8 @@ enum nl80211_mscs_desc_attr {
 	NL80211_MSCS_DESC_ATTR_UP_LIMIT,
 	NL80211_MSCS_DESC_ATTR_STREAM_TIMEOUT,
 	NL80211_MSCS_DESC_ATTR_TCLAS_MASK,
+	NL80211_MSCS_DESC_ATTR_CLIENT,
+	NL80211_MSCS_DESC_ATTR_CONFIGURED,
 
 	__NL80211_MSCS_DESC_ATTR_AFTER_LAST,
 	NL80211_MSCS_DESC_ATTR_MAX = __NL80211_MSCS_DESC_ATTR_AFTER_LAST - 1

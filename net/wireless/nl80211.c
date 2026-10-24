@@ -635,6 +635,7 @@ nl80211_scs_desc_policy[NL80211_SCS_DESC_ATTR_MAX + 1] = {
 	[NL80211_SCS_DESC_ATTR_TCLAS] = { .type = NLA_BINARY },
 	[NL80211_SCS_DESC_ATTR_QOS_CHAR] = { .type = NLA_BINARY },
 	[NL80211_SCS_DESC_ATTR_STATUS] = { .type = NLA_REJECT },
+	[NL80211_SCS_DESC_ATTR_CLIENT] = NLA_POLICY_ETH_ADDR,
 };
 
 static const struct nla_policy
@@ -644,6 +645,8 @@ nl80211_mscs_desc_policy[NL80211_MSCS_DESC_ATTR_MAX + 1] = {
 	[NL80211_MSCS_DESC_ATTR_UP_LIMIT] = NLA_POLICY_MAX(NLA_U8, 7),
 	[NL80211_MSCS_DESC_ATTR_STREAM_TIMEOUT] = { .type = NLA_U32 },
 	[NL80211_MSCS_DESC_ATTR_TCLAS_MASK] = { .type = NLA_BINARY },
+	[NL80211_MSCS_DESC_ATTR_CLIENT] = NLA_POLICY_ETH_ADDR,
+	[NL80211_MSCS_DESC_ATTR_CONFIGURED] = { .type = NLA_FLAG },
 };
 
 static const struct nla_policy
@@ -18367,6 +18370,23 @@ static u16 nl80211_scs_status(int err)
 	}
 }
 
+/* The client is a host behind the peer, which a frame can be addressed to */
+static int nl80211_parse_stream_client(struct nlattr *attr, u8 *client,
+				       struct genl_info *info)
+{
+	if (!attr)
+		return 0;
+
+	if (!is_valid_ether_addr(nla_data(attr))) {
+		GENL_SET_ERR_MSG(info, "client is not a unicast address");
+		return -EINVAL;
+	}
+
+	ether_addr_copy(client, nla_data(attr));
+
+	return 0;
+}
+
 static void nl80211_free_scs_desc(struct cfg80211_scs_desc **desc,
 				  unsigned int n)
 {
@@ -18388,6 +18408,7 @@ nl80211_parse_scs_desc(struct nlattr *attr, u16 *status,
 	const struct ieee80211_qos_char_elem *qos_char = NULL;
 	struct nlattr *qos_attr, *tclas_attr;
 	struct cfg80211_scs_desc *desc;
+	u8 client[ETH_ALEN] = {};
 	bool wants_up = true;
 	int n_tclas = 0;
 	bool remove;
@@ -18404,6 +18425,11 @@ nl80211_parse_scs_desc(struct nlattr *attr, u16 *status,
 				 "SCS descriptor without an ID or a request type");
 		return ERR_PTR(-EINVAL);
 	}
+
+	err = nl80211_parse_stream_client(tb[NL80211_SCS_DESC_ATTR_CLIENT],
+					  client, info);
+	if (err)
+		return ERR_PTR(err);
 
 	remove = nla_get_u8(tb[NL80211_SCS_DESC_ATTR_REQ_TYPE]) ==
 		 NL80211_SCS_REQ_REMOVE;
@@ -18441,6 +18467,7 @@ nl80211_parse_scs_desc(struct nlattr *attr, u16 *status,
 	desc->id = nla_get_u8(tb[NL80211_SCS_DESC_ATTR_ID]);
 	desc->req_type = nla_get_u8(tb[NL80211_SCS_DESC_ATTR_REQ_TYPE]);
 	desc->up = nla_get_u8_default(tb[NL80211_SCS_DESC_ATTR_UP], 0);
+	ether_addr_copy(desc->client, client);
 	desc->n_tclas = n_tclas;
 
 	if (!err && tclas_attr) {
@@ -18677,6 +18704,12 @@ static int nl80211_set_mscs(struct sk_buff *skb, struct genl_info *info)
 		return -EINVAL;
 	}
 
+	err = nl80211_parse_stream_client(tb[NL80211_MSCS_DESC_ATTR_CLIENT],
+					  desc.client, info);
+	if (err)
+		return err;
+
+	desc.configured = nla_get_flag(tb[NL80211_MSCS_DESC_ATTR_CONFIGURED]);
 	desc.req_type = nla_get_u8(tb[NL80211_MSCS_DESC_ATTR_REQ_TYPE]);
 	remove = desc.req_type == NL80211_SCS_REQ_REMOVE;
 
@@ -18719,6 +18752,11 @@ static int nl80211_set_mscs(struct sk_buff *skb, struct genl_info *info)
 
 	err = rdev_set_mscs(rdev, dev,
 			    nla_data(info->attrs[NL80211_ATTR_MAC]), &desc);
+	if (err == -ENOSPC) {
+		status = nl80211_scs_status(err);
+		goto reply;
+	}
+
 	if (err) {
 		nlmsg_free(msg);
 		return err;

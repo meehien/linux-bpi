@@ -4309,6 +4309,10 @@ bool cfg80211_flow_key_build(const struct cfg80211_flow_info *info, u32 fields,
  * @id: SCSID, 1 to 255
  * @up: user priority to assign to a matching MSDU
  * @qos_char_len: length of @qos_char
+ * @client: the host behind a 4-address peer that the descriptor applies
+ *	to, matched against the destination address of an MSDU. All zero
+ *	for every MSDU sent to the peer. The client does not scope @id,
+ *	which names one descriptor among all descriptors of the peer.
  * @n_tclas: number of entries in @tclas
  * @tclas: the classifier
  */
@@ -4319,6 +4323,7 @@ struct cfg80211_scs_desc {
 	u8 id;
 	u8 up;
 	u16 qos_char_len;
+	u8 client[ETH_ALEN];
 	u8 n_tclas;
 	struct cfg80211_tclas tclas[] __counted_by(n_tclas);
 };
@@ -4331,6 +4336,11 @@ struct cfg80211_scs_desc {
  * @up_limit: ceiling for the assigned user priority, 0 to 7
  * @stream_timeout: minimum lifetime of a learned value, in TUs
  * @fields: classifier parameters, a bitmap of &enum cfg80211_flow_field
+ * @client: the host behind a 4-address peer whose flows are mirrored. All
+ *	zero for the flows of the peer itself.
+ * @configured: the AP configured the MSCS on behalf of the network, not at
+ *	the request of the peer. An MSCS is identified by @client and
+ *	@configured together.
  */
 struct cfg80211_mscs_desc {
 	enum nl80211_scs_req_type req_type;
@@ -4338,6 +4348,8 @@ struct cfg80211_mscs_desc {
 	u8 up_limit;
 	u32 stream_timeout;
 	u32 fields;
+	u8 client[ETH_ALEN];
+	bool configured;
 };
 
 /**
@@ -5453,7 +5465,9 @@ struct mgmt_frame_regs {
  *	SCSID in force. cfg80211 answers an accepted removal with
  *	%WLAN_STATUS_TCLAS_PROCESSING_TERMINATED. A negative return fails
  *	the request as a whole.
- * @set_mscs: Install, change or remove the MSCS of one peer.
+ * @set_mscs: Install, change or remove an MSCS of one peer. -ENOSPC, for a
+ *	peer that holds no room for another MSCS, is answered with a status
+ *	code.
  *
  * @set_ap_chanwidth: Set the AP (including P2P GO) mode channel width for the
  *	given interface This is used e.g. for dynamic HT 20/40 MHz channel width
