@@ -4313,6 +4313,8 @@ bool cfg80211_flow_key_build(const struct cfg80211_flow_info *info, u32 fields,
  *	to, matched against the destination address of an MSDU. All zero
  *	for every MSDU sent to the peer. The client does not scope @id,
  *	which names one descriptor among all descriptors of the peer.
+ * @n_params: number of classifier parameters that a match requires, set
+ *	by cfg80211. Of two matching descriptors, the one with more wins.
  * @n_tclas: number of entries in @tclas
  * @tclas: the classifier
  */
@@ -4324,6 +4326,7 @@ struct cfg80211_scs_desc {
 	u8 up;
 	u16 qos_char_len;
 	u8 client[ETH_ALEN];
+	u16 n_params;
 	u8 n_tclas;
 	struct cfg80211_tclas tclas[] __counted_by(n_tclas);
 };
@@ -4356,9 +4359,10 @@ struct cfg80211_mscs_desc {
  * struct cfg80211_scs_verdict - result of an SCS evaluation
  *
  * @match: an SCS descriptor matched the MSDU
- * @undecided: a descriptor that did not match selects a parameter that the
- *	MSDU lacks. A caller that evaluates a flow instead of a frame must
- *	not derive a flow rule from this verdict.
+ * @undecided: a descriptor that would take precedence over the result
+ *	matches every parameter that the MSDU carries, but selects one that
+ *	it lacks. A caller that evaluates a flow instead of a frame must not
+ *	derive a flow rule from this verdict.
  * @scsid: identifier of the matching descriptor
  * @up: user priority to assign
  */

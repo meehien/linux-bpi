@@ -18481,6 +18481,7 @@ nl80211_parse_scs_desc(struct nlattr *attr, u16 *status,
 	}
 
 	desc->tclas_processing = processing;
+	desc->n_params = cfg80211_scs_desc_param_count(desc);
 
 	if (!err && qos_attr) {
 		if (!qos_char) {
