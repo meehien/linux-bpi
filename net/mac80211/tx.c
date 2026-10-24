@@ -4078,6 +4078,32 @@ static bool ieee80211_drop_unauth_port(struct ieee80211_tx_data *tx)
 	return true;
 }
 
+/* a stopped link of an AP MLD stays in active_links until the link goes */
+static bool ieee80211_ap_link_running(struct ieee80211_sub_if_data *sdata,
+				      unsigned int link_id)
+{
+	struct ieee80211_sub_if_data *ap = container_of(sdata->bss,
+					   struct ieee80211_sub_if_data, u.ap);
+	struct ieee80211_link_data *link = rcu_dereference(ap->link[link_id]);
+
+	return link && rcu_access_pointer(link->u.ap.beacon);
+}
+
+/* the AP of the link of a group addressed frame can stop after the enqueue */
+static bool ieee80211_tx_link_stopped(struct ieee80211_sub_if_data *sdata,
+				      struct ieee80211_tx_info *info)
+{
+	unsigned int link_id = u32_get_bits(info->control.flags,
+					    IEEE80211_TX_CTRL_MLO_LINK);
+
+	if (link_id == IEEE80211_LINK_UNSPECIFIED ||
+	    (sdata->vif.type != NL80211_IFTYPE_AP &&
+	     sdata->vif.type != NL80211_IFTYPE_AP_VLAN))
+		return false;
+
+	return !ieee80211_ap_link_running(sdata, link_id);
+}
+
 struct sk_buff *ieee80211_tx_dequeue(struct ieee80211_hw *hw,
 				     struct ieee80211_txq *txq)
 {
@@ -4141,6 +4167,11 @@ begin:
 	tx.local = local;
 	tx.skb = skb;
 	tx.sdata = vif_to_sdata(info->control.vif);
+
+	if (!txq->sta && ieee80211_tx_link_stopped(tx.sdata, info)) {
+		ieee80211_free_txskb(&local->hw, skb);
+		goto begin;
+	}
 
 	if (txq->sta) {
 		tx.sta = container_of(txq->sta, struct sta_info, sta);
@@ -4759,11 +4790,26 @@ static void ieee80211_mlo_multicast_tx_one(struct ieee80211_sub_if_data *sdata,
 	__ieee80211_subif_start_xmit(out, sdata->dev, 0, ctrl_flags, 0);
 }
 
+static u16 ieee80211_mlo_multicast_links(struct ieee80211_sub_if_data *sdata)
+{
+	unsigned long active = sdata->vif.active_links;
+	unsigned int link_id;
+	u16 links = 0;
+
+	rcu_read_lock();
+	for_each_set_bit(link_id, &active, IEEE80211_MLD_MAX_NUM_LINKS)
+		if (ieee80211_ap_link_running(sdata, link_id))
+			links |= BIT(link_id);
+	rcu_read_unlock();
+
+	return links;
+}
+
 static void ieee80211_mlo_multicast_tx(struct net_device *dev,
 				       struct sk_buff *skb)
 {
 	struct ieee80211_sub_if_data *sdata = IEEE80211_DEV_TO_SUB_IF(dev);
-	unsigned long links = sdata->vif.active_links;
+	unsigned long links = ieee80211_mlo_multicast_links(sdata);
 	unsigned int link;
 	u32 ctrl_flags = IEEE80211_TX_CTRL_MCAST_MLO_FIRST_TX;
 
