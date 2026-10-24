@@ -651,25 +651,35 @@ struct ieee80211_scs_sta {
 };
 
 /**
- * struct ieee80211_mscs_sta - the MSCS of one station
+ * struct ieee80211_mscs_sta - one MSCS of a station
  *
+ * @list: linkage in &sta_info.mscs
  * @rcu_head: for freeing
+ * @client: the host whose flows are mirrored, the station's own address
+ *	unless the MSCS names a host behind a 4-address station
+ * @configured: the AP configured the MSCS on behalf of the network, not at
+ *	the request of the station
+ * @removed: the MSCS left &sta_info.mscs, so no entry may be added
  * @layout: classifier parameters, a bitmap of &enum cfg80211_flow_field
  * @up_bitmap: user priorities that the AP learns from, one bit each
  * @up_limit: ceiling for the assigned user priority
  * @timeout: minimum lifetime of a learned value, in jiffies
- * @lock: protects @entries and @n_entries
- * @entries: the learned entries of this station, for teardown
+ * @lock: protects @removed, @entries and @n_entries
+ * @entries: the learned entries of this MSCS, for expiry and teardown
  * @n_entries: number of entries in @entries
  */
 struct ieee80211_mscs_sta {
+	struct list_head list;
 	struct rcu_head rcu_head;
+	u8 client[ETH_ALEN];
+	bool configured;
+	bool removed;
 	u32 layout;
 	u8 up_bitmap;
 	u8 up_limit;
 	unsigned long timeout;
 
-	spinlock_t lock; /* protects @entries and @n_entries */
+	spinlock_t lock; /* protects @removed, @entries and @n_entries */
 	struct list_head entries;
 	u32 n_entries;
 };
@@ -677,14 +687,15 @@ struct ieee80211_mscs_sta {
 /**
  * struct ieee80211_flow_hkey - what a learned entry is looked up by
  *
- * @sta: the peer, so that a flow of one station never answers for another
+ * @mscs: the MSCS that learned it, so that a flow of one station or client
+ *	never answers for another
  * @key: the masked tuple, in the downlink direction
  *
  * Not packed: the whole of it is compared, but a packed aggregate would force
- * byte-wise access to @sta.
+ * byte-wise access to @mscs.
  */
 struct ieee80211_flow_hkey {
-	struct sta_info *sta;
+	struct ieee80211_mscs_sta *mscs;
 	struct cfg80211_flow_key key;
 };
 
@@ -771,7 +782,9 @@ struct ieee80211_flow_entry {
  * @fast_tx: TX fastpath information
  * @fast_rx: RX fastpath information
  * @scs: SCS rule set, or %NULL
- * @mscs: MSCS parameters, or %NULL
+ * @mscs: the MSCS list, an RCU list that the wiphy mutex protects. Those that
+ *	the station requested come before the configured ones.
+ * @n_mscs: number of entries in @mscs
  * @tdls_chandef: a TDLS peer can have a wider chandef that is compatible to
  *	the BSS one.
  * @frags: fragment cache
@@ -809,7 +822,8 @@ struct sta_info {
 	struct ieee80211_fast_rx __rcu *fast_rx;
 
 	struct ieee80211_scs_sta __rcu *scs;
-	struct ieee80211_mscs_sta __rcu *mscs;
+	struct list_head mscs;
+	u8 n_mscs;
 
 #ifdef CONFIG_MAC80211_MESH
 	struct mesh_sta *mesh;
