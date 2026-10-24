@@ -225,6 +225,9 @@ static int sta_scs_seq_show(struct seq_file *s, void *v)
 
 	seq_printf(s, "scsid %u up %u processing %s", desc->id, desc->up, proc);
 
+	if (!is_zero_ether_addr(desc->client))
+		seq_printf(s, " client %pM", desc->client);
+
 	if (desc->qos_char)
 		seq_printf(s, " qos_char %u direction %u", desc->qos_char_len,
 			   ieee80211_qos_char_direction(desc->qos_char));
@@ -271,102 +274,49 @@ static const struct file_operations sta_scs_ops = {
 	.release = seq_release,
 };
 
-struct sta_mscs_iter {
-	struct sta_info *sta;
-	struct ieee80211_mscs_sta *mscs;
-};
-
-/* The entry list is not an RCU list, so the whole walk holds the lock */
-static void *sta_mscs_seq_start(struct seq_file *s, loff_t *pos)
-	__acquires(RCU)
+static int sta_mscs_show(struct seq_file *s, void *data)
 {
-	struct sta_mscs_iter *iter = s->private;
+	struct sta_info *sta = s->private;
+	struct ieee80211_flow_entry *entry;
+	struct ieee80211_mscs_sta *mscs;
 
 	rcu_read_lock();
-	iter->mscs = rcu_dereference(iter->sta->mscs);
-	if (!iter->mscs)
-		return NULL;
 
-	spin_lock_bh(&iter->mscs->lock);
+	list_for_each_entry_rcu(mscs, &sta->mscs, list) {
+		spin_lock_bh(&mscs->lock);
 
-	if (*pos == 0)
-		return SEQ_START_TOKEN;
-
-	return seq_list_start(&iter->mscs->entries, *pos - 1);
-}
-
-static void *sta_mscs_seq_next(struct seq_file *s, void *v, loff_t *pos)
-{
-	struct sta_mscs_iter *iter = s->private;
-
-	if (v == SEQ_START_TOKEN) {
-		++*pos;
-		return seq_list_start(&iter->mscs->entries, 0);
-	}
-
-	return seq_list_next(v, &iter->mscs->entries, pos);
-}
-
-static void sta_mscs_seq_stop(struct seq_file *s, void *v)
-	__releases(RCU)
-{
-	struct sta_mscs_iter *iter = s->private;
-
-	if (iter->mscs)
-		spin_unlock_bh(&iter->mscs->lock);
-
-	rcu_read_unlock();
-}
-
-static int sta_mscs_seq_show(struct seq_file *s, void *v)
-{
-	struct sta_mscs_iter *iter = s->private;
-	struct ieee80211_mscs_sta *mscs = iter->mscs;
-	struct ieee80211_flow_entry *entry;
-
-	if (v == SEQ_START_TOKEN) {
 		seq_printf(s,
-			   "up_bitmap 0x%02x up_limit %u timeout %ums entries %u\n",
+			   "client %pM%s up_bitmap 0x%02x up_limit %u timeout %ums entries %u\n",
+			   mscs->client, mscs->configured ? " configured" : "",
 			   mscs->up_bitmap, mscs->up_limit,
 			   jiffies_to_msecs(mscs->timeout), mscs->n_entries);
-		return 0;
+
+		list_for_each_entry(entry, &mscs->entries, list) {
+			seq_printf(s, "  up %u age %ums", READ_ONCE(entry->up),
+				   jiffies_to_msecs(jiffies -
+						    READ_ONCE(entry->last_update)));
+			sta_flow_key_show(s, &entry->hkey.key, mscs->layout);
+			seq_putc(s, '\n');
+		}
+
+		spin_unlock_bh(&mscs->lock);
 	}
 
-	entry = list_entry(v, struct ieee80211_flow_entry, list);
-
-	seq_printf(s, "  up %u age %ums", READ_ONCE(entry->up),
-		   jiffies_to_msecs(jiffies - READ_ONCE(entry->last_update)));
-	sta_flow_key_show(s, &entry->hkey.key, mscs->layout);
-	seq_putc(s, '\n');
+	rcu_read_unlock();
 
 	return 0;
 }
-
-static const struct seq_operations sta_mscs_seq_ops = {
-	.start = sta_mscs_seq_start,
-	.next = sta_mscs_seq_next,
-	.stop = sta_mscs_seq_stop,
-	.show = sta_mscs_seq_show,
-};
 
 static int sta_mscs_open(struct inode *inode, struct file *file)
 {
-	struct sta_mscs_iter *iter;
-
-	iter = __seq_open_private(file, &sta_mscs_seq_ops, sizeof(*iter));
-	if (!iter)
-		return -ENOMEM;
-
-	iter->sta = inode->i_private;
-
-	return 0;
+	return single_open(file, sta_mscs_show, inode->i_private);
 }
 
 static const struct file_operations sta_mscs_ops = {
 	.open = sta_mscs_open,
 	.read = seq_read,
 	.llseek = seq_lseek,
-	.release = seq_release_private,
+	.release = single_release,
 };
 
 #define AQM_TXQ_ENTRY_LEN 130

@@ -14,15 +14,16 @@
 /* An hour, in TUs of 1024 microseconds */
 #define IEEE80211_MSCS_TIMEOUT_MAX_TU	3515625
 
-/* Limit on learned MSCS entries per station */
+#define IEEE80211_MSCS_MAX		16
 #define IEEE80211_MSCS_ENTRIES_MAX	64
 
 /* The stream timeout is a minimum, so an entry may outlive it by this much */
 #define IEEE80211_MSCS_GC_INTERVAL	HZ
 
-/* The hashed bytes must hold no padding between the peer and the key */
+/* The hashed bytes must hold no padding between the MSCS and the key */
 static_assert(offsetofend(struct ieee80211_flow_hkey, key) ==
-	      sizeof(struct sta_info *) + sizeof(struct cfg80211_flow_key));
+	      sizeof(struct ieee80211_mscs_sta *) +
+	      sizeof(struct cfg80211_flow_key));
 
 static const struct rhashtable_params flow_rht_params = {
 	.head_offset = offsetof(struct ieee80211_flow_entry, node),
@@ -118,31 +119,24 @@ static void ieee80211_scs_sta_fill(struct ieee80211_scs_sta *scs,
 	}
 }
 
-static bool ieee80211_flow_lookup(struct sta_info *sta,
+static bool ieee80211_mscs_lookup(struct sta_info *sta,
+				  struct ieee80211_mscs_sta *mscs,
 				  const struct cfg80211_flow_info *info,
 				  struct cfg80211_scs_verdict *verdict)
 {
 	struct ieee80211_flow_entry *entry;
-	struct ieee80211_mscs_sta *mscs;
 	struct ieee80211_flow_hkey hkey;
-	struct ieee80211_scs_sta *scs;
 
-	memset(verdict, 0, sizeof(*verdict));
+	if (!(info->present & BIT(CFG80211_FLOW_F_ETH_DA))) {
+		verdict->undecided = true;
 
-	scs = rcu_dereference(sta->scs);
-	mscs = rcu_dereference(sta->mscs);
-
-	if (scs) {
-		cfg80211_scs_evaluate(scs->rule, scs->n_rules, info, verdict);
-		if (verdict->match)
-			return true;
+		return false;
 	}
 
-	/* An SCS match takes precedence over the MSCS */
-	if (!mscs)
+	if (!ether_addr_equal(info->key.da, mscs->client))
 		return false;
 
-	hkey.sta = sta;
+	hkey.mscs = mscs;
 	if (!cfg80211_flow_key_build(info, mscs->layout, CFG80211_FLOW_AS_IS,
 				     &hkey.key)) {
 		verdict->undecided = true;
@@ -161,6 +155,30 @@ static bool ieee80211_flow_lookup(struct sta_info *sta,
 	return true;
 }
 
+static bool ieee80211_flow_lookup(struct sta_info *sta,
+				  const struct cfg80211_flow_info *info,
+				  struct cfg80211_scs_verdict *verdict)
+{
+	struct ieee80211_mscs_sta *mscs;
+	struct ieee80211_scs_sta *scs;
+
+	memset(verdict, 0, sizeof(*verdict));
+
+	scs = rcu_dereference(sta->scs);
+	if (scs) {
+		cfg80211_scs_evaluate(scs->rule, scs->n_rules, info, verdict);
+		if (verdict->match)
+			return true;
+	}
+
+	/* An SCS match takes precedence over the MSCS */
+	list_for_each_entry_rcu(mscs, &sta->mscs, list)
+		if (ieee80211_mscs_lookup(sta, mscs, info, verdict))
+			return true;
+
+	return false;
+}
+
 /**
  * ieee80211_flow_classify - give an MSDU the user priority of its stream
  *
@@ -175,7 +193,7 @@ bool ieee80211_flow_classify(struct sta_info *sta, struct sk_buff *skb)
 	struct cfg80211_scs_verdict verdict;
 	struct cfg80211_flow_info info;
 
-	if (!rcu_access_pointer(sta->scs) && !rcu_access_pointer(sta->mscs))
+	if (!rcu_access_pointer(sta->scs) && list_empty(&sta->mscs))
 		return false;
 
 	if (!cfg80211_flow_parse(skb, &info))
@@ -260,6 +278,19 @@ ieee80211_flow_expired_find(struct ieee80211_mscs_sta *mscs)
 	return NULL;
 }
 
+static void ieee80211_flow_entry_flush(struct ieee80211_sub_if_data *sdata,
+				       struct sta_info *sta,
+				       struct ieee80211_mscs_sta *mscs,
+				       struct ieee80211_flow_entry *entry)
+{
+	struct ieee80211_flow_match match = {
+		.key = &entry->hkey.key,
+		.fields = mscs->layout,
+	};
+
+	drv_flow_offload_flush(sdata->local, sta->sdata, sta, &match);
+}
+
 /*
  * An expired entry survives while the hardware still forwards its flow. The
  * offloaded uplink frames do not reach the learn path, so the flow is dropped
@@ -293,17 +324,13 @@ static bool ieee80211_flow_entry_refresh(struct ieee80211_sub_if_data *sdata,
 }
 
 /* Return the time until the next entry expires, zero when none is left */
-static unsigned long ieee80211_flow_gc_sta(struct ieee80211_sub_if_data *sdata,
-					   struct sta_info *sta)
+static unsigned long ieee80211_flow_gc_mscs(struct ieee80211_sub_if_data *sdata,
+					    struct sta_info *sta,
+					    struct ieee80211_mscs_sta *mscs)
 {
 	struct ieee80211_flow_entry *entry;
-	struct ieee80211_mscs_sta *mscs;
 	unsigned long delay = 0;
 	unsigned long now;
-
-	mscs = wiphy_dereference(sta->local->hw.wiphy, sta->mscs);
-	if (!mscs)
-		return 0;
 
 	/*
 	 * Entries are freed only by this work and by an MSCS change, both under
@@ -338,6 +365,25 @@ static unsigned long ieee80211_flow_gc_sta(struct ieee80211_sub_if_data *sdata,
 	}
 
 	spin_unlock_bh(&mscs->lock);
+
+	return delay;
+}
+
+static unsigned long ieee80211_flow_gc_sta(struct ieee80211_sub_if_data *sdata,
+					   struct sta_info *sta)
+{
+	struct ieee80211_mscs_sta *mscs;
+	unsigned long delay = 0;
+
+	lockdep_assert_wiphy(sdata->local->hw.wiphy);
+
+	list_for_each_entry(mscs, &sta->mscs, list) {
+		unsigned long mscs_delay = ieee80211_flow_gc_mscs(sdata, sta,
+								  mscs);
+
+		if (mscs_delay && (!delay || mscs_delay < delay))
+			delay = mscs_delay;
+	}
 
 	return delay;
 }
@@ -386,33 +432,16 @@ static void ieee80211_flow_gc_work(struct wiphy *wiphy, struct wiphy_work *work)
 		wiphy_delayed_work_queue(wiphy, &ap->flow_gc_work, 1);
 }
 
-static void ieee80211_flow_entry_flush(struct ieee80211_sub_if_data *sdata,
-				       struct sta_info *sta,
-				       struct ieee80211_mscs_sta *mscs,
-				       struct ieee80211_flow_entry *entry)
-{
-	struct ieee80211_flow_match match = {
-		.key = &entry->hkey.key,
-		.fields = mscs->layout,
-	};
-
-	drv_flow_offload_flush(sdata->local, sta->sdata, sta, &match);
-}
-
 /*
  * Entries are freed only under the wiphy lock, so @entry stays valid outside
  * the spinlock. Each flag that is set queues the work again, so one pass is
  * enough.
  */
-static void ieee80211_flow_flush_sta(struct ieee80211_sub_if_data *sdata,
-				     struct sta_info *sta)
+static void ieee80211_flow_flush_mscs(struct ieee80211_sub_if_data *sdata,
+				      struct sta_info *sta,
+				      struct ieee80211_mscs_sta *mscs)
 {
 	struct ieee80211_flow_entry *entry;
-	struct ieee80211_mscs_sta *mscs;
-
-	mscs = wiphy_dereference(sdata->local->hw.wiphy, sta->mscs);
-	if (!mscs)
-		return;
 
 	spin_lock_bh(&mscs->lock);
 	list_for_each_entry(entry, &mscs->entries, list) {
@@ -427,6 +456,17 @@ static void ieee80211_flow_flush_sta(struct ieee80211_sub_if_data *sdata,
 		spin_lock_bh(&mscs->lock);
 	}
 	spin_unlock_bh(&mscs->lock);
+}
+
+static void ieee80211_flow_flush_sta(struct ieee80211_sub_if_data *sdata,
+				     struct sta_info *sta)
+{
+	struct ieee80211_mscs_sta *mscs;
+
+	lockdep_assert_wiphy(sdata->local->hw.wiphy);
+
+	list_for_each_entry(mscs, &sta->mscs, list)
+		ieee80211_flow_flush_mscs(sdata, sta, mscs);
 }
 
 static void ieee80211_flow_flush_work(struct wiphy *wiphy,
@@ -498,7 +538,7 @@ static void ieee80211_flow_insert(struct ieee80211_sub_if_data *sdata,
 	if (!entry)
 		return;
 
-	entry->hkey.sta = hkey->sta;
+	entry->hkey.mscs = hkey->mscs;
 	entry->hkey.key = hkey->key;
 	entry->up = up;
 	entry->last_update = jiffies;
@@ -507,8 +547,8 @@ static void ieee80211_flow_insert(struct ieee80211_sub_if_data *sdata,
 
 	spin_lock_bh(&mscs->lock);
 
-	/* Another MSCS may have been installed, which emptied this list */
-	if (rcu_dereference(hkey->sta->mscs) != mscs)
+	/* The MSCS may have been changed or removed, which emptied this list */
+	if (mscs->removed)
 		goto drop;
 
 	if (mscs->n_entries >= IEEE80211_MSCS_ENTRIES_MAX)
@@ -555,46 +595,16 @@ drop:
 		ieee80211_flow_flush_schedule(sdata);
 }
 
-/**
- * ieee80211_flow_learn - record the user priority of an uplink flow
- *
- * @rx: the received frame, in IEEE 802.3 format
- *
- * The key is built for the downlink direction, so that the transmit path
- * can look it up as is.
- */
-void ieee80211_flow_learn(struct ieee80211_rx_data *rx)
+static void ieee80211_flow_learn_mscs(struct ieee80211_sub_if_data *sdata,
+				      struct ieee80211_mscs_sta *mscs,
+				      const struct cfg80211_flow_info *info,
+				      u8 up)
 {
-	struct ieee80211_sub_if_data *sdata = rx->sdata;
-	const struct ethhdr *eth = (void *)rx->skb->data;
-	struct ieee80211_flow_hkey hkey;
-	struct ieee80211_mscs_sta *mscs;
 	struct ieee80211_flow_entry *entry;
-	struct cfg80211_flow_info info;
-	/* The TID from ieee80211_parse_qos(), or from a decap offload driver */
-	u32 up = rx->skb->priority;
+	struct ieee80211_flow_hkey hkey;
 
-	if (sdata->vif.type != NL80211_IFTYPE_AP &&
-	    sdata->vif.type != NL80211_IFTYPE_AP_VLAN)
-		return;
-
-	mscs = rcu_dereference(rx->sta->mscs);
-	if (!mscs)
-		return;
-
-	if (up > 7 || !(mscs->up_bitmap & BIT(up)) ||
-	    IEEE80211_SKB_RXCB(rx->skb)->rx_flags & IEEE80211_RX_NO_FLOW_LEARN)
-		return;
-
-	if (is_multicast_ether_addr(eth->h_dest) ||
-	    !ether_addr_equal(eth->h_source, rx->sta->addr))
-		return;
-
-	if (!cfg80211_flow_parse(rx->skb, &info))
-		return;
-
-	hkey.sta = rx->sta;
-	if (!cfg80211_flow_key_build(&info, mscs->layout,
+	hkey.mscs = mscs;
+	if (!cfg80211_flow_key_build(info, mscs->layout,
 				     CFG80211_FLOW_MIRRORED, &hkey.key))
 		return;
 
@@ -611,7 +621,46 @@ void ieee80211_flow_learn(struct ieee80211_rx_data *rx)
 
 	WRITE_ONCE(entry->up, up);
 	WRITE_ONCE(entry->flush, true);
-	wiphy_work_queue(sdata->local->hw.wiphy, &sdata->bss->flow_flush_work);
+	ieee80211_flow_flush_schedule(sdata);
+}
+
+/**
+ * ieee80211_flow_learn - record the user priority of an uplink flow
+ *
+ * @rx: the received frame, in IEEE 802.3 format
+ *
+ * Every MSCS of the source address learns the frame. The key is built for
+ * the downlink direction, so that the transmit path can look it up as is.
+ */
+void ieee80211_flow_learn(struct ieee80211_rx_data *rx)
+{
+	struct ieee80211_sub_if_data *sdata = rx->sdata;
+	const struct ethhdr *eth = (void *)rx->skb->data;
+	struct ieee80211_mscs_sta *mscs;
+	struct cfg80211_flow_info info;
+	/* The TID from ieee80211_parse_qos(), or from a decap offload driver */
+	u32 up = rx->skb->priority;
+	bool parsed = false;
+
+	if (sdata->vif.type != NL80211_IFTYPE_AP &&
+	    sdata->vif.type != NL80211_IFTYPE_AP_VLAN)
+		return;
+
+	if (up > 7 || is_multicast_ether_addr(eth->h_dest) ||
+	    IEEE80211_SKB_RXCB(rx->skb)->rx_flags & IEEE80211_RX_NO_FLOW_LEARN)
+		return;
+
+	list_for_each_entry_rcu(mscs, &rx->sta->mscs, list) {
+		if (!(mscs->up_bitmap & BIT(up)) ||
+		    !ether_addr_equal(eth->h_source, mscs->client))
+			continue;
+
+		if (!parsed && !cfg80211_flow_parse(rx->skb, &info))
+			return;
+
+		parsed = true;
+		ieee80211_flow_learn_mscs(sdata, mscs, &info, up);
+	}
 }
 
 int ieee80211_set_scs(struct wiphy *wiphy, struct net_device *dev,
@@ -718,12 +767,40 @@ free:
 	return ret;
 }
 
+static struct ieee80211_mscs_sta *
+ieee80211_mscs_find(struct sta_info *sta, const u8 *client, bool configured)
+{
+	struct ieee80211_mscs_sta *mscs;
+
+	lockdep_assert_wiphy(sta->local->hw.wiphy);
+
+	list_for_each_entry(mscs, &sta->mscs, list)
+		if (mscs->configured == configured &&
+		    ether_addr_equal(mscs->client, client))
+			return mscs;
+
+	return NULL;
+}
+
+/* The caller took @mscs off the list of the station */
+static void ieee80211_mscs_free(struct ieee80211_if_ap *ap,
+				struct ieee80211_mscs_sta *mscs)
+{
+	spin_lock_bh(&mscs->lock);
+	mscs->removed = true;
+	ieee80211_flow_purge(ap, mscs);
+	spin_unlock_bh(&mscs->lock);
+
+	kfree_rcu(mscs, rcu_head);
+}
+
 int ieee80211_set_mscs(struct wiphy *wiphy, struct net_device *dev,
 		       const u8 *peer, struct cfg80211_mscs_desc *desc)
 {
 	struct ieee80211_sub_if_data *sdata = IEEE80211_DEV_TO_SUB_IF(dev);
-	struct ieee80211_mscs_sta *mscs = NULL, *old;
+	struct ieee80211_mscs_sta *mscs, *old;
 	struct sta_info *sta;
+	const u8 *client;
 	u32 tu;
 
 	lockdep_assert_wiphy(wiphy);
@@ -736,39 +813,57 @@ int ieee80211_set_mscs(struct wiphy *wiphy, struct net_device *dev,
 	if (!sta)
 		return -ENOENT;
 
-	if (desc->req_type != NL80211_SCS_REQ_REMOVE) {
-		mscs = kzalloc_obj(*mscs);
-		if (!mscs)
-			return -ENOMEM;
+	client = is_zero_ether_addr(desc->client) ? sta->sta.addr : desc->client;
+	old = ieee80211_mscs_find(sta, client, desc->configured);
 
-		mscs->layout = desc->fields;
-		mscs->up_bitmap = desc->up_bitmap;
-		mscs->up_limit = desc->up_limit;
+	if (desc->req_type == NL80211_SCS_REQ_REMOVE) {
+		if (!old)
+			return 0;
 
-		/*
-		 * Cap at an hour to keep tu * 1024 within the unsigned int
-		 * that usecs_to_jiffies() takes. A timeout of zero jiffies
-		 * would expire an entry at the next collection.
-		 */
-		tu = min(desc->stream_timeout, IEEE80211_MSCS_TIMEOUT_MAX_TU);
-		mscs->timeout = max(1UL, usecs_to_jiffies(tu * 1024));
-
-		spin_lock_init(&mscs->lock);
-		INIT_LIST_HEAD(&mscs->entries);
+		list_del_rcu(&old->list);
+		sta->n_mscs--;
+		ieee80211_mscs_free(sta->sdata->bss, old);
+		goto flush;
 	}
 
-	old = wiphy_dereference(wiphy, sta->mscs);
-	rcu_assign_pointer(sta->mscs, mscs);
+	if (!old && sta->n_mscs >= IEEE80211_MSCS_MAX)
+		return -ENOSPC;
+
+	mscs = kzalloc_obj(*mscs);
+	if (!mscs)
+		return -ENOMEM;
+
+	ether_addr_copy(mscs->client, client);
+	mscs->configured = desc->configured;
+	mscs->layout = desc->fields;
+	mscs->up_bitmap = desc->up_bitmap;
+	mscs->up_limit = desc->up_limit;
+
+	/*
+	 * Cap at an hour to keep tu * 1024 within the unsigned int that
+	 * usecs_to_jiffies() takes. A timeout of zero jiffies would expire an
+	 * entry at the next collection.
+	 */
+	tu = min(desc->stream_timeout, IEEE80211_MSCS_TIMEOUT_MAX_TU);
+	mscs->timeout = max(1UL, usecs_to_jiffies(tu * 1024));
+
+	spin_lock_init(&mscs->lock);
+	INIT_LIST_HEAD(&mscs->entries);
 
 	if (old) {
-		/* The entries were keyed with the old layout */
-		spin_lock_bh(&old->lock);
-		ieee80211_flow_purge(sta->sdata->bss, old);
-		spin_unlock_bh(&old->lock);
+		list_replace_rcu(&old->list, &mscs->list);
+		ieee80211_mscs_free(sta->sdata->bss, old);
+	} else {
+		/* The station's own requests take precedence (EasyMesh 20.2.5) */
+		if (mscs->configured)
+			list_add_tail_rcu(&mscs->list, &sta->mscs);
+		else
+			list_add_rcu(&mscs->list, &sta->mscs);
 
-		kfree_rcu(old, rcu_head);
+		sta->n_mscs++;
 	}
 
+flush:
 	drv_flow_offload_flush(sdata->local, sdata, sta, NULL);
 
 	return 0;
@@ -801,7 +896,7 @@ void ieee80211_sta_scs_reconfig(struct sta_info *sta)
 
 void ieee80211_sta_scs_free(struct sta_info *sta)
 {
-	struct ieee80211_mscs_sta *mscs;
+	struct ieee80211_mscs_sta *mscs, *tmp;
 	struct ieee80211_scs_sta *scs;
 
 	/* Nothing can reach the station any more, so no lock is needed */
@@ -809,11 +904,9 @@ void ieee80211_sta_scs_free(struct sta_info *sta)
 	RCU_INIT_POINTER(sta->scs, NULL);
 	kvfree(scs);
 
-	mscs = rcu_dereference_raw(sta->mscs);
-	RCU_INIT_POINTER(sta->mscs, NULL);
-	if (!mscs)
-		return;
-
-	ieee80211_flow_purge(sta->sdata->bss, mscs);
-	kfree(mscs);
+	list_for_each_entry_safe(mscs, tmp, &sta->mscs, list) {
+		list_del(&mscs->list);
+		ieee80211_flow_purge(sta->sdata->bss, mscs);
+		kfree(mscs);
+	}
 }
