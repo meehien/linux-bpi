@@ -184,11 +184,14 @@ static bool ieee80211_flow_lookup(struct sta_info *sta,
  *
  * @sta: the receiver
  * @skb: the MSDU, in IEEE 802.3 format
+ * @dscp: receives the DSCP of the MSDU, unless a VLAN tag in the payload
+ *	precedes it
  *
  * Return: %true when it set skb->priority, %false to leave the frame to the
  *	QoS map.
  */
-bool ieee80211_flow_classify(struct sta_info *sta, struct sk_buff *skb)
+bool ieee80211_flow_classify(struct sta_info *sta, struct sk_buff *skb,
+			     int *dscp)
 {
 	struct cfg80211_scs_verdict verdict;
 	struct cfg80211_flow_info info;
@@ -198,6 +201,10 @@ bool ieee80211_flow_classify(struct sta_info *sta, struct sk_buff *skb)
 
 	if (!cfg80211_flow_parse(skb, &info))
 		return false;
+
+	if (info.l3_off == ETH_HLEN &&
+	    info.present & BIT(CFG80211_FLOW_F_DSCP))
+		*dscp = info.key.dscp;
 
 	if (!ieee80211_flow_lookup(sta, &info, &verdict))
 		return false;
