@@ -262,6 +262,7 @@ static void ieee80211_hw_roc_start(struct wiphy *wiphy, struct wiphy_work *work)
 {
 	struct ieee80211_local *local =
 		container_of(work, struct ieee80211_local, hw_roc_start);
+	bool expired = READ_ONCE(local->hw_roc_expired);
 	struct ieee80211_roc_work *roc;
 
 	lockdep_assert_wiphy(local->hw.wiphy);
@@ -271,6 +272,11 @@ static void ieee80211_hw_roc_start(struct wiphy *wiphy, struct wiphy_work *work)
 			break;
 
 		roc->hw_begun = true;
+
+		/* the driver has left the channel, hw_roc_done fails the frame */
+		if (expired && roc->frame)
+			continue;
+
 		ieee80211_handle_roc_started(roc, local->hw_roc_start_time);
 	}
 }
@@ -319,8 +325,11 @@ static void _ieee80211_start_next_roc(struct ieee80211_local *local)
 	}
 
 	if (local->ops->remain_on_channel) {
-		int ret = drv_remain_on_channel(local, roc->sdata, roc->chan,
-						max_dur, type);
+		int ret;
+
+		WRITE_ONCE(local->hw_roc_expired, false);
+		ret = drv_remain_on_channel(local, roc->sdata, roc->chan,
+					    max_dur, type);
 
 		if (ret) {
 			wiphy_warn(local->hw.wiphy,
@@ -519,6 +528,7 @@ void ieee80211_remain_on_channel_expired(struct ieee80211_hw *hw)
 
 	trace_api_remain_on_channel_expired(local);
 
+	WRITE_ONCE(local->hw_roc_expired, true);
 	wiphy_work_queue(hw->wiphy, &local->hw_roc_done);
 }
 EXPORT_SYMBOL_GPL(ieee80211_remain_on_channel_expired);
@@ -538,6 +548,9 @@ ieee80211_coalesce_hw_started_roc(struct ieee80211_local *local,
 	 * we can only combine if the older one had a longer duration
 	 */
 	if (!cur_roc->hw_begun && new_roc->duration > cur_roc->duration)
+		return false;
+
+	if (READ_ONCE(local->hw_roc_expired))
 		return false;
 
 	remaining = cur_roc->start_time +
@@ -630,6 +643,7 @@ static int ieee80211_start_roc_work(struct ieee80211_local *local,
 			/* otherwise actually kick it off here
 			 * (for error handling)
 			 */
+			WRITE_ONCE(local->hw_roc_expired, false);
 			ret = drv_remain_on_channel(local, sdata, channel,
 						    duration, type);
 			if (ret) {

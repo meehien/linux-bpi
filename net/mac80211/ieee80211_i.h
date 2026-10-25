@@ -1784,6 +1784,7 @@ struct ieee80211_local {
 	struct list_head roc_list;
 	struct wiphy_work hw_roc_start, hw_roc_done;
 	unsigned long hw_roc_start_time;
+	bool hw_roc_expired;
 	struct idr ack_status_frames;
 	spinlock_t ack_status_lock;
 
