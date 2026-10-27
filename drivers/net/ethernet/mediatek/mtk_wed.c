@@ -1176,6 +1176,18 @@ mtk_wed_deinit(struct mtk_wed_device *dev)
 	}
 }
 
+static bool
+mtk_wed_other_attached(struct mtk_wed_hw *hw)
+{
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(hw_list); i++)
+		if (hw_list[i] && hw_list[i] != hw && hw_list[i]->wed_dev)
+			return true;
+
+	return false;
+}
+
 static void
 __mtk_wed_detach(struct mtk_wed_device *dev)
 {
@@ -1209,8 +1221,7 @@ __mtk_wed_detach(struct mtk_wed_device *dev)
 					   BIT(hw->index), BIT(hw->index));
 	}
 
-	if ((!hw_list[!hw->index] || !hw_list[!hw->index]->wed_dev) &&
-	    hw->eth->dma_dev != hw->eth->dev)
+	if (!mtk_wed_other_attached(hw) && hw->eth->dma_dev != hw->eth->dev)
 		mtk_eth_set_dma_device(hw->eth, hw->eth->dev);
 
 	memset(dev, 0, sizeof(*dev));
