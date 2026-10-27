@@ -19766,12 +19766,47 @@ static int nl80211_set_hw_timestamp(struct sk_buff *skb,
 }
 
 static int
+nl80211_set_sta_ttlm(struct cfg80211_registered_device *rdev,
+		     struct net_device *dev, struct genl_info *info)
+{
+	struct nlattr *dlink = info->attrs[NL80211_ATTR_MLO_TTLM_DLINK];
+	struct nlattr *ulink = info->attrs[NL80211_ATTR_MLO_TTLM_ULINK];
+	struct wireless_dev *wdev = dev->ieee80211_ptr;
+	struct cfg80211_ttlm_params params = {};
+
+	if (!wiphy_ext_feature_isset(&rdev->wiphy,
+				     NL80211_EXT_FEATURE_AP_NEG_TTLM))
+		return -EOPNOTSUPP;
+
+	if (!wdev->valid_links)
+		return -EINVAL;
+
+	if (!info->attrs[NL80211_ATTR_MAC] || !dlink != !ulink)
+		return -EINVAL;
+
+	if (!dlink)
+		return rdev_set_sta_ttlm(rdev, dev,
+					 nla_data(info->attrs[NL80211_ATTR_MAC]),
+					 NULL);
+
+	nla_memcpy(params.dlink, dlink, sizeof(params.dlink));
+	nla_memcpy(params.ulink, ulink, sizeof(params.ulink));
+
+	return rdev_set_sta_ttlm(rdev, dev,
+				 nla_data(info->attrs[NL80211_ATTR_MAC]),
+				 &params);
+}
+
+static int
 nl80211_set_ttlm(struct sk_buff *skb, struct genl_info *info)
 {
 	struct cfg80211_ttlm_params params = {};
 	struct cfg80211_registered_device *rdev = info->user_ptr[0];
 	struct net_device *dev = info->user_ptr[1];
 	struct wireless_dev *wdev = dev->ieee80211_ptr;
+
+	if (wdev->iftype == NL80211_IFTYPE_AP)
+		return nl80211_set_sta_ttlm(rdev, dev, info);
 
 	if (wdev->iftype != NL80211_IFTYPE_STATION &&
 	    wdev->iftype != NL80211_IFTYPE_P2P_CLIENT)

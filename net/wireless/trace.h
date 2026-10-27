@@ -3243,6 +3243,37 @@ TRACE_EVENT(rdev_set_ttlm,
 		  WIPHY_PR_ARG, NETDEV_PR_ARG)
 );
 
+TRACE_EVENT(rdev_set_sta_ttlm,
+	TP_PROTO(struct wiphy *wiphy, struct net_device *netdev, const u8 *mac,
+		 struct cfg80211_ttlm_params *params),
+	TP_ARGS(wiphy, netdev, mac, params),
+	TP_STRUCT__entry(
+		WIPHY_ENTRY
+		NETDEV_ENTRY
+		MAC_ENTRY(mac)
+		__field(bool, dflt)
+		__array(u8, dlink, sizeof(u16) * 8)
+		__array(u8, ulink, sizeof(u16) * 8)
+	),
+	TP_fast_assign(
+		WIPHY_ASSIGN;
+		NETDEV_ASSIGN;
+		MAC_ASSIGN(mac, mac);
+		__entry->dflt = !params;
+		if (params) {
+			memcpy(__entry->dlink, params->dlink,
+			       sizeof(params->dlink));
+			memcpy(__entry->ulink, params->ulink,
+			       sizeof(params->ulink));
+		} else {
+			memset(__entry->dlink, 0, sizeof(__entry->dlink));
+			memset(__entry->ulink, 0, sizeof(__entry->ulink));
+		}
+	),
+	TP_printk(WIPHY_PR_FMT ", " NETDEV_PR_FMT ", sta: %pM, default: %d",
+		  WIPHY_PR_ARG, NETDEV_PR_ARG, __entry->mac, __entry->dflt)
+);
+
 TRACE_EVENT(rdev_adv_ttlm_request,
 	TP_PROTO(struct wiphy *wiphy, struct net_device *netdev,
 		 struct cfg80211_adv_ttlm_params *params),

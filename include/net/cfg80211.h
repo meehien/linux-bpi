@@ -5582,6 +5582,10 @@ struct mgmt_frame_regs {
  *
  * @set_hw_timestamp: Enable/disable HW timestamping of TM/FTM frames.
  * @set_ttlm: set the TID to link mapping.
+ * @set_sta_ttlm: for an AP MLD, set the negotiated TID-to-link mapping of the
+ *	associated non-AP MLD with the given MLD address; %NULL @params sets
+ *	the default mapping. See %NL80211_CMD_SET_TID_TO_LINK_MAPPING.
+ *	(invoked with the wiphy mutex held)
  * @adv_ttlm_request: advertise a TID-to-link mapping of an AP MLD, see
  *	%NL80211_CMD_ADV_TTLM_REQUEST. cfg80211 calls it only while no mapping
  *	is requested or established. The driver reports each step with
@@ -5991,6 +5995,9 @@ struct cfg80211_ops {
 				    struct cfg80211_set_hw_timestamp *hwts);
 	int	(*set_ttlm)(struct wiphy *wiphy, struct net_device *dev,
 			    struct cfg80211_ttlm_params *params);
+	int	(*set_sta_ttlm)(struct wiphy *wiphy, struct net_device *dev,
+				const u8 *mac,
+				struct cfg80211_ttlm_params *params);
 	int	(*adv_ttlm_request)(struct wiphy *wiphy, struct net_device *dev,
 				    struct cfg80211_adv_ttlm_params *params);
 	void	(*adv_ttlm_cancel)(struct wiphy *wiphy, struct net_device *dev,

@@ -1402,6 +1402,11 @@
  *      non-AP MLD station. The %NL80211_ATTR_MLO_TTLM_DLINK and
  *      %NL80211_ATTR_MLO_TTLM_ULINK attributes are used to specify the
  *      TID to Link mapping for downlink/uplink traffic.
+ *	On an AP MLD interface, set the mapping that the AP MLD negotiated
+ *	with the associated non-AP MLD whose MLD address %NL80211_ATTR_MAC
+ *	holds. Without %NL80211_ATTR_MLO_TTLM_DLINK and
+ *	%NL80211_ATTR_MLO_TTLM_ULINK, the default mapping applies again. See
+ *	%NL80211_EXT_FEATURE_AP_NEG_TTLM.
  *
  * @NL80211_CMD_ASSOC_MLO_RECONF: For a non-AP MLD station, request to
  *      add/remove links to/from the association. To indicate link
@@ -7524,6 +7529,11 @@ enum nl80211_feature_flags {
  *	expiry comes before the TBTT at which the timer reaches 0, and the
  *	removed links stay valid until user space removes them. A device can
  *	stop the transmissions of a removed link at its removal TBTT.
+ * @NL80211_EXT_FEATURE_AP_NEG_TTLM: The driver applies the TID-to-link
+ *	mapping that an AP MLD negotiated with an associated non-AP MLD
+ *	(IEEE 802.11be-2024, 35.3.7.2.3), set with
+ *	%NL80211_CMD_SET_TID_TO_LINK_MAPPING on the AP interface: it sends the
+ *	frames of each TID only on the links the mapping gives for it.
  *
  * @NUM_NL80211_EXT_FEATURES: number of extended features.
  * @MAX_NL80211_EXT_FEATURES: highest extended feature index.
@@ -7614,6 +7624,7 @@ enum nl80211_ext_feature_index {
 	NL80211_EXT_FEATURE_BEACON_CRIT_UPDATE,
 	NL80211_EXT_FEATURE_AP_ADV_TTLM,
 	NL80211_EXT_FEATURE_AP_REMOVAL_TIMER_OFFLOAD,
+	NL80211_EXT_FEATURE_AP_NEG_TTLM,
 
 	/* add new features before the definition below */
 	NUM_NL80211_EXT_FEATURES,

@@ -1613,6 +1613,22 @@ rdev_set_hw_timestamp(struct cfg80211_registered_device *rdev,
 }
 
 static inline int
+rdev_set_sta_ttlm(struct cfg80211_registered_device *rdev,
+		  struct net_device *dev, const u8 *mac,
+		  struct cfg80211_ttlm_params *params)
+{
+	struct wiphy *wiphy = &rdev->wiphy;
+	int ret = -EOPNOTSUPP;
+
+	trace_rdev_set_sta_ttlm(wiphy, dev, mac, params);
+	if (rdev->ops->set_sta_ttlm)
+		ret = rdev->ops->set_sta_ttlm(wiphy, dev, mac, params);
+	trace_rdev_return_int(wiphy, ret);
+
+	return ret;
+}
+
+static inline int
 rdev_set_ttlm(struct cfg80211_registered_device *rdev,
 	      struct net_device *dev,
 	      struct cfg80211_ttlm_params *params)
