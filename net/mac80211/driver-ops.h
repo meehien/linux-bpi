@@ -1876,6 +1876,31 @@ drv_adv_ttlm_request(struct ieee80211_local *local,
 	return ret;
 }
 
+static inline int
+drv_set_sta_ttlm(struct ieee80211_local *local,
+		 struct ieee80211_sub_if_data *sdata,
+		 struct sta_info *sta,
+		 const struct ieee80211_neg_ttlm *ttlm)
+{
+	int ret = -EOPNOTSUPP;
+
+	might_sleep();
+	lockdep_assert_wiphy(local->hw.wiphy);
+	if (!check_sdata_in_driver(sdata))
+		return -EIO;
+
+	if (!sta->uploaded)
+		return -EIO;
+
+	trace_drv_set_sta_ttlm(local, sdata, &sta->sta, ttlm);
+	if (local->ops->set_sta_ttlm)
+		ret = local->ops->set_sta_ttlm(&local->hw, &sdata->vif,
+					       &sta->sta, ttlm);
+	trace_drv_return_int(local, ret);
+
+	return ret;
+}
+
 static inline void
 drv_adv_ttlm_cancel(struct ieee80211_local *local,
 		    struct ieee80211_sub_if_data *sdata, u64 cookie)

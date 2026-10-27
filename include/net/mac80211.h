@@ -4780,6 +4780,15 @@ struct ieee80211_flow_stats {
  *	ends the mapping itself and ignores a later report of it. cfg80211
  *	calls this only while no mapping is requested or established. This
  *	callback can sleep.
+ * @set_sta_ttlm: for an AP MLD, apply the TID-to-link mapping negotiated with
+ *	the given non-AP MLD: send the frames of each TID only on the links
+ *	@ttlm gives for it. Without @ttlm->valid, the default mapping applies
+ *	again, and @ttlm maps every TID to all links of the station. The
+ *	driver can refuse a mapping that its device cannot apply. mac80211
+ *	does not call the op again after a hardware restart. The driver
+ *	applies the mapping again when it adds the station. A driver that
+ *	implements this sets %NL80211_EXT_FEATURE_AP_NEG_TTLM. This callback
+ *	can sleep.
  * @adv_ttlm_cancel: cancel the advertised TID-to-link mapping of the given
  *	cookie, when a link of the AP MLD stops before its end. cfg80211 calls
  *	this once for a mapping. The driver stops the mapping in the device if
@@ -5265,6 +5274,9 @@ struct ieee80211_ops {
 				struct cfg80211_adv_ttlm_params *params);
 	void (*adv_ttlm_cancel)(struct ieee80211_hw *hw,
 				struct ieee80211_vif *vif, u64 cookie);
+	int (*set_sta_ttlm)(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+			    struct ieee80211_sta *sta,
+			    const struct ieee80211_neg_ttlm *ttlm);
 	void (*prep_add_interface)(struct ieee80211_hw *hw,
 				   enum nl80211_iftype type);
 	int (*set_eml_op_mode)(struct ieee80211_hw *hw,

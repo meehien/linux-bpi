@@ -6100,6 +6100,43 @@ ieee80211_adv_ttlm_request(struct wiphy *wiphy, struct net_device *dev,
 	return drv_adv_ttlm_request(sdata->local, sdata, params);
 }
 
+static int
+ieee80211_set_sta_ttlm(struct wiphy *wiphy, struct net_device *dev,
+		       const u8 *mac, struct cfg80211_ttlm_params *params)
+{
+	struct ieee80211_sub_if_data *sdata = IEEE80211_DEV_TO_SUB_IF(dev);
+	struct ieee80211_neg_ttlm ttlm = {};
+	struct sta_info *sta;
+	u16 links;
+	int tid;
+
+	lockdep_assert_wiphy(sdata->local->hw.wiphy);
+
+	if (sdata->vif.type != NL80211_IFTYPE_AP ||
+	    !ieee80211_vif_is_mld(&sdata->vif))
+		return -EOPNOTSUPP;
+
+	sta = sta_info_get_bss(sdata, mac);
+	if (!sta)
+		return -ENOENT;
+
+	if (!sta->sta.mlo)
+		return -EINVAL;
+
+	links = sta->sta.valid_links;
+	for (tid = 0; tid < IEEE80211_TTLM_NUM_TIDS; tid++) {
+		if (params &&
+		    ((params->dlink[tid] | params->ulink[tid]) & ~links))
+			return -EINVAL;
+
+		ttlm.downlink[tid] = params ? params->dlink[tid] : links;
+		ttlm.uplink[tid] = params ? params->ulink[tid] : links;
+	}
+	ttlm.valid = !!params;
+
+	return drv_set_sta_ttlm(sdata->local, sdata, sta, &ttlm);
+}
+
 static void
 ieee80211_adv_ttlm_cancel(struct wiphy *wiphy, struct net_device *dev,
 			  u64 cookie)
@@ -6269,6 +6306,7 @@ const struct cfg80211_ops mac80211_config_ops = {
 	.set_ttlm = ieee80211_set_ttlm,
 	.adv_ttlm_request = ieee80211_adv_ttlm_request,
 	.adv_ttlm_cancel = ieee80211_adv_ttlm_cancel,
+	.set_sta_ttlm = ieee80211_set_sta_ttlm,
 	.get_radio_mask = ieee80211_get_radio_mask,
 	.assoc_ml_reconf = ieee80211_assoc_ml_reconf,
 	.set_epcs = ieee80211_set_epcs,
