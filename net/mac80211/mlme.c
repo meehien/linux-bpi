@@ -7043,24 +7043,58 @@ ieee80211_parse_adv_t2l(struct ieee80211_sub_if_data *sdata,
 	return 0;
 }
 
+static bool ieee80211_adv_ttlm_established(struct cfg80211_bss *cbss)
+{
+	const struct cfg80211_bss_ies *ies;
+	const struct element *elem;
+	bool ret = false;
+
+	rcu_read_lock();
+	ies = rcu_dereference(cbss->ies);
+	for_each_element_extid(elem, WLAN_EID_EXT_TID_TO_LINK_MAPPING,
+			       ies->data, ies->len) {
+		if (elem->datalen >= 2 &&
+		    !(elem->data[1] & IEEE80211_TTLM_CONTROL_SWITCH_TIME_PRESENT)) {
+			ret = true;
+			break;
+		}
+	}
+	rcu_read_unlock();
+
+	return ret;
+}
+
 /*
- * We do not support setting a negotiated TTLM during association. As such,
- * we can assume that if there is a TTLM, then it is the currently active
- * advertised TTLM. In that case, there must be exactly one TTLM that does
- * not have a switch time set. This mapping should also leave us with at
- * least one usable link.
+ * We do not support setting a negotiated TTLM during association, but user
+ * space may add a TTLM element to the request. Where the AP MLD advertises
+ * no established TTLM, a TTLM in the response then only suggests a mapping,
+ * and the default mapping applies (IEEE 802.11be-2024 35.3.7.2.3).
+ * Otherwise a TTLM is the currently active advertised TTLM. In that case,
+ * there must be exactly one TTLM that does not have a switch time set. This
+ * mapping should also leave us with at least one usable link.
  */
 static bool ieee80211_assoc_adv_ttlm(struct ieee80211_sub_if_data *sdata,
 				     struct ieee802_11_elems *elems,
 				     u16 valid_links, u16 *dormant_links)
 {
 	struct ieee80211_mgd_assoc_data *assoc_data = sdata->u.mgd.assoc_data;
+	struct cfg80211_bss *assoc_bss =
+		assoc_data->link[assoc_data->assoc_link_id].bss;
 	struct ieee80211_adv_ttlm_info *ttlm_info = &sdata->u.mgd.ttlm_info;
 
 	memset(ttlm_info, 0, sizeof(*ttlm_info));
 
 	if (!elems->ttlm_num)
 		return true;
+
+	if (cfg80211_find_ext_elem(WLAN_EID_EXT_TID_TO_LINK_MAPPING,
+				   sdata->u.mgd.assoc_req_ies,
+				   sdata->u.mgd.assoc_req_ies_len) &&
+	    !ieee80211_adv_ttlm_established(assoc_bss)) {
+		sdata_info(sdata,
+			   "TTLM in association response suggests a mapping, using the default mapping\n");
+		return true;
+	}
 
 	if (elems->ttlm_num > 1) {
 		sdata_info(sdata,
@@ -7994,6 +8028,23 @@ static bool ieee80211_process_adv_ttlm(struct ieee80211_sub_if_data *sdata,
 		if (res) {
 			__ieee80211_disconnect(sdata);
 			return false;
+		}
+
+		/*
+		 * The association decides by a scan result that can be older
+		 * than the established mapping, so apply it from here.
+		 */
+		if (!ttlm_info.switch_time &&
+		    !sdata->u.mgd.ttlm_info.active &&
+		    !sdata->u.mgd.ttlm_info.switch_time &&
+		    !sdata->vif.neg_ttlm.valid &&
+		    (ttlm_info.map & sdata->vif.valid_links)) {
+			sdata->u.mgd.ttlm_info = ttlm_info;
+			sdata->u.mgd.ttlm_info.switch_time = 1;
+			wiphy_hrtimer_work_queue(sdata->local->hw.wiphy,
+						 &sdata->u.mgd.ttlm_work,
+						 us_to_ktime(0));
+			return true;
 		}
 
 		if (ttlm_info.switch_time) {
