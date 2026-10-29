@@ -4447,10 +4447,6 @@ static void ieee80211_set_associated(struct ieee80211_sub_if_data *sdata,
 		    assoc_data->link[link_id].status != WLAN_STATUS_SUCCESS)
 			continue;
 
-		if (ieee80211_vif_is_mld(&sdata->vif) &&
-		    !(ieee80211_vif_usable_links(&sdata->vif) & BIT(link_id)))
-			continue;
-
 		link = sdata_dereference(sdata->link[link_id], sdata);
 		if (WARN_ON(!link))
 			return;
@@ -7047,6 +7043,53 @@ ieee80211_parse_adv_t2l(struct ieee80211_sub_if_data *sdata,
 	return 0;
 }
 
+/*
+ * We do not support setting a negotiated TTLM during association. As such,
+ * we can assume that if there is a TTLM, then it is the currently active
+ * advertised TTLM. In that case, there must be exactly one TTLM that does
+ * not have a switch time set. This mapping should also leave us with at
+ * least one usable link.
+ */
+static bool ieee80211_assoc_adv_ttlm(struct ieee80211_sub_if_data *sdata,
+				     struct ieee802_11_elems *elems,
+				     u16 valid_links, u16 *dormant_links)
+{
+	struct ieee80211_mgd_assoc_data *assoc_data = sdata->u.mgd.assoc_data;
+	struct ieee80211_adv_ttlm_info *ttlm_info = &sdata->u.mgd.ttlm_info;
+
+	memset(ttlm_info, 0, sizeof(*ttlm_info));
+
+	if (!elems->ttlm_num)
+		return true;
+
+	if (elems->ttlm_num > 1) {
+		sdata_info(sdata,
+			   "More than one advertised TTLM in association response\n");
+		return false;
+	}
+
+	if (ieee80211_parse_adv_t2l(sdata, elems->ttlm[0], ttlm_info) ||
+	    ttlm_info->switch_time != 0 ||
+	    !(valid_links & ttlm_info->map)) {
+		sdata_info(sdata,
+			   "Invalid advertised TTLM in association response\n");
+		return false;
+	}
+
+	/*
+	 * The association link must stay active until the association is
+	 * complete, so a mapping that disables it is a pending switch.
+	 */
+	if (!(ttlm_info->map & BIT(assoc_data->assoc_link_id))) {
+		ttlm_info->switch_time = 1;
+		return true;
+	}
+
+	ttlm_info->active = true;
+	*dormant_links = valid_links & ~ttlm_info->map;
+	return true;
+}
+
 static bool ieee80211_assoc_success(struct ieee80211_sub_if_data *sdata,
 				    struct ieee80211_mgmt *mgmt,
 				    struct ieee802_11_elems *elems,
@@ -7092,32 +7135,9 @@ static bool ieee80211_assoc_success(struct ieee80211_sub_if_data *sdata,
 			}
 		}
 
-		/*
-		 * We do not support setting a negotiated TTLM during
-		 * association. As such, we can assume that if there is a TTLM,
-		 * then it is the currently active advertised TTLM.
-		 * In that case, there must be exactly one TTLM that does not
-		 * have a switch time set. This mapping should also leave us
-		 * with at least one usable link.
-		 */
-		if (elems->ttlm_num > 1) {
-			sdata_info(sdata,
-				   "More than one advertised TTLM in association response\n");
+		if (!ieee80211_assoc_adv_ttlm(sdata, elems, valid_links,
+					      &dormant_links))
 			goto out_err;
-		} else if (elems->ttlm_num == 1) {
-			if (ieee80211_parse_adv_t2l(sdata, elems->ttlm[0],
-						    &sdata->u.mgd.ttlm_info) ||
-			    sdata->u.mgd.ttlm_info.switch_time != 0 ||
-			    !(valid_links & sdata->u.mgd.ttlm_info.map)) {
-				sdata_info(sdata,
-					   "Invalid advertised TTLM in association response\n");
-				goto out_err;
-			}
-
-			sdata->u.mgd.ttlm_info.active = true;
-			dormant_links =
-				valid_links & ~sdata->u.mgd.ttlm_info.map;
-		}
 
 		ieee80211_vif_set_links(sdata, valid_links, dormant_links);
 	}
@@ -7203,6 +7223,7 @@ static bool ieee80211_assoc_success(struct ieee80211_sub_if_data *sdata,
 	}
 
 	/* links might have changed due to rejected ones, set them again */
+	dormant_links &= valid_links;
 	ieee80211_vif_set_links(sdata, valid_links, dormant_links);
 
 	rate_control_rate_init_all_links(sta);
@@ -7235,6 +7256,10 @@ static bool ieee80211_assoc_success(struct ieee80211_sub_if_data *sdata,
 		drv_sta_set_4addr(local, sdata, &sta->sta, true);
 
 	ieee80211_set_associated(sdata, assoc_data, changed);
+
+	if (ieee80211_vif_is_mld(&sdata->vif) &&
+	    sdata->u.mgd.ttlm_info.switch_time)
+		wiphy_hrtimer_work_queue(local->hw.wiphy, &ifmgd->ttlm_work, 0);
 
 	/*
 	 * If we're using 4-addr mode, let the AP know that we're
