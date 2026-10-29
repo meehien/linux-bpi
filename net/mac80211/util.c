@@ -2071,7 +2071,8 @@ int ieee80211_reconfig(struct ieee80211_local *local)
 		unsigned int link_id;
 		u32 active_links = 0;
 
-		if (!ieee80211_sdata_running(sdata))
+		if (!ieee80211_sdata_running(sdata) ||
+		    sdata->vif.type == NL80211_IFTYPE_AP_VLAN)
 			continue;
 
 		if (ieee80211_vif_is_mld(&sdata->vif)) {
