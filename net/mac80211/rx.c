@@ -15,6 +15,7 @@
 #include <linux/skbuff.h>
 #include <linux/netdevice.h>
 #include <linux/etherdevice.h>
+#include <linux/if_vlan.h>
 #include <linux/rcupdate.h>
 #include <linux/export.h>
 #include <linux/kcov.h>
@@ -2667,6 +2668,62 @@ ieee80211_drop_unencrypted_mgmt(struct ieee80211_rx_data *rx)
 }
 EXPORT_SYMBOL_IF_MAC80211_KUNIT(ieee80211_drop_unencrypted_mgmt);
 
+static bool ieee80211_control_port_dest_ok(struct ieee80211_rx_data *rx,
+					   const struct ethhdr *ehdr)
+{
+	static const u8 pae_group_addr[ETH_ALEN] __aligned(2) = {
+		0x01, 0x80, 0xC2, 0x00, 0x00, 0x03
+	};
+
+	return ieee80211_is_our_addr(rx->sdata, ehdr->h_dest, NULL) ||
+	       ether_addr_equal(ehdr->h_dest, pae_group_addr);
+}
+
+/*
+ * A Multi-AP backhaul with a Primary VLAN sends EAPOL with a C-Tag on a
+ * 4-address link. The BSS accepts that form, while a tagged frame of any
+ * other station stays subject to the port. Only a receiver on the control
+ * port over nl80211 can take the tagged frame apart.
+ */
+static bool ieee80211_is_tagged_control_port(struct ieee80211_rx_data *rx,
+					     struct sk_buff *skb,
+					     const struct ethhdr *ehdr,
+					     int tag_offs)
+{
+	struct ieee80211_sub_if_data *sdata;
+	const __be16 *inner;
+	__be16 _inner;
+
+	if (likely(ehdr->h_proto != cpu_to_be16(ETH_P_8021Q)) || !rx->sta)
+		return false;
+
+	sdata = rx->sta->sdata;
+	if (!sdata->control_port_over_nl80211)
+		return false;
+
+	switch (sdata->vif.type) {
+	case NL80211_IFTYPE_AP_VLAN:
+		if (!rcu_access_pointer(sdata->u.vlan.sta))
+			return false;
+		break;
+	case NL80211_IFTYPE_STATION:
+		if (!sdata->u.mgd.use_4addr)
+			return false;
+		break;
+	default:
+		return false;
+	}
+
+	inner = skb_header_pointer(skb, tag_offs +
+				   offsetof(struct vlan_hdr,
+					    h_vlan_encapsulated_proto),
+				   sizeof(_inner), &_inner);
+	if (!inner || *inner != sdata->control_port_protocol)
+		return false;
+
+	return ieee80211_control_port_dest_ok(rx, ehdr);
+}
+
 static ieee80211_rx_result
 __ieee80211_data_to_8023(struct ieee80211_rx_data *rx, bool *port_control)
 {
@@ -2700,7 +2757,8 @@ __ieee80211_data_to_8023(struct ieee80211_rx_data *rx, bool *port_control)
 	ehdr = (struct ethhdr *) rx->skb->data;
 	if (ehdr->h_proto == rx->sdata->control_port_protocol)
 		*port_control = true;
-	else if (check_port_control)
+	else if (check_port_control &&
+		 !ieee80211_is_tagged_control_port(rx, rx->skb, ehdr, ETH_HLEN))
 		return RX_DROP_U_NOT_PORT_CONTROL;
 
 	return RX_CONTINUE;
@@ -2740,8 +2798,6 @@ bool ieee80211_is_our_addr(struct ieee80211_sub_if_data *sdata,
  */
 static bool ieee80211_frame_allowed(struct ieee80211_rx_data *rx, __le16 fc)
 {
-	static const u8 pae_group_addr[ETH_ALEN] __aligned(2)
-		= { 0x01, 0x80, 0xC2, 0x00, 0x00, 0x03 };
 	struct ethhdr *ehdr = (struct ethhdr *) rx->skb->data;
 
 	/*
@@ -2750,8 +2806,10 @@ static bool ieee80211_frame_allowed(struct ieee80211_rx_data *rx, __le16 fc)
 	 * all other destination addresses for them.
 	 */
 	if (unlikely(ehdr->h_proto == rx->sdata->control_port_protocol))
-		return ieee80211_is_our_addr(rx->sdata, ehdr->h_dest, NULL) ||
-		       ether_addr_equal(ehdr->h_dest, pae_group_addr);
+		return ieee80211_control_port_dest_ok(rx, ehdr);
+
+	if (ieee80211_is_tagged_control_port(rx, rx->skb, ehdr, ETH_HLEN))
+		return true;
 
 	if (ieee80211_802_1x_port_control(rx) ||
 	    ieee80211_drop_unencrypted(rx, fc))
@@ -2765,13 +2823,21 @@ static void ieee80211_deliver_skb_to_local_stack(struct sk_buff *skb,
 {
 	struct ieee80211_sub_if_data *sdata = rx->sdata;
 	struct net_device *dev = sdata->dev;
+	bool tagged;
 
-	if (unlikely((skb->protocol == sdata->control_port_protocol ||
-		     (skb->protocol == cpu_to_be16(ETH_P_PREAUTH) &&
-		      !sdata->control_port_no_preauth)) &&
-		     sdata->control_port_over_nl80211)) {
+	tagged = ieee80211_is_tagged_control_port(rx, skb, eth_hdr(skb), 0);
+
+	if (unlikely(tagged ||
+		     ((skb->protocol == sdata->control_port_protocol ||
+		       (skb->protocol == cpu_to_be16(ETH_P_PREAUTH) &&
+			!sdata->control_port_no_preauth)) &&
+		      sdata->control_port_over_nl80211))) {
 		struct ieee80211_rx_status *status = IEEE80211_SKB_RXCB(skb);
 		bool noencrypt = !(status->flag & RX_FLAG_DECRYPTED);
+
+		/* the control port owner listens on the BSS, not on an AP VLAN */
+		if (tagged)
+			dev = get_bss_sdata(sdata)->dev;
 
 		cfg80211_rx_control_port(dev, skb, noencrypt, rx->link_id);
 		dev_kfree_skb(skb);
