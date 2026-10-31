@@ -2861,6 +2861,9 @@ static struct sk_buff *ieee80211_build_hdr(struct ieee80211_sub_if_data *sdata,
 	/* convert Ethernet header to proper 802.11 header (based on
 	 * operation mode) */
 	ethertype = (skb->data[12] << 8) | skb->data[13];
+	/* a port control frame with a C-Tag keeps the form of an untagged one */
+	if (ctrl_flags & IEEE80211_TX_CTRL_PORT_CTRL_PROTO)
+		ethertype = be16_to_cpu(skb->protocol);
 	fc = cpu_to_le16(IEEE80211_FTYPE_DATA | IEEE80211_STYPE_DATA);
 
 	if (!ieee80211_vif_is_mld(&sdata->vif))
@@ -4008,7 +4011,8 @@ static bool ieee80211_xmit_fast(struct ieee80211_sub_if_data *sdata,
 	u8 tid = IEEE80211_NUM_TIDS;
 
 	/* control port protocol needs a lot of special handling */
-	if (cpu_to_be16(ethertype) == sdata->control_port_protocol)
+	if (cpu_to_be16(ethertype) == sdata->control_port_protocol ||
+	    skb->protocol == sdata->control_port_protocol)
 		return false;
 
 	/* only RFC 1042 SNAP */
@@ -6881,6 +6885,7 @@ int ieee80211_tx_control_port(struct wiphy *wiphy, struct net_device *dev,
 	struct sta_info *sta;
 	struct sk_buff *skb;
 	struct ethhdr *ehdr;
+	bool port_control;
 	u32 ctrl_flags = 0;
 	u32 flags = 0;
 	int err;
@@ -6888,14 +6893,19 @@ int ieee80211_tx_control_port(struct wiphy *wiphy, struct net_device *dev,
 	/* mutex lock is only needed for incrementing the cookie counter */
 	lockdep_assert_wiphy(local->hw.wiphy);
 
+	/* Multi-AP Traffic Separation tags EAPOL on a backhaul link */
+	port_control = proto == sdata->control_port_protocol ||
+		       (proto == cpu_to_be16(ETH_P_8021Q) && len >= VLAN_HLEN &&
+			get_unaligned((const __be16 *)(buf + 2)) ==
+			sdata->control_port_protocol);
+
 	/* Only accept CONTROL_PORT_PROTOCOL configured in CONNECT/ASSOCIATE
 	 * or Pre-Authentication
 	 */
-	if (proto != sdata->control_port_protocol &&
-	    proto != cpu_to_be16(ETH_P_PREAUTH))
+	if (!port_control && proto != cpu_to_be16(ETH_P_PREAUTH))
 		return -EINVAL;
 
-	if (proto == sdata->control_port_protocol)
+	if (port_control)
 		ctrl_flags |= IEEE80211_TX_CTRL_PORT_CTRL_PROTO |
 			      IEEE80211_TX_CTRL_SKIP_MPATH_LOOKUP;
 
@@ -6944,7 +6954,7 @@ int ieee80211_tx_control_port(struct wiphy *wiphy, struct net_device *dev,
 	ehdr->h_proto = proto;
 
 	skb->dev = dev;
-	skb->protocol = proto;
+	skb->protocol = port_control ? sdata->control_port_protocol : proto;
 	skb_reset_network_header(skb);
 	skb_reset_mac_header(skb);
 
