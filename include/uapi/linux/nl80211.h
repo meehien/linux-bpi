@@ -1225,6 +1225,9 @@
  *	%NL80211_ATTR_CONTROL_PORT_NO_ENCRYPT and %NL80211_ATTR_MAC are added
  *	indicating the protocol type of the received frame; whether the frame
  *	was received unencrypted and the MAC address of the peer respectively.
+ *	A received control port frame with a C-Tag (Multi-AP Traffic
+ *	Separation) has the protocol type 0x8100, and its frame starts with the
+ *	TCI and the inner protocol type, the control port protocol.
  *
  * @NL80211_CMD_RELOAD_REGDB: Request that the regdb firmware file is reloaded.
  *
