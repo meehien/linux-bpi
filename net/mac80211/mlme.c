@@ -7758,19 +7758,19 @@ static void ieee80211_ml_reconf_work(struct wiphy *wiphy,
 	struct ieee80211_sub_if_data *sdata =
 		container_of(work, struct ieee80211_sub_if_data,
 			     u.mgd.ml_reconf_work.work);
-	u16 new_valid_links, new_active_links, new_dormant_links;
+	u16 new_valid_links, new_active_links, new_dormant_links, removed_links;
 	int ret;
 
-	if (!sdata->u.mgd.removed_links)
+	removed_links = sdata->u.mgd.removed_links & sdata->vif.valid_links;
+	sdata->u.mgd.removed_links = 0;
+	if (!removed_links)
 		return;
 
 	sdata_info(sdata,
 		   "MLO Reconfiguration: work: valid=0x%x, removed=0x%x\n",
-		   sdata->vif.valid_links, sdata->u.mgd.removed_links);
+		   sdata->vif.valid_links, removed_links);
 
-	new_valid_links = sdata->vif.valid_links & ~sdata->u.mgd.removed_links;
-	if (new_valid_links == sdata->vif.valid_links)
-		return;
+	new_valid_links = sdata->vif.valid_links & ~removed_links;
 
 	if (!new_valid_links ||
 	    !(new_valid_links & ~sdata->vif.dormant_links)) {
@@ -7779,7 +7779,7 @@ static void ieee80211_ml_reconf_work(struct wiphy *wiphy,
 		goto out;
 	}
 
-	new_active_links = sdata->vif.active_links & ~sdata->u.mgd.removed_links;
+	new_active_links = sdata->vif.active_links & ~removed_links;
 	if (new_active_links != sdata->vif.active_links) {
 		if (!new_active_links)
 			new_active_links =
@@ -7794,7 +7794,7 @@ static void ieee80211_ml_reconf_work(struct wiphy *wiphy,
 		}
 	}
 
-	new_dormant_links = sdata->vif.dormant_links & ~sdata->u.mgd.removed_links;
+	new_dormant_links = sdata->vif.dormant_links & ~removed_links;
 
 	ret = ieee80211_vif_set_links(sdata, new_valid_links,
 				      new_dormant_links);
@@ -7805,11 +7805,9 @@ static void ieee80211_ml_reconf_work(struct wiphy *wiphy,
 
 out:
 	if (!ret)
-		cfg80211_links_removed(sdata->dev, sdata->u.mgd.removed_links);
+		cfg80211_links_removed(sdata->dev, removed_links);
 	else
 		__ieee80211_disconnect(sdata);
-
-	sdata->u.mgd.removed_links = 0;
 }
 
 static void ieee80211_ml_reconfiguration(struct ieee80211_sub_if_data *sdata,
@@ -7863,17 +7861,8 @@ static void ieee80211_ml_reconfiguration(struct ieee80211_sub_if_data *sdata,
 	}
 
 	removed_links &= sdata->vif.valid_links;
-	if (!removed_links) {
-		/* In case the removal was cancelled, abort it */
-		if (sdata->u.mgd.removed_links) {
-			sdata->u.mgd.removed_links = 0;
-			wiphy_hrtimer_work_cancel(sdata->local->hw.wiphy,
-						  &sdata->u.mgd.ml_reconf_work);
-		}
-		return;
-	}
 
-	delay = 0;
+	delay = U32_MAX;
 	for_each_set_bit(link_id, &removed_links, IEEE80211_MLD_MAX_NUM_LINKS) {
 		struct ieee80211_bss_conf *link_conf =
 			sdata_dereference(sdata->vif.link_conf[link_id], sdata);
@@ -7890,13 +7879,18 @@ static void ieee80211_ml_reconfiguration(struct ieee80211_sub_if_data *sdata,
 			link_delay = link_conf->beacon_int *
 				(link_removal_timeout[link_id] - 1);
 
-		if (!delay)
-			delay = link_delay;
-		else
-			delay = min(delay, link_delay);
+		delay = min(delay, link_delay);
 	}
 
-	sdata->u.mgd.removed_links = removed_links;
+	/* The AP MLD drops a link from the element once it removed the AP of
+	 * that link, and a removal cannot be cancelled.
+	 */
+	if (sdata->u.mgd.removed_links & sdata->vif.valid_links & ~removed_links)
+		delay = 0;
+	else if (!removed_links)
+		return;
+
+	sdata->u.mgd.removed_links |= removed_links;
 	wiphy_hrtimer_work_queue(sdata->local->hw.wiphy,
 				 &sdata->u.mgd.ml_reconf_work,
 				 us_to_ktime(ieee80211_tu_to_usec(delay)));
