@@ -2546,6 +2546,13 @@ static inline int __ieee80211_resume(struct ieee80211_hw *hw)
 
 /* utility functions/constants */
 extern const void *const mac80211_wiphy_privid; /* for wiphy privid */
+
+/* ieee80211_tu_to_usec() wraps above 4194303 TU on 32-bit */
+static inline ktime_t ieee80211_tu_to_ktime(u64 tu)
+{
+	return us_to_ktime(tu * 1024);
+}
+
 const char *ieee80211_conn_mode_str(enum ieee80211_conn_mode mode);
 enum ieee80211_conn_bw_limit
 ieee80211_min_bw_limit_from_chandef(struct cfg80211_chan_def *chandef);
