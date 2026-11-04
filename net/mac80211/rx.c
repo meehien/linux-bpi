@@ -5031,27 +5031,13 @@ void ieee80211_check_fast_rx_iface(struct ieee80211_sub_if_data *sdata)
 	__ieee80211_check_fast_rx_iface(sdata);
 }
 
-static void ieee80211_rx_8023(struct ieee80211_rx_data *rx,
-			      struct ieee80211_fast_rx *fast_rx,
-			      int orig_len)
+static struct ieee80211_sta_rx_stats *
+ieee80211_fast_rx_stats_update(struct ieee80211_fast_rx *fast_rx,
+			       struct link_sta_info *link_sta,
+			       struct ieee80211_rx_status *status,
+			       int orig_len)
 {
 	struct ieee80211_sta_rx_stats *stats;
-	struct ieee80211_rx_status *status = IEEE80211_SKB_RXCB(rx->skb);
-	struct sta_info *sta = rx->sta;
-	struct link_sta_info *link_sta;
-	struct sk_buff *skb = rx->skb;
-	void *sa = skb->data + ETH_ALEN;
-	void *da = skb->data;
-
-	if (rx->link_id >= 0) {
-		link_sta = rcu_dereference(sta->link[rx->link_id]);
-		if (WARN_ON_ONCE(!link_sta)) {
-			dev_kfree_skb(rx->skb);
-			return;
-		}
-	} else {
-		link_sta = &sta->deflink;
-	}
 
 	stats = &link_sta->rx_stats;
 	if (fast_rx->uses_rss)
@@ -5089,6 +5075,38 @@ static void ieee80211_rx_8023(struct ieee80211_rx_data *rx,
 	stats->fragments++;
 	stats->packets++;
 
+	u64_stats_update_begin(&stats->syncp);
+	u64_stats_add(&stats->bytes, orig_len);
+	u64_stats_update_end(&stats->syncp);
+
+	return stats;
+}
+
+static void ieee80211_rx_8023(struct ieee80211_rx_data *rx,
+			      struct ieee80211_fast_rx *fast_rx,
+			      int orig_len)
+{
+	struct ieee80211_sta_rx_stats *stats;
+	struct ieee80211_rx_status *status = IEEE80211_SKB_RXCB(rx->skb);
+	struct sta_info *sta = rx->sta;
+	struct link_sta_info *link_sta;
+	struct sk_buff *skb = rx->skb;
+	void *sa = skb->data + ETH_ALEN;
+	void *da = skb->data;
+
+	if (rx->link_id >= 0) {
+		link_sta = rcu_dereference(sta->link[rx->link_id]);
+		if (WARN_ON_ONCE(!link_sta)) {
+			dev_kfree_skb(rx->skb);
+			return;
+		}
+	} else {
+		link_sta = &sta->deflink;
+	}
+
+	stats = ieee80211_fast_rx_stats_update(fast_rx, link_sta, status,
+					       orig_len);
+
 	skb->dev = fast_rx->dev;
 
 	dev_sw_netstats_rx_add(fast_rx->dev, skb->len);
@@ -5100,7 +5118,6 @@ static void ieee80211_rx_8023(struct ieee80211_rx_data *rx,
 	 */
 	u64_stats_update_begin(&stats->syncp);
 	u64_stats_inc(&stats->msdu[rx->seqno_idx]);
-	u64_stats_add(&stats->bytes, orig_len);
 	u64_stats_update_end(&stats->syncp);
 
 	if (status->no_flow_learn)
@@ -5243,6 +5260,9 @@ static bool ieee80211_invoke_fast_rx(struct ieee80211_rx_data *rx,
 		goto drop;
 
 	if (status->rx_flags & IEEE80211_RX_AMSDU) {
+		ieee80211_fast_rx_stats_update(fast_rx, rx->link_sta, status,
+					       orig_len);
+
 		if (__ieee80211_rx_h_amsdu(rx, snap_offs - hdrlen) !=
 		    RX_QUEUED)
 			goto drop;
