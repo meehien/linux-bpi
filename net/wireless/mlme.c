@@ -390,8 +390,14 @@ cfg80211_mlme_check_mlo_compat(const struct ieee80211_multi_link_elem *mle_a,
 		return -EINVAL;
 	}
 
-	if (ieee80211_mle_get_mld_capa_op((const u8 *)mle_a) !=
-	    ieee80211_mle_get_mld_capa_op((const u8 *)mle_b)) {
+	/*
+	 * The Maximum Number Of Simultaneous Links subfield changes when the
+	 * AP adds links, so entries of one AP MLD can hold different values.
+	 */
+	if ((ieee80211_mle_get_mld_capa_op((const u8 *)mle_a) &
+	     ~IEEE80211_MLD_CAP_OP_MAX_SIMUL_LINKS) !=
+	    (ieee80211_mle_get_mld_capa_op((const u8 *)mle_b) &
+	     ~IEEE80211_MLD_CAP_OP_MAX_SIMUL_LINKS)) {
 		NL_SET_ERR_MSG(extack, "link MLD capabilities/ops mismatch");
 		return -EINVAL;
 	}
