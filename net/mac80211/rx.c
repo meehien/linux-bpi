@@ -5459,12 +5459,29 @@ drop:
 	dev_kfree_skb(skb);
 }
 
+static bool ieee80211_rx_valid_freq(struct ieee80211_rx_status *status,
+				    struct ieee80211_link_data *link)
+{
+	struct ieee80211_chanctx_conf *conf;
+
+	if (!status->freq)
+		return true;
+
+	conf = rcu_dereference(link->conf->chanctx_conf);
+	if (!conf || !conf->def.chan)
+		return false;
+
+	return ieee80211_rx_status_to_khz(status) ==
+	       ieee80211_channel_to_khz(conf->def.chan);
+}
+
 static bool ieee80211_rx_for_interface(struct ieee80211_rx_data *rx,
 				       struct sk_buff *skb, bool consume)
 {
+	struct ieee80211_rx_status *status = IEEE80211_SKB_RXCB(skb);
 	struct link_sta_info *link_sta;
 	struct ieee80211_hdr *hdr = (void *)skb->data;
-	struct sta_info *sta;
+	struct sta_info *sta = NULL;
 	int link_id = -1;
 
 	if (ieee80211_is_s1g_beacon(hdr->frame_control)) {
@@ -5481,13 +5498,21 @@ static bool ieee80211_rx_for_interface(struct ieee80211_rx_data *rx,
 	 * have the link information if needed.
 	 */
 	link_sta = link_sta_info_get_bss(rx->sdata, hdr->addr2);
+	if (link_sta && ieee80211_vif_is_mld(&rx->sdata->vif)) {
+		struct ieee80211_link_data *link;
+
+		link = rcu_dereference(rx->sdata->link[link_sta->link_id]);
+		if (!link || !ieee80211_rx_valid_freq(status, link))
+			link_sta = NULL;
+	}
+
 	if (link_sta) {
 		sta = link_sta->sta;
 		link_id = link_sta->link_id;
 	} else {
-		struct ieee80211_rx_status *status = IEEE80211_SKB_RXCB(skb);
-
-		sta = sta_info_get_bss(rx->sdata, hdr->addr2);
+		/* On an MLD interface, only a link address resolves a station */
+		if (!ieee80211_vif_is_mld(&rx->sdata->vif))
+			sta = sta_info_get_bss(rx->sdata, hdr->addr2);
 		if (status->link_valid) {
 			link_id = status->link_id;
 		} else if (ieee80211_vif_is_mld(&rx->sdata->vif) &&
