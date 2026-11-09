@@ -3001,18 +3001,6 @@ static void sta_set_link_sinfo(struct sta_info *sta,
 		link_sinfo->filled |= BIT_ULL(NL80211_STA_INFO_TX_FAILED);
 	}
 
-	if (!(link_sinfo->filled & BIT_ULL(NL80211_STA_INFO_RX_DURATION))) {
-		for (ac = 0; ac < IEEE80211_NUM_ACS; ac++)
-			link_sinfo->rx_duration += sta->airtime[ac].rx_airtime;
-		link_sinfo->filled |= BIT_ULL(NL80211_STA_INFO_RX_DURATION);
-	}
-
-	if (!(link_sinfo->filled & BIT_ULL(NL80211_STA_INFO_TX_DURATION))) {
-		for (ac = 0; ac < IEEE80211_NUM_ACS; ac++)
-			link_sinfo->tx_duration += sta->airtime[ac].tx_airtime;
-		link_sinfo->filled |= BIT_ULL(NL80211_STA_INFO_TX_DURATION);
-	}
-
 	if (!(link_sinfo->filled & BIT_ULL(NL80211_STA_INFO_AIRTIME_WEIGHT))) {
 		link_sinfo->airtime_weight = sta->airtime_weight;
 		link_sinfo->filled |= BIT_ULL(NL80211_STA_INFO_AIRTIME_WEIGHT);
@@ -3138,9 +3126,39 @@ static void sta_set_link_sinfo(struct sta_info *sta,
 	}
 }
 
+/*
+ * Where valid_links is set, cfg80211_sta_set_mld_sinfo() adds the link
+ * durations a driver filled to the station value, and the airtime
+ * mac80211 counts holds them already.
+ */
+static void sta_sinfo_link_durations_subtract(struct station_info *sinfo,
+					      bool tx, bool rx)
+{
+	u64 tx_links = 0, rx_links = 0;
+	int link_id;
+
+	if (!sinfo->valid_links)
+		return;
+
+	for_each_valid_link(sinfo, link_id) {
+		struct link_station_info *link_sinfo = sinfo->links[link_id];
+
+		if (link_sinfo->filled & BIT_ULL(NL80211_STA_INFO_TX_DURATION))
+			tx_links += link_sinfo->tx_duration;
+		if (link_sinfo->filled & BIT_ULL(NL80211_STA_INFO_RX_DURATION))
+			rx_links += link_sinfo->rx_duration;
+	}
+
+	if (tx)
+		sinfo->tx_duration -= min(sinfo->tx_duration, tx_links);
+	if (rx)
+		sinfo->rx_duration -= min(sinfo->rx_duration, rx_links);
+}
+
 void sta_set_sinfo(struct sta_info *sta, struct station_info *sinfo,
 		   bool tidstats)
 {
+	bool tx_duration_own = false, rx_duration_own = false;
 	struct ieee80211_sub_if_data *sdata = sta->sdata;
 	struct ieee80211_local *local = sdata->local;
 	u32 thr = 0;
@@ -3238,12 +3256,14 @@ void sta_set_sinfo(struct sta_info *sta, struct station_info *sinfo,
 		for (ac = 0; ac < IEEE80211_NUM_ACS; ac++)
 			sinfo->rx_duration += sta->airtime[ac].rx_airtime;
 		sinfo->filled |= BIT_ULL(NL80211_STA_INFO_RX_DURATION);
+		rx_duration_own = true;
 	}
 
 	if (!(sinfo->filled & BIT_ULL(NL80211_STA_INFO_TX_DURATION))) {
 		for (ac = 0; ac < IEEE80211_NUM_ACS; ac++)
 			sinfo->tx_duration += sta->airtime[ac].tx_airtime;
 		sinfo->filled |= BIT_ULL(NL80211_STA_INFO_TX_DURATION);
+		tx_duration_own = true;
 	}
 
 	if (!(sinfo->filled & BIT_ULL(NL80211_STA_INFO_AIRTIME_WEIGHT))) {
@@ -3427,6 +3447,9 @@ void sta_set_sinfo(struct sta_info *sta, struct station_info *sinfo,
 			sinfo->filled |= BIT_ULL(NL80211_STA_INFO_EXPECTED_THROUGHPUT);
 			sinfo->expected_throughput = est_thr;
 		}
+
+		sta_sinfo_link_durations_subtract(sinfo, tx_duration_own,
+						  rx_duration_own);
 	}
 }
 
