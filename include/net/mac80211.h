@@ -3106,6 +3106,28 @@ struct ieee80211_txq {
  *	ieee80211_sta_register_airtime() for each station and AC at a
  *	regular interval, also with an airtime of 0.
  *
+ * @IEEE80211_HW_AP_REMOVAL_BEACON_HOLD: The device counts the AP Removal
+ *	Timer of %NL80211_EXT_FEATURE_AP_REMOVAL_TIMER_OFFLOAD from the beacons
+ *	of the AP MLD that it has when the removal starts. It writes the timer
+ *	into a later beacon at an offset that it takes from them, and it
+ *	restarts its count when a beacon is disabled, so a later beacon can
+ *	leave a wrong count on air until the expiry. mac80211 then refuses a
+ *	beacon that would replace a beacon that announces the removal, the
+ *	start of a link, and a channel switch or a colour change on the channel
+ *	of a link of the AP MLD, until the driver reports the expiry with
+ *	ieee80211_links_removed(). The device counts the removal of one link at
+ *	a time, so mac80211 also refuses a beacon that announces the removal of
+ *	more than one new link, or of a new link while another removal runs.
+ *	It refuses a new removal that the driver cannot count, see
+ *	&ieee80211_ops.can_start_ap_removal, and the start of a link whose own
+ *	beacon announces the removal of that link. A beacon that repeats the
+ *	links of the running removal stays allowed.
+ *	After the expiry, a beacon that still announces the removal starts no
+ *	new one until the link goes.
+ *	mac80211 sets the beacons of a channel switch or a colour change
+ *	without this hold, so it also refuses a channel switch or a colour
+ *	change whose beacons announce a new removal.
+ *
  * @NUM_IEEE80211_HW_FLAGS: number of hardware flags, used for sizing arrays
  */
 enum ieee80211_hw_flags {
@@ -3168,6 +3190,7 @@ enum ieee80211_hw_flags {
 	IEEE80211_HW_STRICT,
 	IEEE80211_HW_SUPPORTS_NDP_BLOCKACK,
 	IEEE80211_HW_DEFERRED_AIRTIME_REPORT,
+	IEEE80211_HW_AP_REMOVAL_BEACON_HOLD,
 
 	/* keep last, obviously */
 	NUM_IEEE80211_HW_FLAGS
@@ -4752,6 +4775,11 @@ struct ieee80211_flow_stats {
  *	resolve a path for hardware flow offloading
  * @can_activate_links: Checks if a specific active_links bitmap is
  *	supported by the driver.
+ * @can_start_ap_removal: With %IEEE80211_HW_AP_REMOVAL_BEACON_HOLD, checks
+ *	if the device can count the AP Removal Timer of the given valid links
+ *	of an AP MLD, whose removal a beacon announces for the first time. If
+ *	not, mac80211 refuses the beacon with -EOPNOTSUPP and starts no hold.
+ *	This callback can sleep.
  * @change_vif_links: Change the valid links on an interface, note that while
  *	removing the old link information is still valid (link_conf pointer),
  *	but may immediately disappear after the function returns. The old or
@@ -5260,6 +5288,8 @@ struct ieee80211_ops {
 	bool (*can_activate_links)(struct ieee80211_hw *hw,
 				   struct ieee80211_vif *vif,
 				   u16 active_links);
+	bool (*can_start_ap_removal)(struct ieee80211_hw *hw,
+				     struct ieee80211_vif *vif, u16 links);
 	int (*change_vif_links)(struct ieee80211_hw *hw,
 				struct ieee80211_vif *vif,
 				u16 old_links, u16 new_links,

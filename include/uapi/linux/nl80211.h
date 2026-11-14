@@ -7529,10 +7529,20 @@ enum nl80211_feature_flags {
  *	element in the beacon of an AP MLD link announces (IEEE 802.11be-2024,
  *	35.3.6.3), in the Beacon frames of every link that carries the element,
  *	and reports its expiry with %NL80211_CMD_LINKS_REMOVED on the AP
- *	interface. User space sets the beacons with the element once. The
- *	expiry comes before the TBTT at which the timer reaches 0, and the
- *	removed links stay valid until user space removes them. A device can
- *	stop the transmissions of a removed link at its removal TBTT.
+ *	interface. User space sets the beacons with the element once. Until
+ *	the expiry, a beacon update and the start of a link of the AP MLD can
+ *	fail with -EBUSY. User space thus sets the beacons of the links that
+ *	stay again after the event. A channel switch or a colour change of any
+ *	interface on the channel of a link of the AP MLD can fail with -EBUSY
+ *	too. A beacon that announces the removal of a second link, while a
+ *	removal runs or in the same beacon, can fail with -EOPNOTSUPP. A
+ *	channel switch or a colour change whose beacons announce a removal can
+ *	fail with -EOPNOTSUPP too, and so can a beacon that announces a removal
+ *	that the device cannot count, or the start of a link whose beacon
+ *	announces the removal of that link. The expiry comes before the TBTT at
+ *	which the timer reaches 0, and the removed links stay valid until user
+ *	space removes them. A device can stop the transmissions of a removed
+ *	link at its removal TBTT.
  * @NL80211_EXT_FEATURE_AP_NEG_TTLM: The driver applies the TID-to-link
  *	mapping that an AP MLD negotiated with an associated non-AP MLD
  *	(IEEE 802.11be-2024, 35.3.7.2.3), set with

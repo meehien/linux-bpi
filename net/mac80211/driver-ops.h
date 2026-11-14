@@ -1826,6 +1826,27 @@ static inline bool drv_can_activate_links(struct ieee80211_local *local,
 	return ret;
 }
 
+static inline bool
+drv_can_start_ap_removal(struct ieee80211_local *local,
+			 struct ieee80211_sub_if_data *sdata, u16 links)
+{
+	bool ret = true;
+
+	might_sleep();
+	lockdep_assert_wiphy(local->hw.wiphy);
+
+	if (!check_sdata_in_driver(sdata))
+		return false;
+
+	trace_drv_can_start_ap_removal(local, sdata, links);
+	if (local->ops->can_start_ap_removal)
+		ret = local->ops->can_start_ap_removal(&local->hw, &sdata->vif,
+						       links);
+	trace_drv_return_bool(local, ret);
+
+	return ret;
+}
+
 int drv_change_vif_links(struct ieee80211_local *local,
 			 struct ieee80211_sub_if_data *sdata,
 			 u16 old_links, u16 new_links,

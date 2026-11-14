@@ -878,6 +878,8 @@ static int ieee80211_stop(struct net_device *dev)
 	wiphy_work_cancel(sdata->local->hw.wiphy, &sdata->activate_links_work);
 	wiphy_work_cancel(sdata->local->hw.wiphy, &sdata->links_removed_work);
 	atomic_set(&sdata->links_removed, 0);
+	ieee80211_ap_removal_end(sdata, sdata->ap_removal_links |
+					sdata->ap_removal_expired, false);
 
 	/* Under the wiphy lock, before this interface stops, request the stop
 	 * of the links of the other BSSs of each MBSSID set of this interface.
@@ -1949,6 +1951,9 @@ static void ieee80211_links_removed_work(struct wiphy *wiphy,
 	u16 links = atomic_xchg(&sdata->links_removed, 0);
 	u16 valid_links = sdata->wdev.valid_links;
 
+	/* before user space hears of the expiry, which sets the beacons */
+	ieee80211_ap_removal_end(sdata, links, true);
+
 	/* a link that user space removed meanwhile is gone already */
 	links &= valid_links;
 	if (!ieee80211_sdata_running(sdata) || !links || links == valid_links)
@@ -1968,6 +1973,22 @@ void ieee80211_links_removed(struct ieee80211_vif *vif, u16 links)
 	wiphy_work_queue(sdata->local->hw.wiphy, &sdata->links_removed_work);
 }
 EXPORT_SYMBOL_GPL(ieee80211_links_removed);
+
+void ieee80211_ap_removal_end(struct ieee80211_sub_if_data *sdata, u16 links,
+			      bool expired)
+{
+	lockdep_assert_wiphy(sdata->local->hw.wiphy);
+
+	if (expired)
+		sdata->ap_removal_expired |= links & sdata->ap_removal_links;
+	else
+		sdata->ap_removal_expired &= ~links;
+
+	sdata->ap_removal_links &= ~links;
+	sdata->ap_removal_bcn_links &= ~links;
+	if (!sdata->ap_removal_links)
+		sdata->ap_removal_bcn_links = 0;
+}
 
 /*
  * Helper function to initialise an interface to a specific type.

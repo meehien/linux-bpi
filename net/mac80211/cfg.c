@@ -1682,6 +1682,141 @@ static u8 ieee80211_num_beaconing_links(struct ieee80211_sub_if_data *sdata)
 	return num;
 }
 
+/* The links whose removal the Reconfiguration Multi-Link element of a beacon
+ * announces with an AP Removal Timer (IEEE 802.11be-2024, 35.3.6.3)
+ */
+static u16 ieee80211_beacon_ap_removal_links(const u8 *tail, size_t tail_len)
+{
+	const struct element *elem, *sub;
+	u16 links = 0;
+
+	for_each_element_extid(elem, WLAN_EID_EXT_EHT_MULTI_LINK, tail,
+			       tail_len) {
+		const u8 *mle = elem->data + 1;
+		size_t mle_len = elem->datalen - 1;
+
+		if (!ieee80211_mle_type_ok(mle, IEEE80211_ML_CONTROL_TYPE_RECONF,
+					   mle_len))
+			continue;
+
+		for_each_mle_subelement(sub, mle, mle_len) {
+			const struct ieee80211_mle_per_sta_profile *prof =
+				(const void *)sub->data;
+			u16 control;
+
+			if (sub->id != IEEE80211_MLE_SUBELEM_PER_STA_PROFILE ||
+			    !ieee80211_mle_reconf_sta_prof_size_ok(sub->data,
+								   sub->datalen))
+				continue;
+
+			control = le16_to_cpu(prof->control);
+			if (u16_get_bits(control,
+					 IEEE80211_MLE_STA_RECONF_CONTROL_OPERATION_TYPE) !=
+			    IEEE80211_MLE_STA_RECONF_CONTROL_OPERATION_TYPE_AP_REM ||
+			    !(control &
+			      IEEE80211_MLE_STA_RECONF_CONTROL_AP_REM_TIMER_PRESENT))
+				continue;
+
+			links |= BIT(control &
+				     IEEE80211_MLE_STA_RECONF_CONTROL_LINK_ID);
+		}
+	}
+
+	return links;
+}
+
+static bool ieee80211_vif_switching(struct ieee80211_sub_if_data *sdata)
+{
+	struct ieee80211_link_data *link;
+
+	for_each_link_data(sdata, link)
+		if (link->conf->csa_active || link->conf->color_change_active)
+			return true;
+
+	return false;
+}
+
+/* With IEEE80211_HW_AP_REMOVAL_BEACON_HOLD, a link keeps the beacon that
+ * announces a removal, and no link starts, until the driver reports the
+ * expiry. A removal does not start during a switch, whose last beacon would
+ * come during the countdown. The device counts the removal of one link at a
+ * time, and an expired removal that a beacon still announces is no new one.
+ * A link that starts has no stations to announce its own removal to, and its
+ * settings that the driver checks are not set yet.
+ */
+static int ieee80211_ap_removal_check(struct ieee80211_link_data *link,
+				      const struct cfg80211_beacon_data *beacon,
+				      bool start, u16 *announced)
+{
+	struct ieee80211_sub_if_data *sdata = link->sdata;
+	struct ieee80211_local *local = sdata->local;
+	u16 new;
+
+	*announced = 0;
+	if (!ieee80211_hw_check(&local->hw, AP_REMOVAL_BEACON_HOLD))
+		return 0;
+
+	if (sdata->ap_removal_links &&
+	    (start || (sdata->ap_removal_bcn_links & BIT(link->link_id))))
+		return -EBUSY;
+
+	*announced = ieee80211_beacon_ap_removal_links(beacon->tail,
+						       beacon->tail_len) &
+		     sdata->vif.valid_links & ~sdata->ap_removal_expired;
+	new = *announced & ~sdata->ap_removal_links;
+	if (!new)
+		return 0;
+
+	if (hweight16(new) > 1 || sdata->ap_removal_links)
+		return -EOPNOTSUPP;
+
+	if (start && (new & BIT(link->link_id)))
+		return -EOPNOTSUPP;
+
+	if (!drv_can_start_ap_removal(local, sdata, new))
+		return -EOPNOTSUPP;
+
+	if (ieee80211_vif_switching(sdata))
+		return -EBUSY;
+
+	return 0;
+}
+
+/* mac80211 sets the beacons of a switch without the hold of a removal, and
+ * the last of them would come during the countdown
+ */
+static int
+ieee80211_ap_removal_switch_check(struct ieee80211_sub_if_data *sdata,
+				  const struct cfg80211_beacon_data *during,
+				  const struct cfg80211_beacon_data *after)
+{
+	u16 announced;
+
+	if (!ieee80211_hw_check(&sdata->local->hw, AP_REMOVAL_BEACON_HOLD))
+		return 0;
+
+	announced = ieee80211_beacon_ap_removal_links(during->tail,
+						      during->tail_len);
+	announced |= ieee80211_beacon_ap_removal_links(after->tail,
+						       after->tail_len);
+	if (announced & ~(sdata->ap_removal_links | sdata->ap_removal_expired))
+		return -EOPNOTSUPP;
+
+	return 0;
+}
+
+static void ieee80211_ap_removal_start(struct ieee80211_link_data *link,
+				       u16 announced)
+{
+	struct ieee80211_sub_if_data *sdata = link->sdata;
+
+	if (!announced)
+		return;
+
+	sdata->ap_removal_links |= announced;
+	sdata->ap_removal_bcn_links |= BIT(link->link_id);
+}
+
 static int ieee80211_start_ap(struct wiphy *wiphy, struct net_device *dev,
 			      struct cfg80211_ap_settings *params)
 {
@@ -1704,6 +1839,7 @@ static int ieee80211_start_ap(struct wiphy *wiphy, struct net_device *dev,
 		.oper = params->chandef,
 		.require_npca = true,
 	};
+	u16 removal;
 	u64 tsf;
 
 	lockdep_assert_wiphy(local->hw.wiphy);
@@ -1717,6 +1853,10 @@ static int ieee80211_start_ap(struct wiphy *wiphy, struct net_device *dev,
 	old = sdata_dereference(link->u.ap.beacon, sdata);
 	if (old)
 		return -EALREADY;
+
+	err = ieee80211_ap_removal_check(link, &params->beacon, true, &removal);
+	if (err)
+		return err;
 
 	link->smps_mode = IEEE80211_SMPS_OFF;
 
@@ -1973,6 +2113,7 @@ static int ieee80211_start_ap(struct wiphy *wiphy, struct net_device *dev,
 
 	ieee80211_vif_cfg_change_notify(sdata, BSS_CHANGED_SSID);
 	ieee80211_link_info_change_notify(sdata, link, changed);
+	ieee80211_ap_removal_start(link, removal);
 
 	if (ieee80211_num_beaconing_links(sdata) <= 1)
 		netif_carrier_on(dev);
@@ -2002,6 +2143,7 @@ static int ieee80211_change_beacon(struct wiphy *wiphy, struct net_device *dev,
 	int err;
 	struct ieee80211_bss_conf *link_conf;
 	u64 changed = 0;
+	u16 removal;
 
 	lockdep_assert_wiphy(wiphy);
 
@@ -2020,6 +2162,10 @@ static int ieee80211_change_beacon(struct wiphy *wiphy, struct net_device *dev,
 	old = sdata_dereference(link->u.ap.beacon, sdata);
 	if (!old)
 		return -ENOENT;
+
+	err = ieee80211_ap_removal_check(link, beacon, false, &removal);
+	if (err)
+		return err;
 
 	err = ieee80211_assign_beacon(sdata, link, beacon, NULL, NULL,
 				      &changed);
@@ -2058,6 +2204,7 @@ static int ieee80211_change_beacon(struct wiphy *wiphy, struct net_device *dev,
 	}
 
 	ieee80211_link_info_change_notify(sdata, link, changed);
+	ieee80211_ap_removal_start(link, removal);
 	return 0;
 }
 
@@ -4807,13 +4954,22 @@ __ieee80211_channel_switch(struct wiphy *wiphy, struct net_device *dev,
 		goto out;
 	}
 
+	chanctx = container_of(conf, struct ieee80211_chanctx, conf);
+	if (ieee80211_chanctx_ap_removal_held(local, chanctx)) {
+		err = -EBUSY;
+		goto out;
+	}
+
+	err = ieee80211_ap_removal_switch_check(sdata, &params->beacon_csa,
+						&params->beacon_after);
+	if (err)
+		goto out;
+
 	err = ieee80211_set_unsol_bcast_probe_resp(sdata,
 						   &params->unsol_bcast_probe_resp,
 						   link_data, link_conf, &changed);
 	if (err)
 		goto out;
-
-	chanctx = container_of(conf, struct ieee80211_chanctx, conf);
 
 	ch_switch.timestamp = 0;
 	ch_switch.device_timestamp = 0;
@@ -5868,8 +6024,10 @@ ieee80211_color_change(struct wiphy *wiphy, struct net_device *dev,
 {
 	struct ieee80211_sub_if_data *sdata = IEEE80211_DEV_TO_SUB_IF(dev);
 	struct ieee80211_local *local = sdata->local;
+	struct ieee80211_chanctx_conf *conf;
 	struct ieee80211_bss_conf *link_conf;
 	struct ieee80211_link_data *link;
+	struct ieee80211_chanctx *ctx;
 	u8 link_id = params->link_id;
 	u64 changed = 0;
 	int err;
@@ -5895,6 +6053,20 @@ ieee80211_color_change(struct wiphy *wiphy, struct net_device *dev,
 		err = -EBUSY;
 		goto out;
 	}
+
+	/* user space changes the colour of the BSSs of a channel together */
+	conf = wiphy_dereference(wiphy, link_conf->chanctx_conf);
+	ctx = conf ? container_of(conf, struct ieee80211_chanctx, conf) : NULL;
+	if (ctx && ieee80211_chanctx_ap_removal_held(local, ctx)) {
+		err = -EBUSY;
+		goto out;
+	}
+
+	err = ieee80211_ap_removal_switch_check(sdata,
+						&params->beacon_color_change,
+						&params->beacon_next);
+	if (err)
+		goto out;
 
 	err = ieee80211_set_unsol_bcast_probe_resp(sdata,
 						   &params->unsol_bcast_probe_resp,

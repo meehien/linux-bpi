@@ -416,6 +416,7 @@ static int ieee80211_vif_update_links(struct ieee80211_sub_if_data *sdata,
 		ieee80211_tear_down_links(sdata, to_free, rem);
 
 		ieee80211_set_vif_links_bitmaps(sdata, new_links, dormant_links);
+		ieee80211_ap_removal_end(sdata, rem, false);
 
 		/* tell the driver */
 		if (sdata->vif.type != NL80211_IFTYPE_AP_VLAN)

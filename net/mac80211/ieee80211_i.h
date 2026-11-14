@@ -1313,6 +1313,14 @@ struct ieee80211_sub_if_data {
 	struct wiphy_work links_removed_work;
 	atomic_t links_removed;
 
+	/* with IEEE80211_HW_AP_REMOVAL_BEACON_HOLD: the links whose removal
+	 * the beacons announce, the links whose beacon announces it, and the
+	 * links whose removal expired, until they go
+	 */
+	u16 ap_removal_links;
+	u16 ap_removal_bcn_links;
+	u16 ap_removal_expired;
+
 	u16 restart_active_links;
 
 #ifdef CONFIG_MAC80211_DEBUGFS
@@ -2308,6 +2316,8 @@ void ieee80211_link_init(struct ieee80211_sub_if_data *sdata,
 void ieee80211_link_stop(struct ieee80211_link_data *link);
 int ieee80211_vif_set_links(struct ieee80211_sub_if_data *sdata,
 			    u16 new_links, u16 dormant_links);
+void ieee80211_ap_removal_end(struct ieee80211_sub_if_data *sdata, u16 links,
+			      bool expired);
 static inline void ieee80211_vif_clear_links(struct ieee80211_sub_if_data *sdata)
 {
 	ieee80211_vif_set_links(sdata, 0, 0);
@@ -3014,6 +3024,8 @@ void ieee80211_free_chanctx(struct ieee80211_local *local,
 			    bool skip_idle_recalc);
 int ieee80211_chanctx_num_assigned(struct ieee80211_local *local,
 				   struct ieee80211_chanctx *ctx);
+bool ieee80211_chanctx_ap_removal_held(struct ieee80211_local *local,
+				       struct ieee80211_chanctx *ctx);
 /* TDLS */
 int ieee80211_tdls_mgmt(struct wiphy *wiphy, struct net_device *dev,
 			const u8 *peer, int link_id,
