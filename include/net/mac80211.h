@@ -6245,6 +6245,27 @@ void ieee80211_crit_update_done(struct ieee80211_vif *vif,
 void ieee80211_links_removed(struct ieee80211_vif *vif, u16 links);
 
 /**
+ * ieee80211_ap_removal_timer_started - report the start of an AP Removal Timer
+ * @vif: &struct ieee80211_vif pointer from the add_interface callback.
+ * @event: the link, and the count and the TBTT of its removal
+ * @gfp: allocation flags
+ *
+ * A driver with %NL80211_EXT_FEATURE_AP_REMOVAL_TIMER_OFFLOAD calls this for
+ * each removed link of an AP MLD when it starts to count the AP Removal Timer,
+ * with the count that it puts on air and the TBTT at which it removes the
+ * link, before it calls ieee80211_links_removed() for the link. Where it
+ * knows them, it gives the next TBTT of the other links as well. mac80211
+ * reports it with %NL80211_CMD_AP_REMOVAL_TIMER_STARTED. After a hardware
+ * restart, the driver can report the start again, with the timing of the new
+ * count.
+ *
+ * This function can be called from any context.
+ */
+void ieee80211_ap_removal_timer_started(struct ieee80211_vif *vif,
+					const struct cfg80211_ap_removal_timer_event *event,
+					gfp_t gfp);
+
+/**
  * ieee80211_proberesp_get - retrieve a Probe Response template
  * @hw: pointer obtained from ieee80211_alloc_hw().
  * @vif: &struct ieee80211_vif pointer from the add_interface callback.

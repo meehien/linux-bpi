@@ -1974,6 +1974,16 @@ void ieee80211_links_removed(struct ieee80211_vif *vif, u16 links)
 }
 EXPORT_SYMBOL_GPL(ieee80211_links_removed);
 
+void ieee80211_ap_removal_timer_started(struct ieee80211_vif *vif,
+					const struct cfg80211_ap_removal_timer_event *event,
+					gfp_t gfp)
+{
+	struct ieee80211_sub_if_data *sdata = vif_to_sdata(vif);
+
+	cfg80211_ap_removal_timer_started(sdata->dev, event, gfp);
+}
+EXPORT_SYMBOL_GPL(ieee80211_ap_removal_timer_started);
+
 void ieee80211_ap_removal_end(struct ieee80211_sub_if_data *sdata, u16 links,
 			      bool expired)
 {
