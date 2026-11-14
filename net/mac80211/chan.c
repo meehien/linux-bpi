@@ -200,6 +200,22 @@ int ieee80211_chanctx_num_assigned(struct ieee80211_local *local,
 	return num;
 }
 
+/* A channel context switches only where each of its users switches */
+bool ieee80211_chanctx_ap_removal_held(struct ieee80211_local *local,
+				       struct ieee80211_chanctx *ctx)
+{
+	struct ieee80211_chanctx_user_iter iter;
+
+	if (!ieee80211_hw_check(&local->hw, AP_REMOVAL_BEACON_HOLD))
+		return false;
+
+	for_each_chanctx_user_assigned(local, ctx, &iter)
+		if (iter.sdata->ap_removal_links)
+			return true;
+
+	return false;
+}
+
 static int ieee80211_chanctx_num_reserved(struct ieee80211_local *local,
 					  struct ieee80211_chanctx *ctx)
 {
