@@ -4355,6 +4355,30 @@ TRACE_EVENT(cfg80211_links_removed,
 		  __entry->link_mask)
 );
 
+TRACE_EVENT(cfg80211_ap_removal_timer_started,
+	TP_PROTO(struct net_device *netdev,
+		 const struct cfg80211_ap_removal_timer_event *event),
+	TP_ARGS(netdev, event),
+	TP_STRUCT__entry(
+		NETDEV_ENTRY
+		__field(unsigned int, link_id)
+		__field(u16, count)
+		__field(u64, tsf)
+		__field(u64, tbtt_boottime)
+	),
+	TP_fast_assign(
+		NETDEV_ASSIGN;
+		__entry->link_id = event->link_id;
+		__entry->count = event->count;
+		__entry->tsf = event->tsf;
+		__entry->tbtt_boottime = event->tbtt_boottime;
+	),
+	TP_printk(NETDEV_PR_FMT
+		  ", link_id:%u, count:%u, tsf:%llu, tbtt_boottime:%llu",
+		  NETDEV_PR_ARG, __entry->link_id, __entry->count,
+		  __entry->tsf, __entry->tbtt_boottime)
+);
+
 TRACE_EVENT(cfg80211_crit_update_done,
 	TP_PROTO(struct net_device *netdev, unsigned int link_id,
 		 u32 crit_update_id),

@@ -11198,6 +11198,47 @@ cfg80211_6ghz_power_type(u8 control, u32 client_flags)
 void cfg80211_links_removed(struct net_device *dev, u16 link_mask);
 
 /**
+ * struct cfg80211_ap_removal_timer_event - start of an AP Removal Timer
+ *
+ * Used with cfg80211_ap_removal_timer_started().
+ *
+ * @link_id: link ID of the removed affiliated AP
+ * @count: AP Removal Timer in the first Beacon frame of the removal, which
+ *	is the number of TBTTs of the link up to its removal
+ * @tsf: TSF of the link at the TBTT of its removal
+ * @tbtt_boottime: CLOCK_BOOTTIME in ns of the TBTT of the removal, 0 if not
+ *	known
+ * @link_tbtt_boottime: CLOCK_BOOTTIME in ns of the next TBTT of each link of
+ *	the AP MLD, indexed by link ID, 0 for a link whose TBTT is not known;
+ *	%NULL if the driver knows none
+ */
+struct cfg80211_ap_removal_timer_event {
+	unsigned int link_id;
+	u16 count;
+	u64 tsf;
+	u64 tbtt_boottime;
+	const u64 *link_tbtt_boottime;
+};
+
+/**
+ * cfg80211_ap_removal_timer_started - notify that an AP Removal Timer started
+ * @dev: network device of the AP MLD
+ * @event: the removal of the link
+ * @gfp: allocation flags
+ *
+ * A driver with %NL80211_EXT_FEATURE_AP_REMOVAL_TIMER_OFFLOAD calls this
+ * once for each removed link when it starts to count the AP Removal Timer
+ * that a beacon of the AP MLD announces, with the count and the TBTT that
+ * it applies, and where it knows them, the next TBTT of the other links.
+ * The count can differ from the count of the beacon. After a hardware
+ * restart, the driver can report the start again, with the timing
+ * of the new count. This function can be called from any context.
+ */
+void cfg80211_ap_removal_timer_started(struct net_device *dev,
+				       const struct cfg80211_ap_removal_timer_event *event,
+				       gfp_t gfp);
+
+/**
  * cfg80211_crit_update_done - notify that the Critical Update flag is clear
  * @dev: network device of the AP
  * @link_id: link ID of the AP link, 0 for an AP that is not an AP MLD

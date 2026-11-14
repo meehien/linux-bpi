@@ -1140,6 +1140,10 @@ static const struct nla_policy nl80211_policy[NUM_NL80211_ATTR] = {
 		NLA_POLICY_FULL_RANGE(NLA_U32, &nl80211_adv_ttlm_range[1]),
 	[NL80211_ATTR_MLO_ADV_TTLM_SWITCH_TSF] = { .type = NLA_U16 },
 	[NL80211_ATTR_MLO_ADV_TTLM_TBTT_BOOTTIME] = { .type = NLA_U64 },
+	[NL80211_ATTR_AP_REMOVAL_COUNT] = { .type = NLA_U16 },
+	[NL80211_ATTR_AP_REMOVAL_TSF] = { .type = NLA_U64 },
+	[NL80211_ATTR_AP_REMOVAL_TBTT_BOOTTIME] = { .type = NLA_U64 },
+	[NL80211_ATTR_AP_REMOVAL_LINK_TBTT] = { .type = NLA_U64 },
 };
 
 /* policy for the key attributes */
@@ -22168,6 +22172,96 @@ void cfg80211_links_removed(struct net_device *dev, u16 link_mask)
 	nlmsg_free(msg);
 }
 EXPORT_SYMBOL(cfg80211_links_removed);
+
+static int
+nl80211_put_link_tbtts(struct sk_buff *msg, struct wireless_dev *wdev,
+		       const struct cfg80211_ap_removal_timer_event *event)
+{
+	struct nlattr *links, *link;
+	unsigned int link_id;
+
+	if (!event->link_tbtt_boottime)
+		return 0;
+
+	links = nla_nest_start(msg, NL80211_ATTR_MLO_LINKS);
+	if (!links)
+		return -ENOBUFS;
+
+	for_each_valid_link(wdev, link_id) {
+		u64 tbtt = event->link_tbtt_boottime[link_id];
+
+		if (link_id == event->link_id || !tbtt)
+			continue;
+
+		link = nla_nest_start(msg, link_id + 1);
+		if (!link ||
+		    nla_put_u8(msg, NL80211_ATTR_MLO_LINK_ID, link_id) ||
+		    nla_put_u64_64bit(msg, NL80211_ATTR_AP_REMOVAL_LINK_TBTT,
+				      tbtt, NL80211_ATTR_PAD))
+			return -ENOBUFS;
+
+		nla_nest_end(msg, link);
+	}
+
+	nla_nest_end(msg, links);
+	return 0;
+}
+
+void cfg80211_ap_removal_timer_started(struct net_device *dev,
+				       const struct cfg80211_ap_removal_timer_event *event,
+				       gfp_t gfp)
+{
+	struct wireless_dev *wdev = dev->ieee80211_ptr;
+	struct wiphy *wiphy = wdev->wiphy;
+	struct cfg80211_registered_device *rdev = wiphy_to_rdev(wiphy);
+	struct sk_buff *msg;
+	void *hdr;
+
+	trace_cfg80211_ap_removal_timer_started(dev, event);
+
+	if (WARN_ON(wdev->iftype != NL80211_IFTYPE_AP ||
+		    !wiphy_ext_feature_isset(wiphy,
+				NL80211_EXT_FEATURE_AP_REMOVAL_TIMER_OFFLOAD) ||
+		    !(wdev->valid_links & BIT(event->link_id))))
+		return;
+
+	msg = nlmsg_new(NLMSG_DEFAULT_SIZE, gfp);
+	if (!msg)
+		return;
+
+	hdr = nl80211hdr_put(msg, 0, 0, 0,
+			     NL80211_CMD_AP_REMOVAL_TIMER_STARTED);
+	if (!hdr)
+		goto nla_put_failure;
+
+	if (nla_put_u32(msg, NL80211_ATTR_WIPHY, rdev->wiphy_idx) ||
+	    nla_put_u32(msg, NL80211_ATTR_IFINDEX, dev->ifindex) ||
+	    nla_put_u64_64bit(msg, NL80211_ATTR_WDEV, wdev_id(wdev),
+			      NL80211_ATTR_PAD) ||
+	    nla_put_u8(msg, NL80211_ATTR_MLO_LINK_ID, event->link_id) ||
+	    nla_put_u16(msg, NL80211_ATTR_AP_REMOVAL_COUNT, event->count) ||
+	    nla_put_u64_64bit(msg, NL80211_ATTR_AP_REMOVAL_TSF, event->tsf,
+			      NL80211_ATTR_PAD))
+		goto nla_put_failure;
+
+	if (event->tbtt_boottime &&
+	    nla_put_u64_64bit(msg, NL80211_ATTR_AP_REMOVAL_TBTT_BOOTTIME,
+			      event->tbtt_boottime, NL80211_ATTR_PAD))
+		goto nla_put_failure;
+
+	if (nl80211_put_link_tbtts(msg, wdev, event))
+		goto nla_put_failure;
+
+	genlmsg_end(msg, hdr);
+
+	genlmsg_multicast_netns(&nl80211_fam, wiphy_net(wiphy), msg, 0,
+				NL80211_MCGRP_MLME, gfp);
+	return;
+
+ nla_put_failure:
+	nlmsg_free(msg);
+}
+EXPORT_SYMBOL(cfg80211_ap_removal_timer_started);
 
 void cfg80211_crit_update_done(struct net_device *dev, unsigned int link_id,
 			       u32 crit_update_id)
