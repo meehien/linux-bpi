@@ -1884,6 +1884,22 @@ static void ieee80211_reconfig_ap_links(struct ieee80211_local *local,
 	}
 }
 
+static void ieee80211_reconfig_keys(struct ieee80211_local *local)
+{
+	struct ieee80211_sub_if_data *sdata;
+
+	list_for_each_entry(sdata, &local->interfaces, list) {
+		if (sdata->vif.type != NL80211_IFTYPE_AP_VLAN)
+			ieee80211_reenable_keys(sdata);
+	}
+
+	/* an AP_VLAN counts its own keys on top of the count of its AP */
+	list_for_each_entry(sdata, &local->interfaces, list) {
+		if (sdata->vif.type == NL80211_IFTYPE_AP_VLAN)
+			ieee80211_reenable_keys(sdata);
+	}
+}
+
 int ieee80211_reconfig(struct ieee80211_local *local)
 {
 	struct ieee80211_hw *hw = &local->hw;
@@ -2262,9 +2278,7 @@ int ieee80211_reconfig(struct ieee80211_local *local)
 		}
 	}
 
-	/* add back keys */
-	list_for_each_entry(sdata, &local->interfaces, list)
-		ieee80211_reenable_keys(sdata);
+	ieee80211_reconfig_keys(local);
 
 	/* re-enable multi-link for client interfaces */
 	list_for_each_entry(sdata, &local->interfaces, list) {

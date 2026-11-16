@@ -978,8 +978,12 @@ void ieee80211_reenable_keys(struct ieee80211_sub_if_data *sdata)
 
 	lockdep_assert_wiphy(sdata->local->hw.wiphy);
 
-	sdata->crypto_tx_tailroom_needed_cnt = 0;
-	sdata->crypto_tx_tailroom_pending_dec = 0;
+	/* the AP of a running AP_VLAN sets the count of the AP_VLAN */
+	if (sdata->vif.type != NL80211_IFTYPE_AP_VLAN ||
+	    !ieee80211_sdata_running(sdata)) {
+		sdata->crypto_tx_tailroom_needed_cnt = 0;
+		sdata->crypto_tx_tailroom_pending_dec = 0;
+	}
 
 	if (sdata->vif.type == NL80211_IFTYPE_AP) {
 		list_for_each_entry(vlan, &sdata->u.ap.vlans, u.vlan.list) {
