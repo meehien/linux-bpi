@@ -2614,12 +2614,33 @@ static int ieee80211_drop_unencrypted(struct ieee80211_rx_data *rx, __le16 fc)
 	return 0;
 }
 
+/*
+ * A non-AP MLD transmits from its link addresses, so on an MLD interface a
+ * frame from its MLD address resolves no station. The MFP rules of the
+ * non-AP MLD still apply to a Deauthentication or Disassociation that names
+ * its MLD address.
+ */
+static struct sta_info *
+ieee80211_rx_mld_addr_sta(struct ieee80211_rx_data *rx)
+{
+	struct ieee80211_mgmt *mgmt = (void *)rx->skb->data;
+
+	if (!(ieee80211_is_deauth(mgmt->frame_control) ||
+	      ieee80211_is_disassoc(mgmt->frame_control)) ||
+	    !ieee80211_vif_is_mld(&rx->sdata->vif))
+		return NULL;
+
+	return sta_info_get_bss(rx->sdata, mgmt->sa);
+}
+
 VISIBLE_IF_MAC80211_KUNIT ieee80211_rx_result
 ieee80211_drop_unencrypted_mgmt(struct ieee80211_rx_data *rx)
 {
 	struct ieee80211_rx_status *status = IEEE80211_SKB_RXCB(rx->skb);
 	struct ieee80211_mgmt *mgmt = (void *)rx->skb->data;
+	struct ieee80211_key *key = rx->key;
 	__le16 fc = mgmt->frame_control;
+	struct sta_info *sta = rx->sta;
 
 	/*
 	 * Pass through unencrypted frames if the hardware has
@@ -2633,7 +2654,13 @@ ieee80211_drop_unencrypted_mgmt(struct ieee80211_rx_data *rx)
 	    mgmt->u.action.category == WLAN_CATEGORY_PROTECTED_DUAL_OF_ACTION)
 		return RX_DROP_U_UNPROT_DUAL;
 
-	if (rx->sta && test_sta_flag(rx->sta, WLAN_STA_MFP)) {
+	if (!sta) {
+		sta = ieee80211_rx_mld_addr_sta(rx);
+		if (sta)
+			key = rcu_dereference(sta->ptk[sta->ptk_idx]);
+	}
+
+	if (sta && test_sta_flag(sta, WLAN_STA_MFP)) {
 		if (unlikely(!ieee80211_has_protected(fc) &&
 			     ieee80211_is_unicast_robust_mgmt_frame(rx->skb))) {
 			if (ieee80211_is_deauth(fc) ||
@@ -2642,7 +2669,7 @@ ieee80211_drop_unencrypted_mgmt(struct ieee80211_rx_data *rx)
 				 * Permit unprotected deauth/disassoc frames
 				 * during 4-way-HS (key is installed after HS).
 				 */
-				if (!rx->key)
+				if (!key)
 					return RX_CONTINUE;
 
 				cfg80211_rx_unprot_mlme_mgmt(rx->sdata->dev,
@@ -2661,7 +2688,7 @@ ieee80211_drop_unencrypted_mgmt(struct ieee80211_rx_data *rx)
 							     rx->skb->len);
 			return RX_DROP_U_UNPROT_MCAST_MGMT;
 		}
-		if (unlikely(ieee80211_is_beacon(fc) && rx->key &&
+		if (unlikely(ieee80211_is_beacon(fc) && key &&
 			     ieee80211_get_mmie_keyidx(rx->skb) < 0)) {
 			cfg80211_rx_unprot_mlme_mgmt(rx->sdata->dev,
 						     rx->skb->data,
@@ -2672,7 +2699,7 @@ ieee80211_drop_unencrypted_mgmt(struct ieee80211_rx_data *rx)
 		 * When using MFP, Action frames are not allowed prior to
 		 * having configured keys.
 		 */
-		if (unlikely(ieee80211_is_action(fc) && !rx->key &&
+		if (unlikely(ieee80211_is_action(fc) && !key &&
 			     ieee80211_is_robust_mgmt_frame(rx->skb)))
 			return RX_DROP_U_UNPROT_ACTION;
 
