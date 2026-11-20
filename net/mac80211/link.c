@@ -607,6 +607,8 @@ static int _ieee80211_set_active_links(struct ieee80211_sub_if_data *sdata,
 	}
 
 	list_for_each_entry(sta, &local->sta_list, list) {
+		u16 sta_links = sta->sta.valid_links;
+
 		if (sdata != sta->sdata)
 			continue;
 
@@ -615,8 +617,9 @@ static int _ieee80211_set_active_links(struct ieee80211_sub_if_data *sdata,
 						  old_active | active_links);
 
 		ret = drv_change_sta_links(local, sdata, &sta->sta,
-					   old_active,
-					   old_active | active_links);
+					   old_active & sta_links,
+					   (old_active | active_links) &
+					   sta_links);
 		WARN_ON_ONCE(ret);
 	}
 
@@ -624,14 +627,17 @@ static int _ieee80211_set_active_links(struct ieee80211_sub_if_data *sdata,
 	WARN_ON_ONCE(ret);
 
 	list_for_each_entry(sta, &local->sta_list, list) {
+		u16 sta_links = sta->sta.valid_links;
+
 		if (sdata != sta->sdata)
 			continue;
 
 		__ieee80211_sta_recalc_aggregates(sta, active_links);
 
 		ret = drv_change_sta_links(local, sdata, &sta->sta,
-					   old_active | active_links,
-					   active_links);
+					   (old_active | active_links) &
+					   sta_links,
+					   active_links & sta_links);
 		WARN_ON_ONCE(ret);
 
 		/*
