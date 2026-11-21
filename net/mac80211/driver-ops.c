@@ -119,9 +119,10 @@ void drv_remove_interface(struct ieee80211_local *local,
 	/*
 	 * Remove driver debugfs entries.
 	 * The virtual monitor interface doesn't get a debugfs
-	 * entry, so it's exempt here.
+	 * entry, so it's exempt here. It is the only monitor
+	 * interface without a netdev.
 	 */
-	if (sdata != rcu_access_pointer(local->monitor_sdata))
+	if (sdata->vif.type != NL80211_IFTYPE_MONITOR || sdata->dev)
 		ieee80211_debugfs_recreate_netdev(sdata,
 						  sdata->vif.valid_links);
 
