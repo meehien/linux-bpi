@@ -5179,6 +5179,7 @@ static void ieee80211_rx_8023(struct ieee80211_rx_data *rx,
 	struct sta_info *sta = rx->sta;
 	struct link_sta_info *link_sta;
 	struct sk_buff *skb = rx->skb;
+	struct ethhdr *ehdr = (struct ethhdr *)skb->data;
 	void *sa = skb->data + ETH_ALEN;
 	void *da = skb->data;
 
@@ -5212,7 +5213,8 @@ static void ieee80211_rx_8023(struct ieee80211_rx_data *rx,
 		status->rx_flags |= IEEE80211_RX_NO_FLOW_LEARN;
 	ieee80211_flow_learn(rx);
 
-	if (fast_rx->internal_forward) {
+	if (fast_rx->internal_forward &&
+	    ehdr->h_proto != fast_rx->control_port_protocol) {
 		struct sk_buff *xmit_skb = NULL;
 		if (is_multicast_ether_addr(da)) {
 			xmit_skb = skb_copy(skb, GFP_ATOMIC);
@@ -5500,6 +5502,7 @@ static void __ieee80211_rx_handle_8023(struct ieee80211_hw *hw,
 	struct ieee80211_fast_rx *fast_rx;
 	struct ieee80211_rx_data rx;
 	struct sta_info *sta;
+	struct ethhdr *ehdr;
 	int link_id = -1;
 
 	memset(&rx, 0, sizeof(rx));
@@ -5533,6 +5536,11 @@ static void __ieee80211_rx_handle_8023(struct ieee80211_hw *hw,
 
 	fast_rx = rcu_dereference(rx.sta->fast_rx);
 	if (!fast_rx)
+		goto drop;
+
+	ehdr = (struct ethhdr *)skb->data;
+	if (ehdr->h_proto == fast_rx->control_port_protocol &&
+	    !ieee80211_control_port_dest_ok(&rx, ehdr))
 		goto drop;
 
 	ieee80211_rx_8023(&rx, fast_rx, skb->len);
