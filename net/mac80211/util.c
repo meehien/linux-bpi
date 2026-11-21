@@ -781,6 +781,8 @@ static void __iterate_interfaces(struct ieee80211_local *local,
 				      lockdep_is_held(&local->hw.wiphy->mtx));
 	if (sdata && ieee80211_hw_check(&local->hw, WANT_MONITOR_VIF) &&
 	    (iter_flags & IEEE80211_IFACE_ITER_RESUME_ALL || !active_only ||
+	     sdata->flags & IEEE80211_SDATA_IN_DRIVER) &&
+	    (!(iter_flags & IEEE80211_IFACE_SKIP_SDATA_NOT_IN_DRIVER) ||
 	     sdata->flags & IEEE80211_SDATA_IN_DRIVER))
 		iterator(data, sdata->vif.addr, &sdata->vif);
 }
@@ -858,6 +860,8 @@ __ieee80211_iterate_interfaces(struct ieee80211_hw *hw,
 
 	if (monitor && ieee80211_hw_check(&local->hw, WANT_MONITOR_VIF) &&
 	    (iter_flags & IEEE80211_IFACE_ITER_RESUME_ALL || !active_only ||
+	     monitor->flags & IEEE80211_SDATA_IN_DRIVER) &&
+	    (!(iter_flags & IEEE80211_IFACE_SKIP_SDATA_NOT_IN_DRIVER) ||
 	     monitor->flags & IEEE80211_SDATA_IN_DRIVER))
 		return &monitor->vif;
 
@@ -1702,6 +1706,10 @@ static void ieee80211_handle_reconfig_failure(struct ieee80211_local *local)
 	list_for_each_entry(sdata, &local->interfaces, list)
 		sdata->flags &= ~IEEE80211_SDATA_IN_DRIVER;
 
+	sdata = wiphy_dereference(local->hw.wiphy, local->monitor_sdata);
+	if (sdata)
+		sdata->flags &= ~IEEE80211_SDATA_IN_DRIVER;
+
 	/* Mark channel contexts as not being in the driver any more to avoid
 	 * removing them from the driver during the shutdown process...
 	 */
@@ -2011,9 +2019,8 @@ int ieee80211_reconfig(struct ieee80211_local *local)
 		WARN_ON(local->resuming);
 		res = drv_add_interface(local, sdata);
 		if (WARN_ON(res)) {
-			RCU_INIT_POINTER(local->monitor_sdata, NULL);
-			synchronize_net();
-			kfree(sdata);
+			ieee80211_handle_reconfig_failure(local);
+			return res;
 		}
 	}
 
@@ -2047,6 +2054,12 @@ int ieee80211_reconfig(struct ieee80211_local *local)
 			    ieee80211_sdata_running(sdata))
 				drv_remove_interface(local, sdata);
 		}
+
+		sdata = wiphy_dereference(local->hw.wiphy,
+					  local->monitor_sdata);
+		if (sdata && ieee80211_hw_check(&local->hw, WANT_MONITOR_VIF))
+			drv_remove_interface(local, sdata);
+
 		ieee80211_handle_reconfig_failure(local);
 		return res;
 	}
