@@ -3803,6 +3803,10 @@ ieee80211_xmit_fast_finish(struct ieee80211_sub_if_data *sdata,
 	struct ieee80211_hdr *hdr = (void *)skb->data;
 	u8 tid = IEEE80211_NUM_TIDS;
 
+	/* no software crypto here, and a key can leave hardware later */
+	if (unlikely(key && !(key->flags & KEY_FLAG_UPLOADED_TO_HARDWARE)))
+		return TX_DROP;
+
 	if (!ieee80211_hw_check(&tx->local->hw, HAS_RATE_CONTROL) &&
 	    ieee80211_tx_h_rate_ctrl(tx) != TX_CONTINUE)
 		return TX_DROP;
