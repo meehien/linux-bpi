@@ -2685,6 +2685,8 @@ ieee80211_tx_skb_tid_band(struct ieee80211_sub_if_data *sdata,
 void ieee80211_tx_skb_tid(struct ieee80211_sub_if_data *sdata,
 			  struct sk_buff *skb, struct sta_info *sta,
 			  int tid, int link_id);
+int ieee80211_ap_tx_addr_get(struct ieee80211_sub_if_data *sdata,
+			     struct sta_info *sta, u8 *addr, u8 *link_id);
 
 static inline void ieee80211_tx_skb(struct ieee80211_sub_if_data *sdata,
 				    struct sk_buff *skb)
