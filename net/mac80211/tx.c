@@ -594,6 +594,7 @@ ieee80211_select_link_key(struct ieee80211_tx_data *tx)
  * look at: with a station the pairwise key is all that can apply, without one
  * the frame is group addressed. On an MLD the driver has to pick the group key
  * itself, as the same frame goes out on several links that each have their own.
+ * mac80211 cannot encrypt an 802.3 frame, so a key not in hardware drops it.
  */
 static ieee80211_tx_result
 ieee80211_select_key_8023(struct ieee80211_tx_data *tx)
@@ -620,8 +621,10 @@ ieee80211_select_key_8023(struct ieee80211_tx_data *tx)
 	if (unlikely(tx->key->flags & KEY_FLAG_TAINTED))
 		return TX_DROP;
 
-	if (tx->key->flags & KEY_FLAG_UPLOADED_TO_HARDWARE)
-		info->control.hw_key = &tx->key->conf;
+	if (unlikely(!(tx->key->flags & KEY_FLAG_UPLOADED_TO_HARDWARE)))
+		return TX_DROP;
+
+	info->control.hw_key = &tx->key->conf;
 
 	return TX_CONTINUE;
 }
