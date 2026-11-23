@@ -1976,13 +1976,13 @@ static void ieee80211_send_null_response(struct sta_info *sta, int tid,
 {
 	struct ieee80211_sub_if_data *sdata = sta->sdata;
 	struct ieee80211_local *local = sdata->local;
+	u8 link_id = IEEE80211_LINK_UNSPECIFIED;
 	struct ieee80211_qos_hdr *nullfunc;
 	struct sk_buff *skb;
 	int size = sizeof(*nullfunc);
 	__le16 fc;
 	bool qos = sta->sta.wme;
 	struct ieee80211_tx_info *info;
-	struct ieee80211_chanctx_conf *chanctx_conf;
 
 	if (qos) {
 		fc = cpu_to_le16(IEEE80211_FTYPE_DATA |
@@ -2005,12 +2005,13 @@ static void ieee80211_send_null_response(struct sta_info *sta, int tid,
 	nullfunc->frame_control = fc;
 	nullfunc->duration_id = 0;
 	memcpy(nullfunc->addr1, sta->sta.addr, ETH_ALEN);
-	memcpy(nullfunc->addr2, sdata->vif.addr, ETH_ALEN);
-	memcpy(nullfunc->addr3, sdata->vif.addr, ETH_ALEN);
+	if (ieee80211_ap_tx_addr_get(sdata, sta, nullfunc->addr2, &link_id)) {
+		kfree_skb(skb);
+		return;
+	}
+	memcpy(nullfunc->addr3, nullfunc->addr2, ETH_ALEN);
 	nullfunc->seq_ctrl = 0;
 
-	skb->priority = tid;
-	skb_set_queue_mapping(skb, ieee802_1d_to_ac[tid]);
 	if (qos) {
 		nullfunc->qos_ctrl = cpu_to_le16(tid);
 
@@ -2041,19 +2042,8 @@ static void ieee80211_send_null_response(struct sta_info *sta, int tid,
 		drv_allow_buffered_frames(local, sta, BIT(tid), 1,
 					  reason, false);
 
-	skb->dev = sdata->dev;
-
-	rcu_read_lock();
-	chanctx_conf = rcu_dereference(sdata->vif.bss_conf.chanctx_conf);
-	if (WARN_ON(!chanctx_conf)) {
-		rcu_read_unlock();
-		kfree_skb(skb);
-		return;
-	}
-
-	info->band = chanctx_conf->def.chan->band;
-	ieee80211_xmit(sdata, sta, skb);
-	rcu_read_unlock();
+	ieee80211_tx_skb_tid(sdata, skb, sta, tid,
+			     link_id == IEEE80211_LINK_UNSPECIFIED ? -1 : link_id);
 }
 
 static int find_highest_prio_tid(unsigned long tids)
