@@ -1493,7 +1493,7 @@ int ieee80211_key_switch_links(struct ieee80211_sub_if_data *sdata,
 			       unsigned long add_links_mask)
 {
 	struct ieee80211_key *key;
-	int ret;
+	int ret = 0, err;
 
 	list_for_each_entry(key, &sdata->key_list, list) {
 		if (key->conf.link_id < 0 ||
@@ -1508,16 +1508,17 @@ int ieee80211_key_switch_links(struct ieee80211_sub_if_data *sdata,
 
 	list_for_each_entry(key, &sdata->key_list, list) {
 		if (key->conf.link_id < 0 ||
-		    !(add_links_mask & BIT(key->conf.link_id)))
+		    !(add_links_mask & BIT(key->conf.link_id)) ||
+		    key->flags & KEY_FLAG_TAINTED)
 			continue;
 
 		/* shouldn't happen for per-link keys */
 		WARN_ON(key->sta);
 
-		ret = ieee80211_key_enable_hw_accel(key);
-		if (ret)
-			return ret;
+		err = ieee80211_key_enable_hw_accel(key);
+		if (err && !ret)
+			ret = err;
 	}
 
-	return 0;
+	return ret;
 }
