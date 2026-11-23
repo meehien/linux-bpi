@@ -2839,8 +2839,8 @@ static void ieee80211_store_ack_skb(struct ieee80211_local *local,
 	}
 }
 
-static int ieee80211_ap_tx_addr_get(struct ieee80211_sub_if_data *sdata,
-				    struct sta_info *sta, u8 *addr, u8 *link_id)
+int ieee80211_ap_tx_addr_get(struct ieee80211_sub_if_data *sdata,
+			     struct sta_info *sta, u8 *addr, u8 *link_id)
 {
 	struct ieee80211_link_data *link;
 
