@@ -990,8 +990,11 @@ void ieee80211_reenable_keys(struct ieee80211_sub_if_data *sdata)
 
 	if (ieee80211_sdata_running(sdata)) {
 		list_for_each_entry(key, &sdata->key_list, list) {
-			if (!(key->flags & KEY_FLAG_TAINTED))
+			if (!(key->flags & KEY_FLAG_TAINTED)) {
+				/* the device was reset, it's no longer uploaded */
+				key->flags &= ~KEY_FLAG_UPLOADED_TO_HARDWARE;
 				increment_tailroom_need_count(sdata);
+			}
 			ieee80211_key_enable_hw_accel(key);
 		}
 
