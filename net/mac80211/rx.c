@@ -4888,6 +4888,7 @@ void ieee80211_check_fast_rx(struct sta_info *sta)
 	bool set_offload = false;
 	bool assign = false;
 	bool offload;
+	int i;
 
 	/* use sparse to check that we don't return without updating */
 	__acquire(check_fast_rx);
@@ -4973,6 +4974,12 @@ void ieee80211_check_fast_rx(struct sta_info *sta)
 		goto clear;
 
 	rcu_read_lock();
+	for (i = 0; i < ARRAY_SIZE(sta->ptk); i++) {
+		key = rcu_dereference(sta->ptk[i]);
+		if (key && !(key->flags & KEY_FLAG_UPLOADED_TO_HARDWARE))
+			goto clear_rcu;
+	}
+
 	key = rcu_dereference(sta->ptk[sta->ptk_idx]);
 	if (!key)
 		key = rcu_dereference(sdata->default_unicast_key);

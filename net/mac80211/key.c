@@ -538,11 +538,7 @@ static int ieee80211_key_replace(struct ieee80211_sub_if_data *sdata,
 		} else {
 			rcu_assign_pointer(link_sta->gtk[idx], new);
 		}
-		/* Only needed for transition from no key -> key.
-		 * Still triggers unnecessary when using Extended Key ID
-		 * and installing the second key ID the first time.
-		 */
-		if (new && !old)
+		if (new)
 			ieee80211_check_fast_rx(sta);
 	} else {
 		defunikey = old &&
@@ -998,6 +994,8 @@ void ieee80211_reenable_keys(struct ieee80211_sub_if_data *sdata)
 				increment_tailroom_need_count(sdata);
 			ieee80211_key_enable_hw_accel(key);
 		}
+
+		ieee80211_check_fast_rx_iface(sdata);
 	}
 }
 
