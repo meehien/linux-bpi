@@ -887,10 +887,11 @@ ieee80211_mgmt_tx_need_offchan(struct ieee80211_sub_if_data *sdata,
 
 static struct sk_buff *
 ieee80211_mgmt_tx_skb(struct ieee80211_sub_if_data *sdata,
-		      struct cfg80211_mgmt_tx_params *params,
+		      struct cfg80211_mgmt_tx_params *params, int link_id,
 		      u64 cookie, gfp_t gfp)
 {
 	struct ieee80211_local *local = sdata->local;
+	struct ieee80211_link_data *link = &sdata->deflink;
 	struct sk_buff *skb;
 	u32 flags;
 	u8 *data;
@@ -911,8 +912,13 @@ ieee80211_mgmt_tx_skb(struct ieee80211_sub_if_data *sdata,
 
 	data = skb_put_data(skb, params->buf, params->len);
 
+	rcu_read_lock();
+
+	if (link_id >= 0)
+		link = rcu_dereference(sdata->link[link_id]);
+
 	/* Update CSA counters */
-	if (sdata->vif.bss_conf.csa_active &&
+	if (link && link->conf->csa_active &&
 	    (sdata->vif.type == NL80211_IFTYPE_AP ||
 	     sdata->vif.type == NL80211_IFTYPE_MESH_POINT ||
 	     sdata->vif.type == NL80211_IFTYPE_ADHOC) &&
@@ -920,10 +926,8 @@ ieee80211_mgmt_tx_skb(struct ieee80211_sub_if_data *sdata,
 		int i;
 		struct beacon_data *beacon = NULL;
 
-		rcu_read_lock();
-
 		if (sdata->vif.type == NL80211_IFTYPE_AP)
-			beacon = rcu_dereference(sdata->deflink.u.ap.beacon);
+			beacon = rcu_dereference(link->u.ap.beacon);
 		else if (sdata->vif.type == NL80211_IFTYPE_ADHOC)
 			beacon = rcu_dereference(sdata->u.ibss.presp);
 		else if (ieee80211_vif_is_mesh(&sdata->vif))
@@ -933,9 +937,9 @@ ieee80211_mgmt_tx_skb(struct ieee80211_sub_if_data *sdata,
 			for (i = 0; i < params->n_csa_offsets; i++)
 				data[params->csa_offsets[i]] =
 					beacon->cntdwn_current_counter;
-
-		rcu_read_unlock();
 	}
+
+	rcu_read_unlock();
 
 	if (sdata->vif.type == NL80211_IFTYPE_AP)
 		ieee80211_mgmt_tx_sta_prof_cntdwn(sdata, params, data);
@@ -1067,7 +1071,7 @@ int ieee80211_mgmt_tx(struct wiphy *wiphy, struct wireless_dev *wdev,
 		goto out_unlock;
 	}
 
-	skb = ieee80211_mgmt_tx_skb(sdata, params, cookie, GFP_KERNEL);
+	skb = ieee80211_mgmt_tx_skb(sdata, params, link_id, cookie, GFP_KERNEL);
 	if (!skb) {
 		ret = -ENOMEM;
 		goto out_unlock;
@@ -1125,7 +1129,8 @@ int ieee80211_mgmt_tx_unlocked(struct wiphy *wiphy, struct wireless_dev *wdev,
 		fallthrough;
 	case NL80211_IFTYPE_NAN:
 		/* Frames can be sent during NAN schedule */
-		skb = ieee80211_mgmt_tx_skb(sdata, params, cookie, GFP_ATOMIC);
+		skb = ieee80211_mgmt_tx_skb(sdata, params, link_id, cookie,
+					    GFP_ATOMIC);
 		if (!skb)
 			return -ENOMEM;
 
@@ -1196,7 +1201,7 @@ int ieee80211_mgmt_tx_unlocked(struct wiphy *wiphy, struct wireless_dev *wdev,
 		band = chanctx_conf->def.chan->band;
 	}
 
-	skb = ieee80211_mgmt_tx_skb(sdata, params, cookie, GFP_ATOMIC);
+	skb = ieee80211_mgmt_tx_skb(sdata, params, link_id, cookie, GFP_ATOMIC);
 	if (!skb)
 		return -ENOMEM;
 
