@@ -5945,6 +5945,11 @@ void ieee80211_report_low_ack(struct ieee80211_sta *sta, u32 num_packets);
  * @cntdwn_counter_offs: array of IEEE80211_MAX_CNTDWN_COUNTERS_NUM offsets
  *	to countdown counters.  This array can contain zero values which
  *	should be ignored.
+ * @sta_prof_cntdwn_offs: offsets of the channel switch counters in the
+ *	per-STA profiles of the other links of the AP MLD, by the link ID of
+ *	the other link; zero values should be ignored. The driver sets each to
+ *	the counter of the other link while that link switches its channel,
+ *	and to 0 otherwise, see %NL80211_EXT_FEATURE_STA_PROF_CNTDWN.
  * @mbssid_off: position of the multiple bssid element
  * @crit_update_id: ID of the critical update whose Critical Update flag the
  *	beacon carries (%NL80211_ATTR_CRIT_UPDATE_ID), 0 if mac80211 tracks no
@@ -5955,6 +5960,8 @@ struct ieee80211_mutable_offsets {
 	u16 tim_length;
 
 	u16 cntdwn_counter_offs[IEEE80211_MAX_CNTDWN_COUNTERS_NUM];
+	u16 sta_prof_cntdwn_offs[IEEE80211_MLD_MAX_NUM_LINKS]
+				[IEEE80211_MAX_CNTDWN_COUNTERS_NUM];
 	u16 mbssid_off;
 	u32 crit_update_id;
 };

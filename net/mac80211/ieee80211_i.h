@@ -300,6 +300,9 @@ struct beacon_data {
 	struct ieee80211_meshconf_ie *meshconf;
 	u16 cntdwn_counter_offsets[IEEE80211_MAX_CNTDWN_COUNTERS_NUM];
 	u8 cntdwn_current_counter;
+	u16 sta_prof_cntdwn_links;
+	u16 sta_prof_cntdwn_offs[IEEE80211_MLD_MAX_NUM_LINKS]
+				[IEEE80211_MAX_CNTDWN_COUNTERS_NUM];
 	struct cfg80211_mbssid_elems *mbssid_ies;
 	struct cfg80211_rnr_elems *rnr_ies;
 	/* IEEE80211_CRIT_UPDATE() of the critical update of the beacon */
@@ -1161,6 +1164,11 @@ struct ieee80211_link_data_ap {
 
 	/* IEEE80211_ADV_TTLM_DURATION_SET | duration, or 0 */
 	u32 adv_ttlm_duration;
+
+	/* protects the countdown counter of beacon and beacon_pulled */
+	spinlock_t cntdwn_lock;
+	/* boottime ns of the last beacon pull that was no template */
+	u64 beacon_pulled;
 };
 
 struct ieee80211_link_data {
@@ -2332,6 +2340,9 @@ int ieee80211_apvlan_sync_sta_links(struct sta_info *sta, u16 sta_links);
 /* tx handling */
 void ieee80211_clear_tx_pending(struct ieee80211_local *local);
 void ieee80211_tx_pending(struct tasklet_struct *t);
+void ieee80211_mgmt_tx_sta_prof_cntdwn(struct ieee80211_sub_if_data *sdata,
+				       struct cfg80211_mgmt_tx_params *params,
+				       u8 *data);
 netdev_tx_t ieee80211_monitor_start_xmit(struct sk_buff *skb,
 					 struct net_device *dev);
 netdev_tx_t ieee80211_subif_start_xmit(struct sk_buff *skb,

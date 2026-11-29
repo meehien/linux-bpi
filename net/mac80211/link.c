@@ -125,6 +125,8 @@ void ieee80211_link_setup(struct ieee80211_link_data *link)
 {
 	if (link->sdata->vif.type == NL80211_IFTYPE_STATION)
 		ieee80211_mgd_setup_link(link);
+	else if (link->sdata->vif.type == NL80211_IFTYPE_AP)
+		spin_lock_init(&link->u.ap.cntdwn_lock);
 }
 
 void ieee80211_link_init(struct ieee80211_sub_if_data *sdata,
