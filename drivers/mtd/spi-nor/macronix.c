@@ -186,6 +186,10 @@ static const struct flash_info macronix_nor_parts[] = {
 		.size = SZ_16M,
 		.no_sfdp_flags = SECT_4K | SPI_NOR_DUAL_READ | SPI_NOR_QUAD_READ,
 	}, {
+		/* MX25U25635F */
+		.id = SNOR_ID(0xc2, 0x25, 0x39),
+		.fixup_flags = SPI_NOR_4B_OPCODES,
+	}, {
 		/* MX25U51245G */
 		.id = SNOR_ID(0xc2, 0x25, 0x3a),
 		.fixups = &macronix_qpp4b_fixups,
