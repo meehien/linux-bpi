@@ -6017,6 +6017,151 @@ static void ieee80211_beacon_crit_update(struct ieee80211_link_data *link,
 	}
 }
 
+static void
+ieee80211_mbssid_crit_update_report(const struct sk_buff *skb,
+				    const struct ieee80211_mbssid_profile *profile,
+				    u32 id, struct ieee80211_mutable_offsets *offs)
+{
+	u8 n;
+
+	if (!offs || offs->n_mbssid_crit_update >=
+		     ARRAY_SIZE(offs->mbssid_crit_update))
+		return;
+
+	n = offs->n_mbssid_crit_update++;
+	offs->mbssid_crit_update[n].offset = profile->capab - 2 - skb->data;
+	offs->mbssid_crit_update[n].bssid_index = profile->index->bssid_index;
+	offs->mbssid_crit_update[n].crit_update_id = id;
+}
+
+struct ieee80211_beacon_mbssid_data {
+	struct ieee80211_link_data *link;
+	const struct beacon_data *beacon;
+	struct sk_buff *skb;
+	struct ieee80211_mutable_offsets *offs;
+	bool is_template;
+	bool mld;
+	bool flag;
+};
+
+static bool
+ieee80211_mbssid_profile_crit_update_keep(const struct ieee80211_beacon_mbssid_data *data,
+					  struct ieee80211_link_data *nlink,
+					  const struct ieee80211_mbssid_profile *profile)
+{
+	s64 crit_update, val;
+	u32 id;
+
+	crit_update = ieee80211_mbssid_crit_update_get(data->beacon,
+						       profile->index->bssid_index);
+	if (!nlink || ieee80211_crit_update_state(crit_update) ==
+		      IEEE80211_CRIT_UPDATE_IDLE)
+		return true;
+
+	id = ieee80211_crit_update_id(crit_update);
+	val = atomic64_read(&nlink->u.ap.crit_update);
+
+	/* a beacon update replaced the beacon of this frame meanwhile */
+	if (ieee80211_crit_update_id(val) != id) {
+		ieee80211_mbssid_crit_update_report(data->skb, profile, id,
+						    data->offs);
+		return true;
+	}
+
+	switch (ieee80211_crit_update_state(val)) {
+	case IEEE80211_CRIT_UPDATE_ACTIVE:
+		ieee80211_mbssid_crit_update_report(data->skb, profile, id,
+						    data->offs);
+		if (!data->is_template &&
+		    profile->index_len >= offsetofend(struct ieee80211_bssid_index,
+						      dtim_count) &&
+		    !profile->index->dtim_count)
+			ieee80211_link_crit_update_done(nlink, val);
+		return true;
+	case IEEE80211_CRIT_UPDATE_DONE:
+		put_unaligned_le16(get_unaligned_le16(profile->capab) &
+				   ~WLAN_CAPABILITY_CRITICAL_UPDATE,
+				   profile->capab);
+		return false;
+	case IEEE80211_CRIT_UPDATE_IDLE:
+		break;
+	}
+
+	return true;
+}
+
+static bool
+ieee80211_beacon_mbssid_profile(struct ieee80211_mbssid_profile *profile,
+				void *_data)
+{
+	struct ieee80211_beacon_mbssid_data *data = _data;
+	struct ieee80211_link_data *nlink;
+
+	nlink = ieee80211_mbssid_link(data->link, profile->index->bssid_index);
+
+	if (!data->is_template && nlink &&
+	    rcu_access_pointer(nlink->u.ap.beacon) &&
+	    profile->index_len >= offsetofend(struct ieee80211_bssid_index,
+					      dtim_count))
+		profile->index->dtim_count = nlink->u.ap.dtim_count;
+
+	if (data->mld &&
+	    (get_unaligned_le16(profile->capab) &
+	     WLAN_CAPABILITY_CRITICAL_UPDATE) &&
+	    ieee80211_mbssid_profile_crit_update_keep(data, nlink, profile))
+		data->flag = true;
+
+	return false;
+}
+
+static void ieee80211_mbssid_dtim_count(struct ieee80211_link_data *link)
+{
+	struct ieee80211_link_data *nlink;
+
+	for_each_sdata_link_rcu(link->sdata->local, nlink) {
+		if (!ieee80211_mbssid_link_of(link, nlink) ||
+		    !rcu_access_pointer(nlink->u.ap.beacon))
+			continue;
+
+		if (nlink->u.ap.dtim_count == 0)
+			nlink->u.ap.dtim_count = nlink->conf->dtim_period - 1;
+		else
+			nlink->u.ap.dtim_count--;
+	}
+}
+
+static void
+ieee80211_beacon_mbssid_update(struct ieee80211_link_data *link,
+			       const struct beacon_data *beacon,
+			       struct sk_buff *skb, unsigned int mbssid_off,
+			       struct ieee80211_mutable_offsets *offs,
+			       bool is_template)
+{
+	struct ieee80211_beacon_mbssid_data data = {
+		.link = link,
+		.beacon = beacon,
+		.skb = skb,
+		.offs = offs,
+		.is_template = is_template,
+		.mld = ieee80211_vif_is_mld(&link->sdata->vif),
+	};
+	struct ieee80211_mgmt *mgmt = (void *)skb->data;
+
+	if (is_template && !data.mld)
+		return;
+
+	if (!is_template)
+		ieee80211_mbssid_dtim_count(link);
+
+	ieee80211_mbssid_profile_iter(skb->data + mbssid_off,
+				      skb->len - mbssid_off,
+				      ieee80211_beacon_mbssid_profile, &data);
+
+	if (data.mld && !data.flag)
+		mgmt->u.beacon.capab_info &=
+			~cpu_to_le16(WLAN_CAPABILITY_NONTX_BSSIDS_CRITICAL_UPDATE);
+}
+
 static void ieee80211_beacon_adv_ttlm(struct ieee80211_link_data *link,
 				      struct sk_buff *skb)
 {
@@ -6115,6 +6260,9 @@ __ieee80211_beacon_get_ap(struct ieee80211_hw *hw,
 		if (mbssid_len) {
 			ieee80211_beacon_add_mbssid(skb, beacon, ema_index);
 			offs->mbssid_off = skb->len - mbssid_len;
+			ieee80211_beacon_mbssid_update(link, beacon, skb,
+						       offs->mbssid_off, offs,
+						       is_template);
 		}
 
 		/* for AP the csa offsets are from tail */

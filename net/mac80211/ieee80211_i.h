@@ -307,7 +307,16 @@ struct beacon_data {
 	struct cfg80211_rnr_elems *rnr_ies;
 	/* IEEE80211_CRIT_UPDATE() of the critical update of the beacon */
 	s64 crit_update;
+	/* the critical updates of the profiles in mbssid_ies */
+	struct ieee80211_mbssid_crit_update *mbssid_crit_update;
+	u8 n_mbssid_crit_update;
 	struct rcu_head rcu_head;
+};
+
+struct ieee80211_mbssid_crit_update {
+	/* IEEE80211_CRIT_UPDATE() of the nontransmitted BSSID */
+	s64 crit_update;
+	u8 bssid_index;
 };
 
 struct probe_resp {
@@ -1144,6 +1153,34 @@ static inline u32 ieee80211_crit_update_id(s64 val)
 {
 	return (u64)val >> 32;
 }
+
+static inline s64
+ieee80211_mbssid_crit_update_get(const struct beacon_data *beacon,
+				 u8 bssid_index)
+{
+	int i;
+
+	for (i = 0; i < beacon->n_mbssid_crit_update; i++)
+		if (beacon->mbssid_crit_update[i].bssid_index == bssid_index)
+			return beacon->mbssid_crit_update[i].crit_update;
+
+	return IEEE80211_CRIT_UPDATE(IEEE80211_CRIT_UPDATE_IDLE, 0);
+}
+
+struct ieee80211_mbssid_profile {
+	u8 *capab;
+	struct ieee80211_bssid_index *index;
+	u8 index_len;
+};
+
+bool ieee80211_mbssid_profile_iter(const u8 *data, size_t len,
+				   bool (*iter)(struct ieee80211_mbssid_profile *profile,
+						void *iter_data),
+				   void *iter_data);
+bool ieee80211_mbssid_link_of(struct ieee80211_link_data *link,
+			      struct ieee80211_link_data *nlink);
+struct ieee80211_link_data *
+ieee80211_mbssid_link(struct ieee80211_link_data *link, u8 bssid_index);
 
 #define IEEE80211_ADV_TTLM_DURATION_SET	BIT(31)
 

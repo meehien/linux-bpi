@@ -1486,15 +1486,9 @@ ieee80211_beacon_has_crit_update(struct ieee80211_sub_if_data *sdata,
 	       cpu_to_le16(WLAN_CAPABILITY_CRITICAL_UPDATE);
 }
 
-/* A nontransmitted BSSID sends no Beacon frame of its own, so no DTIM Beacon
- * frame ends its flag.
- */
-static s64 ieee80211_link_crit_update_next(struct ieee80211_link_data *link,
-					   const struct beacon_data *beacon,
-					   s64 old, u32 crit_update_id)
+static s64 ieee80211_crit_update_next(bool flag, s64 old, u32 crit_update_id)
 {
-	if (link->conf->nontransmitted ||
-	    !ieee80211_beacon_has_crit_update(link->sdata, beacon))
+	if (!flag)
 		return IEEE80211_CRIT_UPDATE(IEEE80211_CRIT_UPDATE_IDLE, 0);
 
 	if ((crit_update_id && crit_update_id != ieee80211_crit_update_id(old)) ||
@@ -1525,6 +1519,103 @@ ieee80211_assign_sta_prof_cntdwn(struct beacon_data *new,
 	       sizeof(new->sta_prof_cntdwn_offs));
 }
 
+struct ieee80211_mbssid_crit_update_lookup {
+	u8 bssid_index;
+	bool flag;
+};
+
+static bool
+ieee80211_mbssid_crit_update_find(struct ieee80211_mbssid_profile *profile,
+				  void *data)
+{
+	struct ieee80211_mbssid_crit_update_lookup *lookup = data;
+
+	if (profile->index->bssid_index != lookup->bssid_index)
+		return false;
+
+	lookup->flag = get_unaligned_le16(profile->capab) &
+		       WLAN_CAPABILITY_CRITICAL_UPDATE;
+	return true;
+}
+
+static bool
+ieee80211_beacon_mbssid_has_crit_update(const struct beacon_data *beacon,
+					u8 bssid_index)
+{
+	struct ieee80211_mbssid_crit_update_lookup lookup = {
+		.bssid_index = bssid_index,
+	};
+	int i;
+
+	for (i = 0; i < beacon->mbssid_ies->cnt; i++) {
+		if (ieee80211_mbssid_profile_iter(beacon->mbssid_ies->elem[i].data,
+						  beacon->mbssid_ies->elem[i].len,
+						  ieee80211_mbssid_crit_update_find,
+						  &lookup))
+			break;
+	}
+
+	return lookup.flag;
+}
+
+static void
+ieee80211_mbssid_crit_update_next(struct ieee80211_link_data *link,
+				  struct beacon_data *new,
+				  const struct cfg80211_mbssid_crit_update *crit)
+{
+	struct ieee80211_link_data *nlink;
+	int i;
+
+	for (i = 0; i < new->n_mbssid_crit_update; i++) {
+		struct ieee80211_mbssid_crit_update *entry =
+			&new->mbssid_crit_update[i];
+		s64 old;
+		bool flag;
+
+		entry->bssid_index = crit->entry[i].bssid_index;
+		nlink = ieee80211_mbssid_link(link, entry->bssid_index);
+		if (!nlink)
+			continue;
+
+		flag = ieee80211_beacon_mbssid_has_crit_update(new,
+							       entry->bssid_index);
+		old = atomic64_read(&nlink->u.ap.crit_update);
+		entry->crit_update = ieee80211_crit_update_next(flag, old,
+							crit->entry[i].id);
+	}
+}
+
+static void
+ieee80211_mbssid_crit_update_set(struct ieee80211_link_data *link,
+				 const struct beacon_data *new)
+{
+	struct ieee80211_local *local = link->sdata->local;
+	struct ieee80211_link_data *nlink;
+
+	for_each_sdata_link_rcu(local, nlink) {
+		s64 val, cur;
+
+		if (!ieee80211_mbssid_link_of(link, nlink))
+			continue;
+
+		val = ieee80211_mbssid_crit_update_get(new,
+						       nlink->conf->bssid_index);
+		cur = atomic64_read(&nlink->u.ap.crit_update);
+
+		/* keep the end that a Beacon frame of the old beacon set
+		 * meanwhile
+		 */
+		if (cur == val ||
+		    (ieee80211_crit_update_state(val) ==
+		     IEEE80211_CRIT_UPDATE_ACTIVE &&
+		     cur == IEEE80211_CRIT_UPDATE(IEEE80211_CRIT_UPDATE_DONE,
+				ieee80211_crit_update_id(val))))
+			continue;
+
+		atomic64_set(&nlink->u.ap.crit_update, val);
+	}
+}
+
 static int
 ieee80211_assign_beacon(struct ieee80211_sub_if_data *sdata,
 			struct ieee80211_link_data *link,
@@ -1540,7 +1631,9 @@ ieee80211_assign_beacon(struct ieee80211_sub_if_data *sdata,
 	int size, err;
 	u64 _changed = BSS_CHANGED_BEACON;
 	struct ieee80211_bss_conf *link_conf = link->conf;
+	struct cfg80211_mbssid_crit_update *crit = NULL;
 	s64 crit_update;
+	int crit_off = 0;
 
 	old = sdata_dereference(link->u.ap.beacon, sdata);
 
@@ -1572,6 +1665,14 @@ ieee80211_assign_beacon(struct ieee80211_sub_if_data *sdata,
 		}
 		size += ieee80211_get_mbssid_beacon_len(mbssid, rnr,
 							mbssid->cnt);
+
+		crit = params->mbssid_crit_update;
+		if (crit) {
+			crit_off = ALIGN(size,
+					 __alignof__(*new->mbssid_crit_update));
+			size = crit_off + crit->cnt *
+					  sizeof(*new->mbssid_crit_update);
+		}
 	}
 
 	new = kzalloc(size, GFP_KERNEL);
@@ -1607,6 +1708,11 @@ ieee80211_assign_beacon(struct ieee80211_sub_if_data *sdata,
 					*(new->mbssid_ies->elem[0].data + 2);
 		else
 			link_conf->bssid_indicator = 0;
+	}
+
+	if (crit) {
+		new->mbssid_crit_update = (void *)new + crit_off;
+		new->n_mbssid_crit_update = crit->cnt;
 	}
 
 	if (csa) {
@@ -1662,15 +1768,29 @@ ieee80211_assign_beacon(struct ieee80211_sub_if_data *sdata,
 	}
 
 	crit_update = atomic64_read(&link->u.ap.crit_update);
-	new->crit_update = ieee80211_link_crit_update_next(link, new, crit_update,
-							   params->crit_update_id);
+	rcu_read_lock();
+	if (!link_conf->nontransmitted) {
+		bool flag = ieee80211_beacon_has_crit_update(sdata, new);
+
+		new->crit_update = ieee80211_crit_update_next(flag, crit_update,
+							params->crit_update_id);
+		if (crit)
+			ieee80211_mbssid_crit_update_next(link, new, crit);
+	}
 
 	rcu_assign_pointer(link->u.ap.beacon, new);
 	sdata->u.ap.active = true;
 
-	/* keep the end that a Beacon frame of the old beacon set meanwhile */
-	if (new->crit_update != crit_update)
-		atomic64_set(&link->u.ap.crit_update, new->crit_update);
+	if (!link_conf->nontransmitted) {
+		/* keep the end that a Beacon frame of the old beacon set
+		 * meanwhile
+		 */
+		if (new->crit_update != crit_update)
+			atomic64_set(&link->u.ap.crit_update, new->crit_update);
+
+		ieee80211_mbssid_crit_update_set(link, new);
+	}
+	rcu_read_unlock();
 
 	if (old)
 		kfree_rcu(old, rcu_head);
@@ -2238,6 +2358,7 @@ static void ieee80211_free_next_beacon(struct ieee80211_link_data *link)
 
 	kfree(link->u.ap.next_beacon->mbssid_ies);
 	kfree(link->u.ap.next_beacon->rnr_ies);
+	kfree(link->u.ap.next_beacon->mbssid_crit_update);
 	kfree(link->u.ap.next_beacon);
 	link->u.ap.next_beacon = NULL;
 }
@@ -4524,6 +4645,21 @@ cfg80211_beacon_dup(struct cfg80211_beacon_data *beacon)
 				return NULL;
 			}
 		}
+
+		if (beacon->mbssid_crit_update) {
+			new_beacon->mbssid_crit_update =
+				kmemdup(beacon->mbssid_crit_update,
+					struct_size(beacon->mbssid_crit_update,
+						    entry,
+						    beacon->mbssid_crit_update->cnt),
+					GFP_KERNEL);
+			if (!new_beacon->mbssid_crit_update) {
+				kfree(new_beacon->rnr_ies);
+				kfree(new_beacon->mbssid_ies);
+				kfree(new_beacon);
+				return NULL;
+			}
+		}
 	}
 
 	pos = (u8 *)(new_beacon + 1);
@@ -5942,6 +6078,24 @@ void ieee80211_adv_ttlm_duration_set(struct ieee80211_vif *vif,
 }
 EXPORT_SYMBOL_GPL(ieee80211_adv_ttlm_duration_set);
 
+static struct ieee80211_link_data *
+ieee80211_crit_update_beacon_link(struct ieee80211_link_data *link)
+{
+	struct ieee80211_sub_if_data *sdata = link->sdata;
+	struct ieee80211_sub_if_data *tx_sdata;
+	struct ieee80211_bss_conf *tx_conf;
+
+	if (!link->conf->nontransmitted)
+		return link;
+
+	tx_conf = sdata_dereference(link->conf->tx_bss_conf, sdata);
+	if (!tx_conf)
+		return NULL;
+
+	tx_sdata = vif_to_sdata(tx_conf->vif);
+	return sdata_dereference(tx_sdata->link[tx_conf->link_id], tx_sdata);
+}
+
 void ieee80211_crit_update_done_work(struct wiphy *wiphy,
 				     struct wiphy_work *work)
 {
@@ -5949,6 +6103,7 @@ void ieee80211_crit_update_done_work(struct wiphy *wiphy,
 		container_of(work, struct ieee80211_link_data,
 			     crit_update_done_work);
 	struct ieee80211_sub_if_data *sdata = link->sdata;
+	struct ieee80211_link_data *bcn_link;
 	s64 crit_update;
 
 	lockdep_assert_wiphy(wiphy);
@@ -5960,9 +6115,82 @@ void ieee80211_crit_update_done_work(struct wiphy *wiphy,
 		return;
 
 	/* the beacon template of the driver still holds the flag */
-	ieee80211_link_info_change_notify(sdata, link, BSS_CHANGED_BEACON);
+	bcn_link = ieee80211_crit_update_beacon_link(link);
+	if (bcn_link)
+		ieee80211_link_info_change_notify(bcn_link->sdata, bcn_link,
+						  BSS_CHANGED_BEACON);
+
 	cfg80211_crit_update_done(sdata->dev, link->link_id,
 				  ieee80211_crit_update_id(crit_update));
+}
+
+static bool
+ieee80211_mbssid_profile_parse(const struct element *sub,
+			       struct ieee80211_mbssid_profile *profile)
+{
+	const struct element *elem;
+
+	memset(profile, 0, sizeof(*profile));
+
+	if (sub->id != 0)
+		return false;
+
+	for_each_element(elem, sub->data, sub->datalen) {
+		if (elem->id == WLAN_EID_NON_TX_BSSID_CAP &&
+		    elem->datalen >= 2 && !profile->capab)
+			profile->capab = (u8 *)elem->data;
+		else if (elem->id == WLAN_EID_MULTI_BSSID_IDX &&
+			 elem->datalen >= 1 && !profile->index) {
+			profile->index = (void *)elem->data;
+			profile->index_len = elem->datalen;
+		}
+	}
+
+	return profile->capab && profile->index;
+}
+
+bool ieee80211_mbssid_profile_iter(const u8 *data, size_t len,
+				   bool (*iter)(struct ieee80211_mbssid_profile *profile,
+						void *iter_data),
+				   void *iter_data)
+{
+	struct ieee80211_mbssid_profile profile;
+	const struct element *elem, *sub;
+
+	for_each_element_id(elem, WLAN_EID_MULTIPLE_BSSID, data, len) {
+		if (elem->datalen < 1)
+			continue;
+
+		for_each_element(sub, elem->data + 1, elem->datalen - 1) {
+			if (ieee80211_mbssid_profile_parse(sub, &profile) &&
+			    iter(&profile, iter_data))
+				return true;
+		}
+	}
+
+	return false;
+}
+
+bool ieee80211_mbssid_link_of(struct ieee80211_link_data *link,
+			      struct ieee80211_link_data *nlink)
+{
+	return nlink->sdata->vif.type == NL80211_IFTYPE_AP &&
+	       nlink->conf->nontransmitted &&
+	       rcu_access_pointer(nlink->conf->tx_bss_conf) == link->conf;
+}
+
+struct ieee80211_link_data *
+ieee80211_mbssid_link(struct ieee80211_link_data *link, u8 bssid_index)
+{
+	struct ieee80211_link_data *nlink;
+
+	for_each_sdata_link_rcu(link->sdata->local, nlink) {
+		if (ieee80211_mbssid_link_of(link, nlink) &&
+		    nlink->conf->bssid_index == bssid_index)
+			return nlink;
+	}
+
+	return NULL;
 }
 
 /* @crit_update names the critical update that ended, so that the end of an

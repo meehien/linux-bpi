@@ -5937,6 +5937,7 @@ void ieee80211_tx_status_irqsafe(struct ieee80211_hw *hw,
 void ieee80211_report_low_ack(struct ieee80211_sta *sta, u32 num_packets);
 
 #define IEEE80211_MAX_CNTDWN_COUNTERS_NUM 2
+#define IEEE80211_MAX_MBSSID_CRIT_UPDATE 16
 
 /**
  * struct ieee80211_mutable_offsets - mutable beacon offsets
@@ -5954,6 +5955,16 @@ void ieee80211_report_low_ack(struct ieee80211_sta *sta, u32 num_packets);
  * @crit_update_id: ID of the critical update whose Critical Update flag the
  *	beacon carries (%NL80211_ATTR_CRIT_UPDATE_ID), 0 if mac80211 tracks no
  *	flag in it or user space gave no ID. See ieee80211_crit_update_done().
+ * @n_mbssid_crit_update: number of entries in @mbssid_crit_update
+ * @mbssid_crit_update: the Nontransmitted BSSID Profiles in the beacon of a
+ *	transmitted BSSID whose Critical Update flag mac80211 tracks, up to
+ *	%IEEE80211_MAX_MBSSID_CRIT_UPDATE, see
+ *	%NL80211_EXT_FEATURE_MBSSID_CRIT_UPDATE
+ * @mbssid_crit_update.offset: position of the Nontransmitted BSSID
+ *	Capability element of the profile
+ * @mbssid_crit_update.bssid_index: BSSID Index of the profile
+ * @mbssid_crit_update.crit_update_id: ID of the critical update of the
+ *	nontransmitted BSSID, as @crit_update_id is for the beacon
  */
 struct ieee80211_mutable_offsets {
 	u16 tim_offset;
@@ -5964,6 +5975,13 @@ struct ieee80211_mutable_offsets {
 				[IEEE80211_MAX_CNTDWN_COUNTERS_NUM];
 	u16 mbssid_off;
 	u32 crit_update_id;
+
+	u8 n_mbssid_crit_update;
+	struct {
+		u16 offset;
+		u8 bssid_index;
+		u32 crit_update_id;
+	} mbssid_crit_update[IEEE80211_MAX_MBSSID_CRIT_UPDATE];
 };
 
 /**
@@ -6229,7 +6247,15 @@ void ieee80211_adv_ttlm_duration_set(struct ieee80211_vif *vif,
  * for example by passing the ID of the last template that the device
  * accepted before the report.
  * For Beacon frames from ieee80211_beacon_get(), mac80211 does this itself.
- * mac80211 does not track the flag of a nontransmitted BSSID.
+ *
+ * With %NL80211_EXT_FEATURE_MBSSID_CRIT_UPDATE, the same holds for the flag
+ * of a nontransmitted BSSID in its profile in the template of its
+ * transmitted BSSID, after the next DTIM Beacon frame of the nontransmitted
+ * BSSID. The driver then passes the &struct ieee80211_vif and the link ID of
+ * the nontransmitted BSSID, and the ID of the profile's entry in
+ * &ieee80211_mutable_offsets.mbssid_crit_update. A template carries the DTIM
+ * Count of each profile as user space gives it, so the driver counts the
+ * DTIM Beacon frames of the nontransmitted BSSID itself.
  *
  * This function can be called from any context.
  */
