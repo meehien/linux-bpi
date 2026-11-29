@@ -1398,6 +1398,10 @@ struct ieee80211_tdls_data {
 /* IEEE 802.11be-2024, 9.4.1.4: in an AP affiliated with an AP MLD */
 #define WLAN_CAPABILITY_CRITICAL_UPDATE	(1<<6)
 #define WLAN_CAPABILITY_CHANNEL_AGILITY	(1<<7)
+/* IEEE 802.11be-2024, 9.4.1.4: in a transmitted BSSID affiliated with an AP
+ * MLD
+ */
+#define WLAN_CAPABILITY_NONTX_BSSIDS_CRITICAL_UPDATE	(1<<7)
 
 /* 802.11h */
 #define WLAN_CAPABILITY_SPECTRUM_MGMT	(1<<8)
