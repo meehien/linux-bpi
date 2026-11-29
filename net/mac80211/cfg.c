@@ -1656,6 +1656,26 @@ static s64 ieee80211_link_crit_update_next(struct ieee80211_link_data *link,
 	return old;
 }
 
+static void
+ieee80211_assign_sta_prof_cntdwn(struct beacon_data *new,
+				 const struct beacon_data *old,
+				 const struct cfg80211_beacon_data *params)
+{
+	BUILD_BUG_ON(sizeof(new->sta_prof_cntdwn_offs) !=
+		     sizeof(params->sta_prof_cntdwn_offs));
+
+	if (old) {
+		new->sta_prof_cntdwn_links = old->sta_prof_cntdwn_links;
+		memcpy(new->sta_prof_cntdwn_offs, old->sta_prof_cntdwn_offs,
+		       sizeof(new->sta_prof_cntdwn_offs));
+		return;
+	}
+
+	new->sta_prof_cntdwn_links = params->sta_prof_cntdwn_links;
+	memcpy(new->sta_prof_cntdwn_offs, params->sta_prof_cntdwn_offs,
+	       sizeof(new->sta_prof_cntdwn_offs));
+}
+
 static int
 ieee80211_assign_beacon(struct ieee80211_sub_if_data *sdata,
 			struct ieee80211_link_data *link,
@@ -1736,6 +1756,9 @@ ieee80211_assign_beacon(struct ieee80211_sub_if_data *sdata,
 	else
 		if (old)
 			memcpy(new->tail, old->tail, new_tail_len);
+
+	ieee80211_assign_sta_prof_cntdwn(new, params->tail ? NULL : old,
+					 params);
 
 	err = ieee80211_set_probe_resp(sdata, params->probe_resp,
 				       params->probe_resp_len, csa, cca, link);
@@ -2365,6 +2388,7 @@ static int ieee80211_update_beacon(struct wiphy *wiphy, struct net_device *dev,
 		return -ENOMEM;
 	memcpy(new->head, beacon->head, beacon->head_len);
 	memcpy(new->tail, beacon->tail, beacon->tail_len);
+	ieee80211_assign_sta_prof_cntdwn(new, NULL, beacon);
 
 	if (beacon->probe_resp && beacon->probe_resp_len) {
 		new_presp = kzalloc(sizeof(*new_presp) + beacon->probe_resp_len,
@@ -4884,6 +4908,9 @@ cfg80211_beacon_dup(struct cfg80211_beacon_data *beacon)
 	/* might copy -1, meaning no changes requested */
 	new_beacon->ftm_responder = beacon->ftm_responder;
 	new_beacon->crit_update_id = beacon->crit_update_id;
+	new_beacon->sta_prof_cntdwn_links = beacon->sta_prof_cntdwn_links;
+	memcpy(new_beacon->sta_prof_cntdwn_offs, beacon->sta_prof_cntdwn_offs,
+	       sizeof(new_beacon->sta_prof_cntdwn_offs));
 	if (beacon->lci) {
 		new_beacon->lci_len = beacon->lci_len;
 		new_beacon->lci = pos;

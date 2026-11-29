@@ -5501,6 +5501,102 @@ static int ieee80211_beacon_add_tim(struct ieee80211_sub_if_data *sdata,
 	return 0;
 }
 
+/* the beacon of a nontransmitted BSSID is not sent, so it does not count */
+static struct ieee80211_link_data *
+ieee80211_sta_prof_cntdwn_link(struct ieee80211_link_data *link)
+{
+	struct ieee80211_bss_conf *tx_conf;
+
+	if (!link->conf->nontransmitted)
+		return link;
+
+	tx_conf = rcu_dereference(link->conf->tx_bss_conf);
+	if (!tx_conf)
+		return NULL;
+
+	return rcu_dereference(vif_to_sdata(tx_conf->vif)->link[tx_conf->link_id]);
+}
+
+static u8 ieee80211_sta_prof_cntdwn(struct ieee80211_link_data *link,
+				    bool is_template)
+{
+	struct beacon_data *beacon;
+	u64 bi, age;
+	u8 count;
+
+	if (!link->conf->csa_active)
+		return 0;
+
+	link = ieee80211_sta_prof_cntdwn_link(link);
+	if (!link || !link->conf->csa_active)
+		return 0;
+
+	if (is_template) {
+		beacon = rcu_dereference(link->u.ap.beacon);
+		return beacon ? beacon->cntdwn_current_counter : 0;
+	}
+
+	spin_lock_bh(&link->u.ap.cntdwn_lock);
+	beacon = rcu_dereference(link->u.ap.beacon);
+	count = beacon ? beacon->cntdwn_current_counter : 0;
+	age = ktime_get_boottime_ns() - link->u.ap.beacon_pulled;
+	spin_unlock_bh(&link->u.ap.cntdwn_lock);
+
+	bi = ieee80211_tu_to_usec(link->conf->beacon_int) * NSEC_PER_USEC;
+	if (count > 1 && age >= bi - bi / 8)
+		count--;
+
+	return count;
+}
+
+static void
+ieee80211_sta_prof_cntdwn_write(struct ieee80211_sub_if_data *sdata,
+				unsigned long links,
+				u16 (*cntdwn_offs)[IEEE80211_MAX_CNTDWN_COUNTERS_NUM],
+				u8 *buf, size_t len, bool is_template)
+{
+	unsigned int link_id;
+	int i;
+
+	for_each_set_bit(link_id, &links, IEEE80211_MLD_MAX_NUM_LINKS) {
+		struct ieee80211_link_data *link;
+		u8 count = 0;
+
+		link = rcu_dereference(sdata->link[link_id]);
+		if (link)
+			count = ieee80211_sta_prof_cntdwn(link, is_template);
+
+		for (i = 0; i < IEEE80211_MAX_CNTDWN_COUNTERS_NUM; i++) {
+			u16 offs = cntdwn_offs[link_id][i];
+
+			if (offs && !WARN_ON_ONCE(offs >= len))
+				buf[offs] = count;
+		}
+	}
+}
+
+static void ieee80211_set_beacon_sta_prof_cntdwn(struct ieee80211_sub_if_data *sdata,
+						 struct beacon_data *beacon,
+						 bool is_template)
+{
+	ieee80211_sta_prof_cntdwn_write(sdata, beacon->sta_prof_cntdwn_links,
+					beacon->sta_prof_cntdwn_offs,
+					beacon->tail, beacon->tail_len,
+					is_template);
+}
+
+void ieee80211_mgmt_tx_sta_prof_cntdwn(struct ieee80211_sub_if_data *sdata,
+				       struct cfg80211_mgmt_tx_params *params,
+				       u8 *data)
+{
+	rcu_read_lock();
+	/* a frame carries the count of the newest Beacon frame of each link */
+	ieee80211_sta_prof_cntdwn_write(sdata, params->sta_prof_cntdwn_links,
+					params->sta_prof_cntdwn_offs, data,
+					params->len, true);
+	rcu_read_unlock();
+}
+
 static void ieee80211_set_beacon_cntdwn(struct ieee80211_sub_if_data *sdata,
 					struct beacon_data *beacon,
 					struct ieee80211_link_data *link)
@@ -5777,6 +5873,23 @@ int ieee80211_encrypt_tx_skb(struct sk_buff *skb)
 EXPORT_SYMBOL_GPL(ieee80211_encrypt_tx_skb);
 
 static void
+ieee80211_beacon_sta_prof_offs(struct beacon_data *beacon,
+			       struct ieee80211_mutable_offsets *offs,
+			       u16 csa_off_base)
+{
+	unsigned long links = beacon->sta_prof_cntdwn_links;
+	unsigned int link_id;
+	int i;
+
+	for_each_set_bit(link_id, &links, IEEE80211_MLD_MAX_NUM_LINKS)
+		for (i = 0; i < IEEE80211_MAX_CNTDWN_COUNTERS_NUM; i++)
+			if (beacon->sta_prof_cntdwn_offs[link_id][i])
+				offs->sta_prof_cntdwn_offs[link_id][i] =
+					csa_off_base +
+					beacon->sta_prof_cntdwn_offs[link_id][i];
+}
+
+static void
 ieee80211_beacon_get_finish(struct ieee80211_hw *hw,
 			    struct ieee80211_vif *vif,
 			    struct ieee80211_link_data *link,
@@ -5804,6 +5917,8 @@ ieee80211_beacon_get_finish(struct ieee80211_hw *hw,
 
 			offs->cntdwn_counter_offs[i] = csa_off_base + csa_off;
 		}
+
+		ieee80211_beacon_sta_prof_offs(beacon, offs, csa_off_base);
 	}
 
 	band = chanctx_conf->def.chan->band;
@@ -5948,10 +6063,15 @@ __ieee80211_beacon_get_ap(struct ieee80211_hw *hw,
 {
 	struct ieee80211_local *local = hw_to_local(hw);
 	struct ieee80211_sub_if_data *sdata = vif_to_sdata(vif);
+	bool stamp = !is_template &&
+		     (ieee80211_vif_is_mld(vif) || beacon->mbssid_ies);
 	struct ieee80211_if_ap *ap = &sdata->u.ap;
 	struct sk_buff *skb = NULL;
 	u16 csa_off_base = 0;
 	int mbssid_len;
+
+	if (stamp)
+		spin_lock_bh(&link->u.ap.cntdwn_lock);
 
 	if (beacon->cntdwn_counter_offsets[0]) {
 		if (!is_template)
@@ -5959,6 +6079,13 @@ __ieee80211_beacon_get_ap(struct ieee80211_hw *hw,
 
 		ieee80211_set_beacon_cntdwn(sdata, beacon, link);
 	}
+
+	if (stamp) {
+		link->u.ap.beacon_pulled = ktime_get_boottime_ns();
+		spin_unlock_bh(&link->u.ap.cntdwn_lock);
+	}
+
+	ieee80211_set_beacon_sta_prof_cntdwn(sdata, beacon, is_template);
 
 	/* headroom, head length,
 	 * tail length, maximum TIM length and multiple BSSID length
