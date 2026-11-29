@@ -59,6 +59,12 @@ int mt7996_run(struct mt7996_phy *phy)
 			dev_warn(dev->mt76.dev, "enhanced SR not set (%d)\n", ret);
 	}
 
+	if (phy->scs_req) {
+		ret = mt7996_mcu_set_smart_cs(phy, phy->scs_req - 1);
+		if (ret)
+			dev_warn(dev->mt76.dev, "SCS not set (%d)\n", ret);
+	}
+
 	set_bit(MT76_STATE_RUNNING, &phy->mt76->state);
 	mt7996_mac_set_coverage_class(phy);
 
