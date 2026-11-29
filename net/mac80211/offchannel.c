@@ -937,6 +937,9 @@ ieee80211_mgmt_tx_skb(struct ieee80211_sub_if_data *sdata,
 		rcu_read_unlock();
 	}
 
+	if (sdata->vif.type == NL80211_IFTYPE_AP)
+		ieee80211_mgmt_tx_sta_prof_cntdwn(sdata, params, data);
+
 	IEEE80211_SKB_CB(skb)->flags = flags;
 	IEEE80211_SKB_CB(skb)->control.flags |= IEEE80211_TX_CTRL_DONT_USE_RATE_MASK;
 
