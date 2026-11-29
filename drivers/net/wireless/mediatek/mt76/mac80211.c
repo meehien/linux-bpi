@@ -1067,6 +1067,7 @@ void mt76_rx(struct mt76_dev *dev, enum mt76_rxq_id q, struct sk_buff *skb)
 	struct mt76_phy *phy = mt76_dev_phy(dev, status->phy_idx);
 
 	if (!test_bit(MT76_STATE_RUNNING, &phy->state)) {
+		phy->rx_dbg_stats.data[MT_RX_DROP_STATE_ERR]++;
 		dev_kfree_skb(skb);
 		return;
 	}
@@ -1472,6 +1473,8 @@ mt76_rx_convert(struct mt76_dev *dev, struct sk_buff *skb,
 
 	*sta = wcid_to_sta(mstat.wcid);
 	*hw = mt76_phy_hw(dev, mstat.phy_idx);
+	if (static_branch_unlikely(&mt76_pkt_stats_key))
+		mt76_dev_phy(dev, mstat.phy_idx)->rx_dbg_stats.data[MT_RX_TO_MAC80211]++;
 }
 
 static u8 *
@@ -1858,6 +1861,9 @@ void mt76_rx_complete(struct mt76_dev *dev, struct sk_buff_head *frames,
 		napi_gro_receive(napi, skb);
 	}
 }
+
+DEFINE_STATIC_KEY_FALSE(mt76_pkt_stats_key);
+EXPORT_SYMBOL_GPL(mt76_pkt_stats_key);
 
 void mt76_rx_poll_complete(struct mt76_dev *dev, enum mt76_rxq_id q,
 			   struct napi_struct *napi)
