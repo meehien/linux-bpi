@@ -80,6 +80,7 @@ struct mtk_wed_flow_block_priv {
 
 static const struct mtk_wed_soc_data mt7622_data = {
 	.regmap = {
+		.wed_rev_id		= 0,
 		.tx_bm_tkid		= 0x088,
 		.wpdma_rx_ring = {
 			0x770,
@@ -93,6 +94,7 @@ static const struct mtk_wed_soc_data mt7622_data = {
 
 static const struct mtk_wed_soc_data mt7986_data = {
 	.regmap = {
+		.wed_rev_id		= 0x4,
 		.tx_bm_tkid		= 0x0c8,
 		.wpdma_rx_ring = {
 			0x770,
@@ -106,6 +108,7 @@ static const struct mtk_wed_soc_data mt7986_data = {
 
 static const struct mtk_wed_soc_data mt7988_data = {
 	.regmap = {
+		.wed_rev_id		= 0x4,
 		.tx_bm_tkid		= 0x0c8,
 		.wpdma_rx_ring = {
 			0x7d0,
@@ -2544,7 +2547,7 @@ mtk_wed_attach(struct mtk_wed_device *dev)
 		regmap_update_bits(hw->hifsys, HIFSYS_DMA_AG_MAP,
 				   BIT(hw->index), 0);
 	else
-		dev->rev_id = wed_r32(dev, MTK_WED_REV_ID);
+		dev->rev_id = wed_r32(dev, dev->hw->soc->regmap.wed_rev_id);
 
 	if (mtk_wed_get_rx_capa(dev))
 		ret = mtk_wed_wo_init(hw);
