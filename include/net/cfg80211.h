@@ -1444,6 +1444,9 @@ struct cfg80211_rnr_elems {
 	} elem[] __counted_by(cnt);
 };
 
+/* a Channel Switch Announcement and an Extended Channel Switch Announcement */
+#define CFG80211_MAX_STA_PROF_CNTDWN	2
+
 /**
  * struct cfg80211_beacon_data - beacon data
  * @link_id: the link ID for the AP MLD link sending this beacon
@@ -1486,6 +1489,11 @@ struct cfg80211_rnr_elems {
  * @crit_update_id: ID of the critical update to which the Critical Update
  *	flag in @head belongs, 0 if none is given, see
  *	%NL80211_ATTR_CRIT_UPDATE_ID
+ * @sta_prof_cntdwn_links: links of the AP MLD whose channel switch counters
+ *	@tail carries in their per-STA profiles
+ * @sta_prof_cntdwn_offs: offsets in @tail of those counters, by the link ID
+ *	of the link they count for; zero values are to be ignored, see
+ *	%NL80211_ATTR_CNTDWN_OFFS_STA_PROF
  */
 struct cfg80211_beacon_data {
 	unsigned int link_id;
@@ -1519,6 +1527,10 @@ struct cfg80211_beacon_data {
 	const struct ieee80211_uhr_operation *uhr_oper;
 
 	u32 crit_update_id;
+
+	u16 sta_prof_cntdwn_links;
+	u16 sta_prof_cntdwn_offs[IEEE80211_MLD_MAX_NUM_LINKS]
+				[CFG80211_MAX_STA_PROF_CNTDWN];
 };
 
 struct mac_address {
@@ -4064,6 +4076,11 @@ struct cfg80211_update_ft_ies_params {
  *	that the link ID isn't validated (much), it's in range but the
  *	link might not exist (or be used by the receiver STA)
  * @no_sta: set if the frame should not be transmitted using an existing STA
+ * @sta_prof_cntdwn_links: links of the AP MLD whose channel switch counters
+ *	the frame carries in their per-STA profiles
+ * @sta_prof_cntdwn_offs: offsets in @buf of those counters, by the link ID
+ *	of the link they count for; zero values are to be ignored, see
+ *	%NL80211_ATTR_CNTDWN_OFFS_STA_PROF
  */
 struct cfg80211_mgmt_tx_params {
 	struct ieee80211_channel *chan;
@@ -4077,6 +4094,9 @@ struct cfg80211_mgmt_tx_params {
 	const u16 *csa_offsets;
 	int link_id;
 	bool no_sta;
+	u16 sta_prof_cntdwn_links;
+	u16 sta_prof_cntdwn_offs[IEEE80211_MLD_MAX_NUM_LINKS]
+				[CFG80211_MAX_STA_PROF_CNTDWN];
 };
 
 /**

@@ -1144,6 +1144,8 @@ static const struct nla_policy nl80211_policy[NUM_NL80211_ATTR] = {
 	[NL80211_ATTR_AP_REMOVAL_TSF] = { .type = NLA_U64 },
 	[NL80211_ATTR_AP_REMOVAL_TBTT_BOOTTIME] = { .type = NLA_U64 },
 	[NL80211_ATTR_AP_REMOVAL_LINK_TBTT] = { .type = NLA_U64 },
+	[NL80211_ATTR_CNTDWN_OFFS_STA_PROF] =
+		NLA_POLICY_NESTED_ARRAY(nl80211_policy),
 };
 
 /* policy for the key attributes */
@@ -6752,8 +6754,69 @@ static int nl80211_calculate_ap_operation(struct nlattr *attrs[],
 	return 0;
 }
 
+static int nl80211_parse_sta_prof_cntdwn(struct cfg80211_registered_device *rdev,
+					 struct nlattr *attr, int own_link_id,
+					 size_t len, u16 *links,
+					 u16 (*cntdwn_offs)[CFG80211_MAX_STA_PROF_CNTDWN],
+					 struct netlink_ext_ack *extack)
+{
+	struct nlattr **tb __free(kfree) = NULL;
+	struct nlattr *entry;
+	int rem;
+
+	if (!wiphy_ext_feature_isset(&rdev->wiphy,
+				     NL80211_EXT_FEATURE_STA_PROF_CNTDWN))
+		return -EOPNOTSUPP;
+
+	tb = kcalloc(NL80211_ATTR_MAX + 1, sizeof(*tb), GFP_KERNEL);
+	if (!tb)
+		return -ENOMEM;
+
+	nla_for_each_nested(entry, attr, rem) {
+		const u16 *offs;
+		unsigned int i, n;
+		u8 link_id;
+		int err;
+
+		err = nla_parse_nested(tb, NL80211_ATTR_MAX, entry, NULL,
+				       extack);
+		if (err)
+			return err;
+
+		if (!tb[NL80211_ATTR_MLO_LINK_ID] ||
+		    !tb[NL80211_ATTR_CNTDWN_OFFS_BEACON]) {
+			NL_SET_BAD_ATTR(extack, entry);
+			return -EINVAL;
+		}
+
+		link_id = nla_get_u8(tb[NL80211_ATTR_MLO_LINK_ID]);
+		n = nla_len(tb[NL80211_ATTR_CNTDWN_OFFS_BEACON]) / sizeof(u16);
+		if (link_id >= IEEE80211_MLD_MAX_NUM_LINKS ||
+		    link_id == own_link_id || (*links & BIT(link_id)) || !n ||
+		    n > CFG80211_MAX_STA_PROF_CNTDWN ||
+		    nla_len(tb[NL80211_ATTR_CNTDWN_OFFS_BEACON]) % sizeof(u16)) {
+			NL_SET_BAD_ATTR(extack, entry);
+			return -EINVAL;
+		}
+
+		offs = nla_data(tb[NL80211_ATTR_CNTDWN_OFFS_BEACON]);
+		for (i = 0; i < n; i++) {
+			if (!offs[i] || offs[i] >= len) {
+				NL_SET_BAD_ATTR(extack, entry);
+				return -EINVAL;
+			}
+
+			cntdwn_offs[link_id][i] = offs[i];
+		}
+
+		*links |= BIT(link_id);
+	}
+
+	return 0;
+}
+
 static int nl80211_parse_beacon(struct cfg80211_registered_device *rdev,
-				struct nlattr *attrs[],
+				struct nlattr *attrs[], unsigned int link_id,
 				struct cfg80211_beacon_data *bcn,
 				struct ieee80211_channel *chan,
 				struct netlink_ext_ack *extack)
@@ -6763,7 +6826,7 @@ static int nl80211_parse_beacon(struct cfg80211_registered_device *rdev,
 
 	memset(bcn, 0, sizeof(*bcn));
 
-	bcn->link_id = nl80211_link_id(attrs);
+	bcn->link_id = link_id;
 
 	if (attrs[NL80211_ATTR_BEACON_HEAD]) {
 		bcn->head = nla_data(attrs[NL80211_ATTR_BEACON_HEAD]);
@@ -6851,6 +6914,16 @@ static int nl80211_parse_beacon(struct cfg80211_registered_device *rdev,
 
 		bcn->crit_update_id =
 			nla_get_u32(attrs[NL80211_ATTR_CRIT_UPDATE_ID]);
+	}
+
+	if (attrs[NL80211_ATTR_CNTDWN_OFFS_STA_PROF]) {
+		err = nl80211_parse_sta_prof_cntdwn(rdev,
+				attrs[NL80211_ATTR_CNTDWN_OFFS_STA_PROF],
+				bcn->link_id, bcn->tail_len,
+				&bcn->sta_prof_cntdwn_links,
+				bcn->sta_prof_cntdwn_offs, extack);
+		if (err)
+			return err;
 	}
 
 	if (attrs[NL80211_ATTR_MBSSID_ELEMS]) {
@@ -7405,7 +7478,7 @@ static int nl80211_start_ap(struct sk_buff *skb, struct genl_info *info)
 		goto out;
 	}
 
-	err = nl80211_parse_beacon(rdev, info->attrs, &params->beacon,
+	err = nl80211_parse_beacon(rdev, info->attrs, link_id, &params->beacon,
 				   params->chandef.chan, info->extack);
 	if (err)
 		goto out;
@@ -7586,7 +7659,7 @@ static int nl80211_set_beacon(struct sk_buff *skb, struct genl_info *info)
 	if (!params)
 		return -ENOMEM;
 
-	err = nl80211_parse_beacon(rdev, info->attrs, &params->beacon,
+	err = nl80211_parse_beacon(rdev, info->attrs, link_id, &params->beacon,
 				   wdev->links[link_id].ap.chandef.chan,
 				   info->extack);
 	if (err)
@@ -12395,7 +12468,8 @@ static int nl80211_channel_switch(struct sk_buff *skb, struct genl_info *info)
 	if (!need_new_beacon)
 		goto skip_beacons;
 
-	err = nl80211_parse_beacon(rdev, info->attrs, &params.beacon_after,
+	err = nl80211_parse_beacon(rdev, info->attrs, link_id,
+				   &params.beacon_after,
 				   params.chandef.chan, info->extack);
 	if (err)
 		goto free;
@@ -12412,7 +12486,7 @@ static int nl80211_channel_switch(struct sk_buff *skb, struct genl_info *info)
 	if (err)
 		goto free;
 
-	err = nl80211_parse_beacon(rdev, csa_attrs, &params.beacon_csa,
+	err = nl80211_parse_beacon(rdev, csa_attrs, link_id, &params.beacon_csa,
 				   wdev->links[link_id].ap.chandef.chan,
 				   info->extack);
 	if (err)
@@ -14964,6 +15038,23 @@ static int nl80211_tx_mgmt(struct sk_buff *skb, struct genl_info *info)
 					    &params.n_csa_offsets);
 	if (err)
 		return err;
+
+	if (info->attrs[NL80211_ATTR_CNTDWN_OFFS_STA_PROF]) {
+		struct nlattr *attr = info->attrs[NL80211_ATTR_CNTDWN_OFFS_STA_PROF];
+
+		err = nl80211_parse_sta_prof_cntdwn(rdev, attr, params.link_id,
+						    params.len,
+						    &params.sta_prof_cntdwn_links,
+						    params.sta_prof_cntdwn_offs,
+						    info->extack);
+		if (err)
+			return err;
+
+		if (params.sta_prof_cntdwn_links & ~wdev->valid_links) {
+			NL_SET_BAD_ATTR(info->extack, attr);
+			return -EINVAL;
+		}
+	}
 
 	if (!params.dont_wait_for_ack) {
 		msg = nlmsg_new(NLMSG_DEFAULT_SIZE, GFP_KERNEL);
@@ -19451,7 +19542,8 @@ static int nl80211_color_change(struct sk_buff *skb, struct genl_info *info)
 	if (!tb)
 		return -ENOMEM;
 
-	err = nl80211_parse_beacon(rdev, info->attrs, &params.beacon_next,
+	err = nl80211_parse_beacon(rdev, info->attrs, params.link_id,
+				   &params.beacon_next,
 				   wdev->links[params.link_id].ap.chandef.chan,
 				   info->extack);
 	if (err)
@@ -19463,7 +19555,8 @@ static int nl80211_color_change(struct sk_buff *skb, struct genl_info *info)
 	if (err)
 		goto out;
 
-	err = nl80211_parse_beacon(rdev, tb, &params.beacon_color_change,
+	err = nl80211_parse_beacon(rdev, tb, params.link_id,
+				   &params.beacon_color_change,
 				   wdev->links[params.link_id].ap.chandef.chan,
 				   info->extack);
 	if (err)
