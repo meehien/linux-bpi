@@ -689,6 +689,9 @@ struct mt7996_dev {
 		struct mt76_phy mphy;
 	};
 
+	/* BA session shown by debugfs rro_session */
+	u16 rro_dbg_sid;
+
 	struct mt7996_phy *radio_phy[MT7996_MAX_RADIOS];
 	struct wiphy_radio radios[MT7996_MAX_RADIOS];
 	struct wiphy_radio_freq_range radio_freqs[MT7996_MAX_RADIOS];
