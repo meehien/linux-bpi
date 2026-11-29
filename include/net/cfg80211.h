@@ -1448,6 +1448,26 @@ struct cfg80211_rnr_elems {
 #define CFG80211_MAX_STA_PROF_CNTDWN	2
 
 /**
+ * struct cfg80211_mbssid_crit_update - critical updates of nontransmitted
+ *	BSSIDs
+ *
+ * @cnt: Number of entries in @entry.
+ *
+ * @entry: The critical update of each nontransmitted BSSID whose profile in
+ *	the multiple BSSID elements carries the Critical Update flag, see
+ *	%NL80211_ATTR_MBSSID_CRIT_UPDATE.
+ * @entry.bssid_index: BSSID Index of the profile, not 0.
+ * @entry.id: ID of the critical update, not 0.
+ */
+struct cfg80211_mbssid_crit_update {
+	u8 cnt;
+	struct {
+		u8 bssid_index;
+		u32 id;
+	} entry[] __counted_by(cnt);
+};
+
+/**
  * struct cfg80211_beacon_data - beacon data
  * @link_id: the link ID for the AP MLD link sending this beacon
  * @head: head portion of beacon (before TIM IE)
@@ -1494,6 +1514,8 @@ struct cfg80211_rnr_elems {
  * @sta_prof_cntdwn_offs: offsets in @tail of those counters, by the link ID
  *	of the link they count for; zero values are to be ignored, see
  *	%NL80211_ATTR_CNTDWN_OFFS_STA_PROF
+ * @mbssid_crit_update: critical updates of the nontransmitted BSSIDs in
+ *	@mbssid_ies, or %NULL
  */
 struct cfg80211_beacon_data {
 	unsigned int link_id;
@@ -1531,6 +1553,8 @@ struct cfg80211_beacon_data {
 	u16 sta_prof_cntdwn_links;
 	u16 sta_prof_cntdwn_offs[IEEE80211_MLD_MAX_NUM_LINKS]
 				[CFG80211_MAX_STA_PROF_CNTDWN];
+
+	struct cfg80211_mbssid_crit_update *mbssid_crit_update;
 };
 
 struct mac_address {

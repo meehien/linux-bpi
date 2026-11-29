@@ -662,6 +662,12 @@ nl80211_mbssid_config_policy[NL80211_MBSSID_CONFIG_ATTR_MAX + 1] = {
 };
 
 static const struct nla_policy
+nl80211_mbssid_crit_update_policy[NL80211_MBSSID_CRIT_UPDATE_ATTR_MAX + 1] = {
+	[NL80211_MBSSID_CRIT_UPDATE_ATTR_INDEX] = NLA_POLICY_MIN(NLA_U8, 1),
+	[NL80211_MBSSID_CRIT_UPDATE_ATTR_ID] = NLA_POLICY_MIN(NLA_U32, 1),
+};
+
+static const struct nla_policy
 nl80211_sta_wme_policy[NL80211_STA_WME_MAX + 1] = {
 	[NL80211_STA_WME_UAPSD_QUEUES] = { .type = NLA_U8 },
 	[NL80211_STA_WME_MAX_SP] = { .type = NLA_U8 },
@@ -1146,6 +1152,8 @@ static const struct nla_policy nl80211_policy[NUM_NL80211_ATTR] = {
 	[NL80211_ATTR_AP_REMOVAL_LINK_TBTT] = { .type = NLA_U64 },
 	[NL80211_ATTR_CNTDWN_OFFS_STA_PROF] =
 		NLA_POLICY_NESTED_ARRAY(nl80211_policy),
+	[NL80211_ATTR_MBSSID_CRIT_UPDATE] =
+		NLA_POLICY_NESTED_ARRAY(nl80211_mbssid_crit_update_policy),
 };
 
 /* policy for the key attributes */
@@ -6601,6 +6609,61 @@ nl80211_parse_mbssid_elems(struct wiphy *wiphy, struct nlattr *attrs,
 	return elems;
 }
 
+static struct cfg80211_mbssid_crit_update *
+nl80211_parse_mbssid_crit_update(struct wiphy *wiphy, struct nlattr *attrs,
+				 struct netlink_ext_ack *extack)
+{
+	struct nlattr *tb[NL80211_MBSSID_CRIT_UPDATE_ATTR_MAX + 1];
+	struct cfg80211_mbssid_crit_update *crit;
+	struct nlattr *entry;
+	int rem, n = 0, i;
+
+	if (!wiphy_ext_feature_isset(wiphy,
+				     NL80211_EXT_FEATURE_MBSSID_CRIT_UPDATE))
+		return ERR_PTR(-EOPNOTSUPP);
+
+	nla_for_each_nested(entry, attrs, rem)
+		n++;
+
+	if (!n || n > 255)
+		return ERR_PTR(-EINVAL);
+
+	crit = kzalloc_flex(*crit, entry, n);
+	if (!crit)
+		return ERR_PTR(-ENOMEM);
+	crit->cnt = n;
+
+	n = 0;
+	nla_for_each_nested(entry, attrs, rem) {
+		u8 bssid_index;
+
+		if (nla_parse_nested(tb, NL80211_MBSSID_CRIT_UPDATE_ATTR_MAX,
+				     entry, nl80211_mbssid_crit_update_policy,
+				     extack) ||
+		    !tb[NL80211_MBSSID_CRIT_UPDATE_ATTR_INDEX] ||
+		    !tb[NL80211_MBSSID_CRIT_UPDATE_ATTR_ID])
+			goto inval;
+
+		bssid_index =
+			nla_get_u8(tb[NL80211_MBSSID_CRIT_UPDATE_ATTR_INDEX]);
+		for (i = 0; i < n; i++)
+			if (crit->entry[i].bssid_index == bssid_index)
+				goto inval;
+
+		crit->entry[n].bssid_index = bssid_index;
+		crit->entry[n].id =
+			nla_get_u32(tb[NL80211_MBSSID_CRIT_UPDATE_ATTR_ID]);
+		n++;
+	}
+
+	return crit;
+
+inval:
+	NL_SET_BAD_ATTR(extack, entry);
+	kfree(crit);
+	return ERR_PTR(-EINVAL);
+}
+
 static struct cfg80211_rnr_elems *
 nl80211_parse_rnr_elems(struct wiphy *wiphy, struct nlattr *attrs,
 			struct netlink_ext_ack *extack)
@@ -6953,6 +7016,20 @@ static int nl80211_parse_beacon(struct cfg80211_registered_device *rdev,
 
 			bcn->rnr_ies = rnr;
 		}
+	}
+
+	if (attrs[NL80211_ATTR_MBSSID_CRIT_UPDATE]) {
+		struct cfg80211_mbssid_crit_update *crit;
+
+		if (!bcn->mbssid_ies)
+			return -EINVAL;
+
+		crit = nl80211_parse_mbssid_crit_update(&rdev->wiphy,
+				attrs[NL80211_ATTR_MBSSID_CRIT_UPDATE], extack);
+		if (IS_ERR(crit))
+			return PTR_ERR(crit);
+
+		bcn->mbssid_crit_update = crit;
 	}
 
 	err = nl80211_calculate_ap_operation(attrs, bcn, extack);
@@ -7624,6 +7701,7 @@ static int nl80211_start_ap(struct sk_buff *skb, struct genl_info *info)
 out:
 	kfree(params->acl);
 	kfree(params->beacon.mbssid_ies);
+	kfree(params->beacon.mbssid_crit_update);
 	if (params->mbssid_config.tx_wdev &&
 	    params->mbssid_config.tx_wdev->netdev &&
 	    params->mbssid_config.tx_wdev->netdev != dev)
@@ -7713,6 +7791,7 @@ static int nl80211_set_beacon(struct sk_buff *skb, struct genl_info *info)
 
 out:
 	kfree(params->beacon.mbssid_ies);
+	kfree(params->beacon.mbssid_crit_update);
 	kfree(params->beacon.rnr_ies);
 	kfree(params);
 	return err;
@@ -12556,6 +12635,8 @@ skip_beacons:
 free:
 	kfree(params.beacon_after.mbssid_ies);
 	kfree(params.beacon_csa.mbssid_ies);
+	kfree(params.beacon_after.mbssid_crit_update);
+	kfree(params.beacon_csa.mbssid_crit_update);
 	kfree(params.beacon_after.rnr_ies);
 	kfree(params.beacon_csa.rnr_ies);
 	kfree(csa_attrs);
@@ -19620,6 +19701,8 @@ static int nl80211_color_change(struct sk_buff *skb, struct genl_info *info)
 out:
 	kfree(params.beacon_next.mbssid_ies);
 	kfree(params.beacon_color_change.mbssid_ies);
+	kfree(params.beacon_next.mbssid_crit_update);
+	kfree(params.beacon_color_change.mbssid_crit_update);
 	kfree(params.beacon_next.rnr_ies);
 	kfree(params.beacon_color_change.rnr_ies);
 	kfree(tb);
