@@ -3632,6 +3632,11 @@ void mt7996_mac_work(struct work_struct *work)
 		mt7996_mac_update_stats(phy);
 		mt7996_mac_update_ple_stats(phy->dev);
 
+		if (phy->scs_req == 2 && ++phy->scs_tick >= 2) {
+			phy->scs_tick = 0;
+			mt7996_mcu_scs_update(phy);
+		}
+
 		mt7996_mcu_get_all_sta_info(phy, UNI_ALL_STA_TXRX_RATE);
 		if (mt7996_mac_work_first_band(phy)) {
 			mt7996_mac_airtime_request(phy);
