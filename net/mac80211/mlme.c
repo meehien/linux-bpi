@@ -3148,6 +3148,14 @@ ieee80211_sta_abort_chanswitch(struct ieee80211_link_data *link)
 	drv_abort_channel_switch(link);
 }
 
+static u8 ieee80211_mgd_ap_mld_id(const struct ieee802_11_elems *elems)
+{
+	if (elems->bssid_index && elems->bssid_index_len >= 1)
+		return elems->bssid_index->bssid_index;
+
+	return ieee80211_mle_get_mld_id((const void *)elems->ml_basic);
+}
+
 struct sta_csa_rnr_iter_data {
 	struct ieee80211_link_data *link;
 	struct ieee80211_channel *chan;
@@ -3224,7 +3232,7 @@ ieee80211_sta_other_link_csa_disappeared(struct ieee80211_link_data *link,
 	if (WARN_ON(!elems->ml_basic))
 		return;
 
-	data.mld_id = ieee80211_mle_get_mld_id((const void *)elems->ml_basic);
+	data.mld_id = ieee80211_mgd_ap_mld_id(elems);
 
 	/*
 	 * So in order to do this, iterate the RNR element(s) and see
@@ -3607,7 +3615,7 @@ ieee80211_mgd_update_bss_param_ch_cnt(struct ieee80211_sub_if_data *sdata,
 	if (!elems->ml_basic)
 		return;
 
-	data.mld_id = ieee80211_mle_get_mld_id((const void *)elems->ml_basic);
+	data.mld_id = ieee80211_mgd_ap_mld_id(elems);
 
 	cfg80211_iter_rnr(elems->ie_start, elems->total_len,
 			  ieee80211_sta_bss_param_ch_cnt_iter, &data);
