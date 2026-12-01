@@ -6262,14 +6262,6 @@ static bool ieee80211_assoc_config_link(struct ieee80211_link_data *link,
 			bss_conf->epcs_support = bss_conf->eht_support &&
 				!!(elems->eht_cap->fixed.mac_cap_info[0] &
 				   IEEE80211_EHT_MAC_CAP0_EPCS_PRIO_ACCESS);
-
-			/* EPCS might be already enabled but a new added link
-			 * does not support EPCS. This should not really happen
-			 * in practice.
-			 */
-			if (sdata->u.mgd.epcs.enabled &&
-			    !bss_conf->epcs_support)
-				ieee80211_epcs_teardown(sdata);
 		} else {
 			bss_conf->eht_support = false;
 			bss_conf->epcs_support = false;
@@ -6281,6 +6273,13 @@ static bool ieee80211_assoc_config_link(struct ieee80211_link_data *link,
 		bss_conf->eht_support = false;
 		bss_conf->epcs_support = false;
 	}
+
+	/* EPCS might be already enabled but a new added link
+	 * does not support EPCS. This should not really happen
+	 * in practice.
+	 */
+	if (sdata->u.mgd.epcs.enabled && !bss_conf->epcs_support)
+		ieee80211_mgd_set_epcs(sdata, false);
 
 	if (elems->uhr_operation && elems->uhr_cap &&
 	    link->u.mgd.conn.mode >= IEEE80211_CONN_MODE_UHR) {
@@ -11788,7 +11787,8 @@ int ieee80211_mgd_set_epcs(struct ieee80211_sub_if_data *sdata, bool enable)
 	struct ieee80211_mgmt *mgmt;
 	struct sk_buff *skb;
 
-	if (!ieee80211_mgd_epcs_supp(sdata))
+	if (!ieee80211_vif_is_mld(&sdata->vif) ||
+	    (enable && !ieee80211_mgd_epcs_supp(sdata)))
 		return -EINVAL;
 
 	if (sdata->u.mgd.epcs.enabled == enable &&
@@ -11800,6 +11800,11 @@ int ieee80211_mgd_set_epcs(struct ieee80211_sub_if_data *sdata, bool enable)
 	 */
 	if (sdata->u.mgd.epcs.dialog_token && enable)
 		return -EALREADY;
+
+	if (!enable) {
+		ieee80211_epcs_teardown(sdata);
+		ieee80211_epcs_changed(sdata, false);
+	}
 
 	skb = dev_alloc_skb(local->hw.extra_tx_headroom + frame_len);
 	if (!skb)
@@ -11825,9 +11830,6 @@ int ieee80211_mgd_set_epcs(struct ieee80211_sub_if_data *sdata, bool enable)
 	} else {
 		mgmt->u.action.action_code =
 			WLAN_PROTECTED_EHT_ACTION_EPCS_ENABLE_TEARDOWN;
-
-		ieee80211_epcs_teardown(sdata);
-		ieee80211_epcs_changed(sdata, false);
 	}
 
 	ieee80211_tx_skb(sdata, skb);
