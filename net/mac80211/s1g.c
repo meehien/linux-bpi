@@ -145,6 +145,9 @@ ieee80211_s1g_tx_twt_setup_fail(struct ieee80211_sub_if_data *sdata,
 	u8 flowid = le16_get_bits(twt_agrt->req_type,
 				  IEEE80211_TWT_REQTYPE_FLOWID);
 
+	if (twt->control & IEEE80211_TWT_CONTROL_NEG_TYPE_BROADCAST)
+		return;
+
 	drv_twt_teardown_request(sdata->local, sdata, &sta->sta, flowid);
 
 	ieee80211_s1g_send_twt_teardown(sdata, mgmt->da, sdata->vif.addr,
