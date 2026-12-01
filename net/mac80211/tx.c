@@ -6090,6 +6090,37 @@ ieee80211_mbssid_profile_crit_update_keep(const struct ieee80211_beacon_mbssid_d
 	return true;
 }
 
+static void ieee80211_adv_ttlm_duration_write(u32 duration, u8 *data,
+					      size_t len)
+{
+	const struct element *elem;
+
+	if (!(duration & IEEE80211_ADV_TTLM_DURATION_SET))
+		return;
+
+	for_each_element_extid(elem, WLAN_EID_EXT_TID_TO_LINK_MAPPING,
+			       data, len) {
+		u8 *pos = (u8 *)elem->data + 2;
+		u8 control;
+
+		if (elem->datalen < 2)
+			continue;
+
+		control = elem->data[1];
+		if ((control & IEEE80211_TTLM_CONTROL_SWITCH_TIME_PRESENT) ||
+		    !(control & IEEE80211_TTLM_CONTROL_EXPECTED_DUR_PRESENT))
+			continue;
+
+		if (!(control & IEEE80211_TTLM_CONTROL_DEF_LINK_MAP))
+			pos++;
+
+		if (pos + 3 > elem->data + elem->datalen)
+			continue;
+
+		put_unaligned_le24(duration, pos);
+	}
+}
+
 static bool
 ieee80211_beacon_mbssid_profile(struct ieee80211_mbssid_profile *profile,
 				void *_data)
@@ -6110,6 +6141,10 @@ ieee80211_beacon_mbssid_profile(struct ieee80211_mbssid_profile *profile,
 	     WLAN_CAPABILITY_CRITICAL_UPDATE) &&
 	    ieee80211_mbssid_profile_crit_update_keep(data, nlink, profile))
 		data->flag = true;
+
+	if (nlink)
+		ieee80211_adv_ttlm_duration_write(READ_ONCE(nlink->u.ap.adv_ttlm_duration),
+						  profile->data, profile->datalen);
 
 	return false;
 }
@@ -6147,9 +6182,6 @@ ieee80211_beacon_mbssid_update(struct ieee80211_link_data *link,
 	};
 	struct ieee80211_mgmt *mgmt = (void *)skb->data;
 
-	if (is_template && !data.mld)
-		return;
-
 	if (!is_template)
 		ieee80211_mbssid_dtim_count(link);
 
@@ -6166,34 +6198,11 @@ static void ieee80211_beacon_adv_ttlm(struct ieee80211_link_data *link,
 				      struct sk_buff *skb)
 {
 	size_t hdr_len = offsetof(struct ieee80211_mgmt, u.beacon.variable);
-	u32 duration = READ_ONCE(link->u.ap.adv_ttlm_duration);
 	struct ieee80211_mgmt *mgmt = (void *)skb->data;
-	const struct element *elem;
 
-	if (!(duration & IEEE80211_ADV_TTLM_DURATION_SET))
-		return;
-
-	for_each_element_extid(elem, WLAN_EID_EXT_TID_TO_LINK_MAPPING,
-			       mgmt->u.beacon.variable, skb->len - hdr_len) {
-		u8 *pos = (u8 *)elem->data + 2;
-		u8 control;
-
-		if (elem->datalen < 2)
-			continue;
-
-		control = elem->data[1];
-		if ((control & IEEE80211_TTLM_CONTROL_SWITCH_TIME_PRESENT) ||
-		    !(control & IEEE80211_TTLM_CONTROL_EXPECTED_DUR_PRESENT))
-			continue;
-
-		if (!(control & IEEE80211_TTLM_CONTROL_DEF_LINK_MAP))
-			pos++;
-
-		if (pos + 3 > elem->data + elem->datalen)
-			continue;
-
-		put_unaligned_le24(duration, pos);
-	}
+	ieee80211_adv_ttlm_duration_write(READ_ONCE(link->u.ap.adv_ttlm_duration),
+					  mgmt->u.beacon.variable,
+					  skb->len - hdr_len);
 }
 
 static void ieee80211_beacon_btwt(struct ieee80211_link_data *link,

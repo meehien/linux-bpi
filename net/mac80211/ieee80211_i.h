@@ -1172,6 +1172,8 @@ ieee80211_mbssid_crit_update_get(const struct beacon_data *beacon,
 }
 
 struct ieee80211_mbssid_profile {
+	u8 *data;
+	u8 datalen;
 	u8 *capab;
 	struct ieee80211_bssid_index *index;
 	u8 index_len;

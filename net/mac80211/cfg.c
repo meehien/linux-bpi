@@ -1997,6 +1997,13 @@ static int ieee80211_start_ap(struct wiphy *wiphy, struct net_device *dev,
 	if (old)
 		return -EALREADY;
 
+	if (params->mbssid_config.tx_wdev &&
+	    params->mbssid_config.tx_wdev != &sdata->wdev &&
+	    atomic64_read(&sdata->wdev.u.ap.adv_ttlm_cookie) &&
+	    !wiphy_ext_feature_isset(wiphy,
+				     NL80211_EXT_FEATURE_MBSSID_ADV_TTLM))
+		return -EBUSY;
+
 	err = ieee80211_ap_removal_check(link, &params->beacon, true, &removal);
 	if (err)
 		return err;
@@ -6154,6 +6161,9 @@ ieee80211_mbssid_profile_parse(const struct element *sub,
 	if (sub->id != 0)
 		return false;
 
+	profile->data = (u8 *)sub->data;
+	profile->datalen = sub->datalen;
+
 	for_each_element(elem, sub->data, sub->datalen) {
 		if (elem->id == WLAN_EID_NON_TX_BSSID_CAP &&
 		    elem->datalen >= 2 && !profile->capab)
@@ -6539,10 +6549,18 @@ ieee80211_adv_ttlm_request(struct wiphy *wiphy, struct net_device *dev,
 			   struct cfg80211_adv_ttlm_params *params)
 {
 	struct ieee80211_sub_if_data *sdata = IEEE80211_DEV_TO_SUB_IF(dev);
+	struct ieee80211_link_data *link;
 
 	if (sdata->vif.type != NL80211_IFTYPE_AP ||
 	    !ieee80211_vif_is_mld(&sdata->vif))
 		return -EOPNOTSUPP;
+
+	if (!wiphy_ext_feature_isset(wiphy,
+				     NL80211_EXT_FEATURE_MBSSID_ADV_TTLM)) {
+		for_each_link_data(sdata, link)
+			if (link->conf->nontransmitted)
+				return -EOPNOTSUPP;
+	}
 
 	return drv_adv_ttlm_request(sdata->local, sdata, params);
 }

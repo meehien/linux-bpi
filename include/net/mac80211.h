@@ -4866,8 +4866,11 @@ struct ieee80211_flow_stats {
  *	device lost, for example in a hardware restart, which cfg80211 does
  *	not see. When the interface goes down or changes its type, cfg80211
  *	ends the mapping itself and ignores a later report of it. cfg80211
- *	calls this only while no mapping is requested or established. This
- *	callback can sleep.
+ *	calls this only while no mapping is requested or established. Where an
+ *	affiliated AP of the AP MLD is a nontransmitted BSSID, mac80211 calls
+ *	it, and starts such an affiliated AP while a mapping is requested or
+ *	established, only if the driver declares
+ *	%NL80211_EXT_FEATURE_MBSSID_ADV_TTLM. This callback can sleep.
  * @set_sta_ttlm: for an AP MLD, apply the TID-to-link mapping negotiated with
  *	the given non-AP MLD: send the frames of each TID only on the links
  *	@ttlm gives for it. Without @ttlm->valid, the default mapping applies
@@ -6294,7 +6297,10 @@ void ieee80211_adv_ttlm_notify(struct ieee80211_vif *vif,
  * writes @duration into the Expected Duration field of each TID-To-Link
  * Mapping element without the Mapping Switch Time field. mac80211 writes it
  * before it protects the Beacon frame, so a driver that gets its Beacon
- * frames from mac80211 uses this instead of a change to the frame.
+ * frames from mac80211 uses this instead of a change to the frame. For a
+ * nontransmitted BSSID, @vif and @link_id name its link, and mac80211
+ * writes the field in its profile in the Beacon frames of the transmitted
+ * BSSID.
  *
  * This function can be called from any context.
  */
