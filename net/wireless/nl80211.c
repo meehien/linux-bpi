@@ -24690,7 +24690,9 @@ void cfg80211_epcs_changed(struct net_device *netdev, bool enabled)
 		return;
 	}
 
-	if (enabled && nla_put_flag(msg, NL80211_ATTR_EPCS))
+	if (nla_put_u32(msg, NL80211_ATTR_WIPHY, rdev->wiphy_idx) ||
+	    nla_put_u32(msg, NL80211_ATTR_IFINDEX, netdev->ifindex) ||
+	    (enabled && nla_put_flag(msg, NL80211_ATTR_EPCS)))
 		goto nla_put_failure;
 
 	genlmsg_end(msg, hdr);
