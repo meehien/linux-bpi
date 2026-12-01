@@ -3726,10 +3726,13 @@ ieee80211_process_rx_twt_action(struct ieee80211_rx_data *rx)
 	if (!rx->local->ops->add_twt_setup)
 		return false;
 
-	if (!sdata->vif.bss_conf.twt_responder)
+	if (!rx->link->conf->twt_responder)
 		return false;
 
 	if (!rx->sta)
+		return false;
+
+	if (!ieee80211_is_our_addr(sdata, mgmt->da, NULL))
 		return false;
 
 	switch (mgmt->u.action.action_code) {
