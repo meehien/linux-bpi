@@ -2957,6 +2957,25 @@ struct ieee80211_txq_params {
 };
 
 /**
+ * struct cfg80211_sta_epcs_params - EPCS priority access of a station
+ *
+ * Used with %NL80211_CMD_EPCS_CFG on an AP MLD interface.
+ *
+ * @mac: MLD address of the non-AP MLD
+ * @enable: EPCS priority access is in the enabled state
+ * @edca_links: links with an EDCA parameter set in @edca
+ * @edca: EDCA parameter set of each link in @edca_links, indexed by link
+ *	ID and &enum nl80211_ac
+ */
+struct cfg80211_sta_epcs_params {
+	const u8 *mac;
+	bool enable;
+	u16 edca_links;
+	struct ieee80211_txq_params edca[IEEE80211_MLD_MAX_NUM_LINKS]
+					[NL80211_NUM_ACS];
+};
+
+/**
  * DOC: Scanning and BSS list handling
  *
  * The scanning process itself is fairly simple, but cfg80211 offers quite
@@ -5687,6 +5706,9 @@ struct mgmt_frame_regs {
  *	request. The driver ignores the cookie of a mapping that ended already.
  *	(invoked with the wiphy mutex held)
  * @set_epcs: Enable/Disable EPCS for station mode.
+ * @set_sta_epcs: for an AP MLD, set the EPCS priority access state of an
+ *	associated non-AP MLD, see %NL80211_CMD_EPCS_CFG.
+ *	(invoked with the wiphy mutex held)
  * @get_radio_mask: get bitmask of radios in use.
  *	(invoked with the wiphy mutex held)
  * @assoc_ml_reconf: Request a non-AP MLO connection to perform ML
@@ -6091,6 +6113,8 @@ struct cfg80211_ops {
 				   struct cfg80211_ml_reconf_req *req);
 	int	(*set_epcs)(struct wiphy *wiphy, struct net_device *dev,
 			    bool val);
+	int	(*set_sta_epcs)(struct wiphy *wiphy, struct net_device *dev,
+				struct cfg80211_sta_epcs_params *params);
 	int	(*start_pd)(struct wiphy *wiphy, struct wireless_dev *wdev);
 	void	(*stop_pd)(struct wiphy *wiphy, struct wireless_dev *wdev);
 };

@@ -1715,4 +1715,20 @@ rdev_set_epcs(struct cfg80211_registered_device *rdev,
 	return ret;
 }
 
+static inline int
+rdev_set_sta_epcs(struct cfg80211_registered_device *rdev,
+		  struct net_device *dev,
+		  struct cfg80211_sta_epcs_params *params)
+{
+	struct wiphy *wiphy = &rdev->wiphy;
+	int ret = -EOPNOTSUPP;
+
+	trace_rdev_set_sta_epcs(wiphy, dev, params);
+	if (rdev->ops->set_sta_epcs)
+		ret = rdev->ops->set_sta_epcs(wiphy, dev, params);
+	trace_rdev_return_int(wiphy, ret);
+
+	return ret;
+}
+
 #endif /* __CFG80211_RDEV_OPS */

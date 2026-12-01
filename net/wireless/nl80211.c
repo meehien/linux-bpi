@@ -20158,6 +20158,106 @@ out:
 	return err;
 }
 
+static int nl80211_parse_sta_epcs_link(struct wireless_dev *wdev,
+				       struct nlattr **tb,
+				       struct cfg80211_sta_epcs_params *params,
+				       struct netlink_ext_ack *extack)
+{
+	struct nlattr *qtb[NL80211_TXQ_ATTR_MAX + 1];
+	struct ieee80211_txq_params txq;
+	struct nlattr *nl_txq;
+	unsigned int acs = 0;
+	int rem, err;
+	u8 link_id;
+
+	if (!tb[NL80211_ATTR_MLO_LINK_ID] ||
+	    !tb[NL80211_ATTR_WIPHY_TXQ_PARAMS])
+		return -EINVAL;
+
+	link_id = nla_get_u8(tb[NL80211_ATTR_MLO_LINK_ID]);
+	if (!(wdev->valid_links & BIT(link_id)))
+		return -ENOLINK;
+
+	if (params->edca_links & BIT(link_id))
+		return -EINVAL;
+
+	nla_for_each_nested(nl_txq, tb[NL80211_ATTR_WIPHY_TXQ_PARAMS], rem) {
+		err = nla_parse_nested_deprecated(qtb, NL80211_TXQ_ATTR_MAX,
+						  nl_txq, txq_params_policy,
+						  extack);
+		if (err)
+			return err;
+
+		err = parse_txq_params(qtb, &txq);
+		if (err)
+			return err;
+
+		if (acs & BIT(txq.ac))
+			return -EINVAL;
+
+		acs |= BIT(txq.ac);
+		txq.link_id = link_id;
+		params->edca[link_id][txq.ac] = txq;
+	}
+
+	if (acs != GENMASK(NL80211_NUM_ACS - 1, 0))
+		return -EINVAL;
+
+	params->edca_links |= BIT(link_id);
+
+	return 0;
+}
+
+static int nl80211_set_sta_epcs(struct cfg80211_registered_device *rdev,
+				struct net_device *dev, struct genl_info *info)
+{
+	struct cfg80211_sta_epcs_params *params __free(kfree) = NULL;
+	struct wireless_dev *wdev = dev->ieee80211_ptr;
+	struct nlattr **tb __free(kfree) = NULL;
+	struct nlattr *link;
+	int rem, err;
+
+	if (!wiphy_ext_feature_isset(&rdev->wiphy,
+				     NL80211_EXT_FEATURE_AP_EPCS))
+		return -EOPNOTSUPP;
+
+	if (!wdev->valid_links || !info->attrs[NL80211_ATTR_MAC])
+		return -EINVAL;
+
+	params = kzalloc_obj(*params);
+	if (!params)
+		return -ENOMEM;
+
+	params->mac = nla_data(info->attrs[NL80211_ATTR_MAC]);
+	params->enable = nla_get_flag(info->attrs[NL80211_ATTR_EPCS]);
+
+	if (!info->attrs[NL80211_ATTR_MLO_LINKS])
+		return rdev_set_sta_epcs(rdev, dev, params);
+
+	if (!params->enable)
+		return -EINVAL;
+
+	tb = kcalloc(NL80211_ATTR_MAX + 1, sizeof(*tb), GFP_KERNEL);
+	if (!tb)
+		return -ENOMEM;
+
+	nla_for_each_nested(link, info->attrs[NL80211_ATTR_MLO_LINKS], rem) {
+		err = nla_parse_nested(tb, NL80211_ATTR_MAX, link, NULL,
+				       info->extack);
+		if (err)
+			return err;
+
+		err = nl80211_parse_sta_epcs_link(wdev, tb, params,
+						  info->extack);
+		if (err) {
+			NL_SET_BAD_ATTR(info->extack, link);
+			return err;
+		}
+	}
+
+	return rdev_set_sta_epcs(rdev, dev, params);
+}
+
 static int
 nl80211_epcs_cfg(struct sk_buff *skb, struct genl_info *info)
 {
@@ -20165,6 +20265,9 @@ nl80211_epcs_cfg(struct sk_buff *skb, struct genl_info *info)
 	struct net_device *dev = info->user_ptr[1];
 	struct wireless_dev *wdev = dev->ieee80211_ptr;
 	bool val;
+
+	if (wdev->iftype == NL80211_IFTYPE_AP)
+		return nl80211_set_sta_epcs(rdev, dev, info);
 
 	if (wdev->iftype != NL80211_IFTYPE_STATION &&
 	    wdev->iftype != NL80211_IFTYPE_P2P_CLIENT)
