@@ -681,6 +681,9 @@ struct ieee80211_if_managed {
 	struct {
 		bool enabled;
 		u8 dialog_token;
+		/* the last Enable Request of the AP MLD, set in RX */
+		spinlock_t req_lock;
+		struct ieee80211_epcs_req *req;
 	} epcs;
 
 	struct {
@@ -3139,6 +3142,12 @@ void ieee80211_check_wbrf_support(struct ieee80211_local *local);
 void ieee80211_add_wbrf(struct ieee80211_local *local, struct cfg80211_chan_def *chandef);
 void ieee80211_remove_wbrf(struct ieee80211_local *local, struct cfg80211_chan_def *chandef);
 int ieee80211_mgd_set_epcs(struct ieee80211_sub_if_data *sdata, bool enable);
+void ieee80211_mgd_epcs_req_rx(struct ieee80211_sub_if_data *sdata,
+			       const struct ieee80211_mgmt *mgmt, size_t len);
+void ieee80211_mgd_epcs_req_drop(struct ieee80211_sub_if_data *sdata,
+				 u8 dialog_token);
+int ieee80211_mgd_epcs_ena_resp(struct ieee80211_sub_if_data *sdata,
+				u8 dialog_token, u16 status_code);
 
 int ieee80211_mgd_assoc_ml_reconf(struct ieee80211_sub_if_data *sdata,
 				  struct cfg80211_ml_reconf_req *req);

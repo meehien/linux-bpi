@@ -6592,6 +6592,15 @@ ieee80211_set_epcs(struct wiphy *wiphy, struct net_device *dev, bool enable)
 }
 
 static int
+ieee80211_epcs_ena_resp(struct wiphy *wiphy, struct net_device *dev,
+			u8 dialog_token, u16 status_code)
+{
+	struct ieee80211_sub_if_data *sdata = IEEE80211_DEV_TO_SUB_IF(dev);
+
+	return ieee80211_mgd_epcs_ena_resp(sdata, dialog_token, status_code);
+}
+
+static int
 ieee80211_set_sta_epcs(struct wiphy *wiphy, struct net_device *dev,
 		       struct cfg80211_sta_epcs_params *params)
 {
@@ -6761,6 +6770,7 @@ const struct cfg80211_ops mac80211_config_ops = {
 	.assoc_ml_reconf = ieee80211_assoc_ml_reconf,
 	.set_epcs = ieee80211_set_epcs,
 	.set_sta_epcs = ieee80211_set_sta_epcs,
+	.epcs_ena_resp = ieee80211_epcs_ena_resp,
 	.nan_set_local_sched = ieee80211_set_local_nan_sched,
 	.nan_set_peer_sched = ieee80211_set_peer_nan_sched,
 };

@@ -20258,6 +20258,22 @@ static int nl80211_set_sta_epcs(struct cfg80211_registered_device *rdev,
 	return rdev_set_sta_epcs(rdev, dev, params);
 }
 
+static int nl80211_epcs_ena_resp(struct cfg80211_registered_device *rdev,
+				 struct net_device *dev, struct genl_info *info)
+{
+	if (!wiphy_ext_feature_isset(&rdev->wiphy,
+				     NL80211_EXT_FEATURE_EPCS_STA_RESP))
+		return -EOPNOTSUPP;
+
+	if (!info->attrs[NL80211_ATTR_STATUS_CODE] ||
+	    info->attrs[NL80211_ATTR_EPCS])
+		return -EINVAL;
+
+	return rdev_epcs_ena_resp(rdev, dev,
+				  nla_get_u8(info->attrs[NL80211_ATTR_TDLS_DIALOG_TOKEN]),
+				  nla_get_u16(info->attrs[NL80211_ATTR_STATUS_CODE]));
+}
+
 static int
 nl80211_epcs_cfg(struct sk_buff *skb, struct genl_info *info)
 {
@@ -20275,6 +20291,9 @@ nl80211_epcs_cfg(struct sk_buff *skb, struct genl_info *info)
 
 	if (!wdev->connected)
 		return -ENOLINK;
+
+	if (info->attrs[NL80211_ATTR_TDLS_DIALOG_TOKEN])
+		return nl80211_epcs_ena_resp(rdev, dev, info);
 
 	val = nla_get_flag(info->attrs[NL80211_ATTR_EPCS]);
 

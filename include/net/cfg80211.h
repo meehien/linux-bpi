@@ -5709,6 +5709,10 @@ struct mgmt_frame_regs {
  * @set_sta_epcs: for an AP MLD, set the EPCS priority access state of an
  *	associated non-AP MLD, see %NL80211_CMD_EPCS_CFG.
  *	(invoked with the wiphy mutex held)
+ * @epcs_ena_resp: for a station, answer the EPCS Priority Access Enable
+ *	Request of the AP MLD with the given Dialog Token and status code, see
+ *	%NL80211_CMD_EPCS_CFG.
+ *	(invoked with the wiphy mutex held)
  * @get_radio_mask: get bitmask of radios in use.
  *	(invoked with the wiphy mutex held)
  * @assoc_ml_reconf: Request a non-AP MLO connection to perform ML
@@ -6115,6 +6119,8 @@ struct cfg80211_ops {
 			    bool val);
 	int	(*set_sta_epcs)(struct wiphy *wiphy, struct net_device *dev,
 				struct cfg80211_sta_epcs_params *params);
+	int	(*epcs_ena_resp)(struct wiphy *wiphy, struct net_device *dev,
+				 u8 dialog_token, u16 status_code);
 	int	(*start_pd)(struct wiphy *wiphy, struct wireless_dev *wdev);
 	void	(*stop_pd)(struct wiphy *wiphy, struct wireless_dev *wdev);
 };

@@ -4574,6 +4574,78 @@ static u8 ieee80211_mgd_next_dialog_token(struct ieee80211_sub_if_data *sdata)
 	return sdata->u.mgd.dialog_token_alloc;
 }
 
+struct ieee80211_epcs_req {
+	u8 dialog_token;
+	size_t len;
+	u8 elems[] __counted_by(len);
+};
+
+static struct ieee80211_epcs_req *
+ieee80211_epcs_req_swap(struct ieee80211_sub_if_data *sdata,
+			struct ieee80211_epcs_req *req)
+{
+	struct ieee80211_epcs_req *old;
+
+	spin_lock_bh(&sdata->u.mgd.epcs.req_lock);
+	old = sdata->u.mgd.epcs.req;
+	sdata->u.mgd.epcs.req = req;
+	spin_unlock_bh(&sdata->u.mgd.epcs.req_lock);
+
+	return old;
+}
+
+static struct ieee80211_epcs_req *
+ieee80211_epcs_req_take(struct ieee80211_sub_if_data *sdata, u8 dialog_token)
+{
+	struct ieee80211_epcs_req *req;
+
+	spin_lock_bh(&sdata->u.mgd.epcs.req_lock);
+	req = sdata->u.mgd.epcs.req;
+	if (req && req->dialog_token == dialog_token)
+		sdata->u.mgd.epcs.req = NULL;
+	else
+		req = NULL;
+	spin_unlock_bh(&sdata->u.mgd.epcs.req_lock);
+
+	return req;
+}
+
+static void ieee80211_epcs_req_restore(struct ieee80211_sub_if_data *sdata,
+				       struct ieee80211_epcs_req *req)
+{
+	spin_lock_bh(&sdata->u.mgd.epcs.req_lock);
+	if (!sdata->u.mgd.epcs.req)
+		swap(sdata->u.mgd.epcs.req, req);
+	spin_unlock_bh(&sdata->u.mgd.epcs.req_lock);
+
+	kfree(req);
+}
+
+void ieee80211_mgd_epcs_req_rx(struct ieee80211_sub_if_data *sdata,
+			       const struct ieee80211_mgmt *mgmt, size_t len)
+{
+	const u8 *pos = mgmt->u.action.epcs.variable;
+	size_t elems_len = len - IEEE80211_MIN_ACTION_SIZE(epcs) - 1;
+	struct ieee80211_epcs_req *req = NULL;
+
+	if (pos[0]) {
+		req = kmalloc(struct_size(req, elems, elems_len), GFP_ATOMIC);
+		if (req) {
+			req->dialog_token = pos[0];
+			req->len = elems_len;
+			memcpy(req->elems, pos + 1, elems_len);
+		}
+	}
+
+	kfree(ieee80211_epcs_req_swap(sdata, req));
+}
+
+void ieee80211_mgd_epcs_req_drop(struct ieee80211_sub_if_data *sdata,
+				 u8 dialog_token)
+{
+	kfree(ieee80211_epcs_req_take(sdata, dialog_token));
+}
+
 static void ieee80211_set_disassoc(struct ieee80211_sub_if_data *sdata,
 				   u16 stype, u16 reason, bool tx,
 				   u8 *frame_buf)
@@ -4828,6 +4900,7 @@ static void ieee80211_set_disassoc(struct ieee80211_sub_if_data *sdata,
 
 	ifmgd->epcs.enabled = false;
 	ifmgd->epcs.dialog_token = 0;
+	kfree(ieee80211_epcs_req_swap(sdata, NULL));
 
 	memset(ifmgd->userspace_selectors, 0,
 	       sizeof(ifmgd->userspace_selectors));
@@ -9700,6 +9773,7 @@ void ieee80211_sta_setup_sdata(struct ieee80211_sub_if_data *sdata)
 	ifmgd->powersave = sdata->wdev.ps;
 	ifmgd->uapsd_queues = sdata->local->hw.uapsd_queues;
 	ifmgd->uapsd_max_sp_len = sdata->local->hw.uapsd_max_sp_len;
+	spin_lock_init(&ifmgd->epcs.req_lock);
 	/* Setup TDLS data */
 	spin_lock_init(&ifmgd->teardown_lock);
 	ifmgd->teardown_skb = NULL;
@@ -11026,6 +11100,7 @@ void ieee80211_mgd_stop(struct ieee80211_sub_if_data *sdata)
 	ifmgd->assoc_req_ies = NULL;
 	ifmgd->assoc_req_ies_len = 0;
 	spin_unlock_bh(&ifmgd->teardown_lock);
+	kfree(ieee80211_epcs_req_swap(sdata, NULL));
 	timer_delete_sync(&ifmgd->timer);
 }
 
@@ -11800,10 +11875,35 @@ static bool ieee80211_mgd_epcs_supp(struct ieee80211_sub_if_data *sdata)
 	return true;
 }
 
+static struct sk_buff *
+ieee80211_epcs_alloc_frame(struct ieee80211_sub_if_data *sdata, u8 action,
+			   size_t body_len)
+{
+	int frame_len = IEEE80211_MIN_ACTION_SIZE(epcs) + body_len;
+	struct ieee80211_local *local = sdata->local;
+	struct ieee80211_mgmt *mgmt;
+	struct sk_buff *skb;
+
+	skb = dev_alloc_skb(local->hw.extra_tx_headroom + frame_len);
+	if (!skb)
+		return NULL;
+
+	skb_reserve(skb, local->hw.extra_tx_headroom);
+	mgmt = skb_put_zero(skb, frame_len);
+	mgmt->frame_control = cpu_to_le16(IEEE80211_FTYPE_MGMT |
+					  IEEE80211_STYPE_ACTION);
+	memcpy(mgmt->da, sdata->vif.cfg.ap_addr, ETH_ALEN);
+	memcpy(mgmt->sa, sdata->vif.addr, ETH_ALEN);
+	memcpy(mgmt->bssid, sdata->vif.cfg.ap_addr, ETH_ALEN);
+
+	mgmt->u.action.category = WLAN_CATEGORY_PROTECTED_EHT;
+	mgmt->u.action.action_code = action;
+
+	return skb;
+}
+
 int ieee80211_mgd_set_epcs(struct ieee80211_sub_if_data *sdata, bool enable)
 {
-	int frame_len = IEEE80211_MIN_ACTION_SIZE(epcs) + (enable ? 1 : 0);
-	struct ieee80211_local *local = sdata->local;
 	struct ieee80211_mgmt *mgmt;
 	struct sk_buff *skb;
 
@@ -11826,30 +11926,20 @@ int ieee80211_mgd_set_epcs(struct ieee80211_sub_if_data *sdata, bool enable)
 		ieee80211_epcs_changed(sdata, false);
 	}
 
-	skb = dev_alloc_skb(local->hw.extra_tx_headroom + frame_len);
+	skb = ieee80211_epcs_alloc_frame(sdata,
+					 enable ?
+					 WLAN_PROTECTED_EHT_ACTION_EPCS_ENABLE_REQ :
+					 WLAN_PROTECTED_EHT_ACTION_EPCS_ENABLE_TEARDOWN,
+					 enable ? 1 : 0);
 	if (!skb)
 		return -ENOBUFS;
 
-	skb_reserve(skb, local->hw.extra_tx_headroom);
-	mgmt = skb_put_zero(skb, frame_len);
-	mgmt->frame_control = cpu_to_le16(IEEE80211_FTYPE_MGMT |
-					  IEEE80211_STYPE_ACTION);
-	memcpy(mgmt->da, sdata->vif.cfg.ap_addr, ETH_ALEN);
-	memcpy(mgmt->sa, sdata->vif.addr, ETH_ALEN);
-	memcpy(mgmt->bssid, sdata->vif.cfg.ap_addr, ETH_ALEN);
-
-	mgmt->u.action.category = WLAN_CATEGORY_PROTECTED_EHT;
+	mgmt = (void *)skb->data;
 	if (enable) {
 		u8 *pos = mgmt->u.action.epcs.variable;
 
-		mgmt->u.action.action_code =
-			WLAN_PROTECTED_EHT_ACTION_EPCS_ENABLE_REQ;
-
 		*pos = ieee80211_mgd_next_dialog_token(sdata);
 		sdata->u.mgd.epcs.dialog_token = *pos;
-	} else {
-		mgmt->u.action.action_code =
-			WLAN_PROTECTED_EHT_ACTION_EPCS_ENABLE_TEARDOWN;
 	}
 
 	ieee80211_tx_skb(sdata, skb);
@@ -12075,6 +12165,62 @@ static void ieee80211_process_epcs_teardown(struct ieee80211_sub_if_data *sdata,
 
 	ieee80211_epcs_teardown(sdata);
 	ieee80211_epcs_changed(sdata, false);
+}
+
+int ieee80211_mgd_epcs_ena_resp(struct ieee80211_sub_if_data *sdata,
+				u8 dialog_token, u16 status_code)
+{
+	struct ieee802_11_elems *elems __free(kfree) = NULL;
+	struct ieee80211_epcs_req *req __free(kfree) = NULL;
+	struct ieee80211_mgmt *mgmt;
+	struct sk_buff *skb;
+	u8 *pos;
+
+	lockdep_assert_wiphy(sdata->local->hw.wiphy);
+
+	if (sdata->u.mgd.epcs.dialog_token)
+		return -EBUSY;
+
+	if (status_code == WLAN_STATUS_SUCCESS &&
+	    !ieee80211_mgd_epcs_supp(sdata))
+		return -EINVAL;
+
+	req = ieee80211_epcs_req_take(sdata, dialog_token);
+	if (!req)
+		return -ENOENT;
+
+	if (status_code == WLAN_STATUS_SUCCESS) {
+		elems = ieee802_11_parse_elems(req->elems, req->len,
+					       IEEE80211_FTYPE_MGMT |
+					       IEEE80211_STYPE_ACTION,
+					       NULL);
+		if (!elems) {
+			ieee80211_epcs_req_restore(sdata, no_free_ptr(req));
+			return -ENOMEM;
+		}
+	}
+
+	skb = ieee80211_epcs_alloc_frame(sdata,
+					 WLAN_PROTECTED_EHT_ACTION_EPCS_ENABLE_RESP,
+					 IEEE80211_EPCS_ENA_RESP_BODY_LEN);
+	if (!skb) {
+		ieee80211_epcs_req_restore(sdata, no_free_ptr(req));
+		return -ENOBUFS;
+	}
+
+	mgmt = (void *)skb->data;
+	pos = mgmt->u.action.epcs.variable;
+	pos[0] = dialog_token;
+	put_unaligned_le16(status_code, pos + 1);
+	ieee80211_tx_skb(sdata, skb);
+
+	if (status_code != WLAN_STATUS_SUCCESS)
+		return 0;
+
+	ieee80211_ml_epcs(sdata, elems);
+	ieee80211_epcs_changed(sdata, true);
+
+	return 0;
 }
 
 void ieee80211_sta_rx_queued_frame(struct ieee80211_sub_if_data *sdata,

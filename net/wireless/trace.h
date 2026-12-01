@@ -3358,6 +3358,27 @@ TRACE_EVENT(rdev_set_sta_epcs,
 		  __entry->edca_links)
 );
 
+TRACE_EVENT(rdev_epcs_ena_resp,
+	TP_PROTO(struct wiphy *wiphy, struct net_device *netdev,
+		 u8 dialog_token, u16 status_code),
+	TP_ARGS(wiphy, netdev, dialog_token, status_code),
+	TP_STRUCT__entry(
+		WIPHY_ENTRY
+		NETDEV_ENTRY
+		__field(u8, dialog_token)
+		__field(u16, status_code)
+	),
+	TP_fast_assign(
+		WIPHY_ASSIGN;
+		NETDEV_ASSIGN;
+		__entry->dialog_token = dialog_token;
+		__entry->status_code = status_code;
+	),
+	TP_printk(WIPHY_PR_FMT ", " NETDEV_PR_FMT ", dialog token: %u, status: %u",
+		  WIPHY_PR_ARG, NETDEV_PR_ARG, __entry->dialog_token,
+		  __entry->status_code)
+);
+
 /*************************************************************
  *	     cfg80211 exported functions traces		     *
  *************************************************************/

@@ -4080,6 +4080,14 @@ ieee80211_rx_h_action(struct ieee80211_rx_data *rx)
 			if (len < IEEE80211_MIN_ACTION_SIZE(ml_reconf_resp) + 3)
 				goto invalid;
 			goto queue;
+		case WLAN_PROTECTED_EHT_ACTION_EPCS_ENABLE_REQ:
+			if (sdata->vif.type != NL80211_IFTYPE_STATION)
+				break;
+
+			if (len < IEEE80211_MIN_ACTION_SIZE(epcs) + 1)
+				goto invalid;
+			ieee80211_mgd_epcs_req_rx(sdata, mgmt, len);
+			break;
 		case WLAN_PROTECTED_EHT_ACTION_EPCS_ENABLE_RESP:
 			if (sdata->vif.type != NL80211_IFTYPE_STATION)
 				break;
@@ -4252,6 +4260,14 @@ ieee80211_rx_h_action_return(struct ieee80211_rx_data *rx)
 	    (sdata->vif.type == NL80211_IFTYPE_AP ||
 	     sdata->vif.type == NL80211_IFTYPE_AP_VLAN))
 		return RX_DROP_U_MALFORMED_ACTION;
+
+	if (sdata->vif.type == NL80211_IFTYPE_STATION &&
+	    mgmt->u.action.category == WLAN_CATEGORY_PROTECTED_EHT &&
+	    rx->skb->len >= IEEE80211_MIN_ACTION_SIZE(epcs) + 1 &&
+	    mgmt->u.action.action_code ==
+		WLAN_PROTECTED_EHT_ACTION_EPCS_ENABLE_REQ)
+		ieee80211_mgd_epcs_req_drop(sdata,
+					    mgmt->u.action.epcs.variable[0]);
 
 	if (is_multicast_ether_addr(mgmt->da))
 		return RX_DROP_U_UNKNOWN_MCAST_ACTION;

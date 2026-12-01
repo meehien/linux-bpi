@@ -1731,4 +1731,20 @@ rdev_set_sta_epcs(struct cfg80211_registered_device *rdev,
 	return ret;
 }
 
+static inline int
+rdev_epcs_ena_resp(struct cfg80211_registered_device *rdev,
+		   struct net_device *dev, u8 dialog_token, u16 status_code)
+{
+	struct wiphy *wiphy = &rdev->wiphy;
+	int ret = -EOPNOTSUPP;
+
+	trace_rdev_epcs_ena_resp(wiphy, dev, dialog_token, status_code);
+	if (rdev->ops->epcs_ena_resp)
+		ret = rdev->ops->epcs_ena_resp(wiphy, dev, dialog_token,
+					       status_code);
+	trace_rdev_return_int(wiphy, ret);
+
+	return ret;
+}
+
 #endif /* __CFG80211_RDEV_OPS */
