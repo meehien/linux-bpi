@@ -459,6 +459,13 @@ _ieee802_11_parse_elems_full(struct ieee80211_elems_parse_params *params,
 					IEEE80211_PARSE_ERR_BAD_ELEM_SIZE;
 			}
 			break;
+		case WLAN_EID_EDCA_PARAM_SET:
+			if (elen >= sizeof(*elems->edca_param_set))
+				elems->edca_param_set = (void *)pos;
+			else
+				elem_parse_failed =
+					IEEE80211_PARSE_ERR_BAD_ELEM_SIZE;
+			break;
 		case WLAN_EID_VENDOR_SPECIFIC:
 			if (elems_parse->skip_vendor)
 				break;
