@@ -1765,6 +1765,42 @@ static inline void drv_twt_teardown_request(struct ieee80211_local *local,
 	trace_drv_return_void(local);
 }
 
+static inline int drv_add_btwt(struct ieee80211_local *local,
+			       struct ieee80211_sub_if_data *sdata,
+			       struct ieee80211_bss_conf *link_conf,
+			       struct ieee80211_btwt_sched *sched)
+{
+	int ret = -EOPNOTSUPP;
+
+	might_sleep();
+	lockdep_assert_wiphy(local->hw.wiphy);
+	if (!check_sdata_in_driver(sdata))
+		return -EIO;
+
+	trace_drv_add_btwt(local, sdata, link_conf, sched->params.id);
+	if (local->ops->add_btwt)
+		ret = local->ops->add_btwt(&local->hw, &sdata->vif, link_conf,
+					   sched);
+	trace_drv_return_int(local, ret);
+
+	return ret;
+}
+
+static inline void drv_del_btwt(struct ieee80211_local *local,
+				struct ieee80211_sub_if_data *sdata,
+				struct ieee80211_bss_conf *link_conf, u8 id)
+{
+	might_sleep();
+	lockdep_assert_wiphy(local->hw.wiphy);
+	if (!check_sdata_in_driver(sdata))
+		return;
+
+	trace_drv_del_btwt(local, sdata, link_conf, id);
+	if (local->ops->del_btwt)
+		local->ops->del_btwt(&local->hw, &sdata->vif, link_conf, id);
+	trace_drv_return_void(local);
+}
+
 static inline int drv_net_fill_forward_path(struct ieee80211_local *local,
 					    struct ieee80211_sub_if_data *sdata,
 					    struct ieee80211_sta *sta,

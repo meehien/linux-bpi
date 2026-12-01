@@ -1187,6 +1187,12 @@ ieee80211_mbssid_link(struct ieee80211_link_data *link, u8 bssid_index);
 
 #define IEEE80211_ADV_TTLM_DURATION_SET	BIT(31)
 
+struct ieee80211_btwt_list {
+	struct rcu_head rcu_head;
+	u8 n;
+	struct ieee80211_btwt_sched sched[] __counted_by(n);
+};
+
 struct ieee80211_link_data_ap {
 	struct beacon_data __rcu *beacon;
 	struct probe_resp __rcu *probe_resp;
@@ -1209,6 +1215,8 @@ struct ieee80211_link_data_ap {
 	spinlock_t cntdwn_lock;
 	/* boottime ns of the last beacon pull that was no template */
 	u64 beacon_pulled;
+
+	struct ieee80211_btwt_list __rcu *btwt;
 };
 
 struct ieee80211_link_data {
@@ -2554,6 +2562,11 @@ void ieee80211_s1g_rx_twt_action(struct ieee80211_sub_if_data *sdata,
 				 struct sk_buff *skb);
 void ieee80211_s1g_status_twt_action(struct ieee80211_sub_if_data *sdata,
 				     struct sk_buff *skb);
+int ieee80211_btwt_add(struct ieee80211_link_data *link,
+		       const struct cfg80211_broadcast_twt_settings *settings);
+int ieee80211_btwt_del(struct ieee80211_link_data *link, u8 id);
+void ieee80211_btwt_flush(struct ieee80211_link_data *link);
+void ieee80211_btwt_reconfig(struct ieee80211_link_data *link);
 void ieee80211_s1g_cap_to_sta_s1g_cap(struct ieee80211_sub_if_data *sdata,
 				      const struct ieee80211_s1g_cap *s1g_cap_ie,
 				      struct link_sta_info *link_sta);

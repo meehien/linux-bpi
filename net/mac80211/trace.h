@@ -2597,6 +2597,47 @@ TRACE_EVENT(drv_twt_teardown_request,
 	)
 );
 
+DECLARE_EVENT_CLASS(local_sdata_link_btwt,
+	TP_PROTO(struct ieee80211_local *local,
+		 struct ieee80211_sub_if_data *sdata,
+		 struct ieee80211_bss_conf *link_conf, u8 id),
+
+	TP_ARGS(local, sdata, link_conf, id),
+
+	TP_STRUCT__entry(
+		LOCAL_ENTRY
+		VIF_ENTRY
+		__field(u32, link_id)
+		__field(u8, id)
+	),
+
+	TP_fast_assign(
+		LOCAL_ASSIGN;
+		VIF_ASSIGN;
+		__entry->link_id = link_conf->link_id;
+		__entry->id = id;
+	),
+
+	TP_printk(
+		LOCAL_PR_FMT VIF_PR_FMT " link:%u id:%u",
+		LOCAL_PR_ARG, VIF_PR_ARG, __entry->link_id, __entry->id
+	)
+);
+
+DEFINE_EVENT(local_sdata_link_btwt, drv_add_btwt,
+	TP_PROTO(struct ieee80211_local *local,
+		 struct ieee80211_sub_if_data *sdata,
+		 struct ieee80211_bss_conf *link_conf, u8 id),
+	TP_ARGS(local, sdata, link_conf, id)
+);
+
+DEFINE_EVENT(local_sdata_link_btwt, drv_del_btwt,
+	TP_PROTO(struct ieee80211_local *local,
+		 struct ieee80211_sub_if_data *sdata,
+		 struct ieee80211_bss_conf *link_conf, u8 id),
+	TP_ARGS(local, sdata, link_conf, id)
+);
+
 DEFINE_EVENT(sta_event, drv_net_fill_forward_path,
 	TP_PROTO(struct ieee80211_local *local,
 		 struct ieee80211_sub_if_data *sdata,

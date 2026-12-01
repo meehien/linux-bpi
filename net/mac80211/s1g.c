@@ -93,6 +93,144 @@ ieee80211_s1g_send_twt_teardown(struct ieee80211_sub_if_data *sdata,
 	ieee80211_tx_skb(sdata, skb);
 }
 
+static struct ieee80211_btwt_sched *
+ieee80211_btwt_find(struct ieee80211_btwt_list *list, u8 id)
+{
+	int i;
+
+	if (!list)
+		return NULL;
+
+	for (i = 0; i < list->n; i++)
+		if (list->sched[i].params.id == id)
+			return &list->sched[i];
+
+	return NULL;
+}
+
+static void ieee80211_btwt_set(struct ieee80211_link_data *link,
+			       struct ieee80211_btwt_list *list)
+{
+	struct ieee80211_btwt_list *old;
+
+	old = sdata_dereference(link->u.ap.btwt, link->sdata);
+	rcu_assign_pointer(link->u.ap.btwt, list);
+	if (old)
+		kfree_rcu(old, rcu_head);
+}
+
+int ieee80211_btwt_add(struct ieee80211_link_data *link,
+		       const struct cfg80211_broadcast_twt_settings *settings)
+{
+	struct ieee80211_sub_if_data *sdata = link->sdata;
+	struct ieee80211_btwt_list *old, *new;
+	struct ieee80211_btwt_sched sched = {
+		.params = *settings,
+	};
+	int n = 0, ret;
+
+	lockdep_assert_wiphy(sdata->local->hw.wiphy);
+
+	/* the TWT element of a nontransmitted profile gets no update */
+	if (link->conf->nontransmitted)
+		return -EOPNOTSUPP;
+
+	old = sdata_dereference(link->u.ap.btwt, sdata);
+	if (ieee80211_btwt_find(old, settings->id))
+		return -EEXIST;
+
+	if (old)
+		n = old->n;
+
+	new = kzalloc_flex(*new, sched, n + 1);
+	if (!new)
+		return -ENOMEM;
+
+	ret = drv_add_btwt(sdata->local, sdata, link->conf, &sched);
+	if (ret) {
+		kfree(new);
+		return ret;
+	}
+
+	new->n = n + 1;
+	if (n)
+		memcpy(new->sched, old->sched, n * sizeof(*new->sched));
+	new->sched[n] = sched;
+	ieee80211_btwt_set(link, new);
+
+	return 0;
+}
+
+int ieee80211_btwt_del(struct ieee80211_link_data *link, u8 id)
+{
+	struct ieee80211_sub_if_data *sdata = link->sdata;
+	struct ieee80211_btwt_list *old, *new = NULL;
+	struct ieee80211_btwt_sched *sched;
+	int i, n = 0;
+
+	lockdep_assert_wiphy(sdata->local->hw.wiphy);
+
+	old = sdata_dereference(link->u.ap.btwt, sdata);
+	sched = ieee80211_btwt_find(old, id);
+	if (!sched)
+		return -ENOENT;
+
+	if (old->n > 1) {
+		new = kzalloc_flex(*new, sched, old->n - 1);
+		if (!new)
+			return -ENOMEM;
+
+		new->n = old->n - 1;
+		for (i = 0; i < old->n; i++)
+			if (&old->sched[i] != sched)
+				new->sched[n++] = old->sched[i];
+	}
+
+	drv_del_btwt(sdata->local, sdata, link->conf, id);
+	ieee80211_btwt_set(link, new);
+
+	return 0;
+}
+
+void ieee80211_btwt_flush(struct ieee80211_link_data *link)
+{
+	struct ieee80211_sub_if_data *sdata = link->sdata;
+	struct ieee80211_btwt_list *list;
+	int i;
+
+	list = sdata_dereference(link->u.ap.btwt, sdata);
+	if (!list)
+		return;
+
+	for (i = 0; i < list->n; i++)
+		drv_del_btwt(sdata->local, sdata, link->conf,
+			     list->sched[i].params.id);
+
+	ieee80211_btwt_set(link, NULL);
+}
+
+void ieee80211_btwt_reconfig(struct ieee80211_link_data *link)
+{
+	struct ieee80211_sub_if_data *sdata = link->sdata;
+	struct ieee80211_btwt_list *list;
+	int i;
+
+	list = sdata_dereference(link->u.ap.btwt, sdata);
+	if (!list)
+		return;
+
+	/* the driver can write the start; RCU readers hold the old list */
+	list = kmemdup(list, struct_size(list, sched, list->n), GFP_KERNEL);
+	if (WARN_ON(!list))
+		return;
+
+	for (i = 0; i < list->n; i++)
+		WARN_ON(drv_add_btwt(sdata->local, sdata, link->conf,
+				     &list->sched[i]));
+
+	ieee80211_btwt_set(link, list);
+}
+
 static void
 ieee80211_s1g_rx_twt_setup(struct ieee80211_sub_if_data *sdata,
 			   struct sta_info *sta, struct sk_buff *skb)

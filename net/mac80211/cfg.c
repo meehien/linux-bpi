@@ -2449,6 +2449,7 @@ static int ieee80211_stop_ap(struct wiphy *wiphy, struct net_device *dev,
 	link_conf->unsol_bcast_probe_resp_interval = 0;
 
 	__sta_info_flush(sdata, true, link_id, NULL);
+	ieee80211_btwt_flush(link);
 
 	ieee80211_stop_mbssid_link(sdata, link_conf);
 	RCU_INIT_POINTER(link_conf->tx_bss_conf, NULL);
@@ -6573,6 +6574,35 @@ ieee80211_adv_ttlm_cancel(struct wiphy *wiphy, struct net_device *dev,
 }
 
 static int
+ieee80211_add_btwt(struct wiphy *wiphy, struct net_device *dev,
+		   unsigned int link_id,
+		   const struct cfg80211_broadcast_twt_settings *settings)
+{
+	struct ieee80211_sub_if_data *sdata = IEEE80211_DEV_TO_SUB_IF(dev);
+	struct ieee80211_link_data *link;
+
+	link = sdata_dereference(sdata->link[link_id], sdata);
+	if (!link)
+		return -ENOLINK;
+
+	return ieee80211_btwt_add(link, settings);
+}
+
+static int
+ieee80211_del_btwt(struct wiphy *wiphy, struct net_device *dev,
+		   unsigned int link_id, u8 id)
+{
+	struct ieee80211_sub_if_data *sdata = IEEE80211_DEV_TO_SUB_IF(dev);
+	struct ieee80211_link_data *link;
+
+	link = sdata_dereference(sdata->link[link_id], sdata);
+	if (!link)
+		return -ENOLINK;
+
+	return ieee80211_btwt_del(link, id);
+}
+
+static int
 ieee80211_assoc_ml_reconf(struct wiphy *wiphy, struct net_device *dev,
 			  struct cfg80211_ml_reconf_req *req)
 {
@@ -6765,6 +6795,8 @@ const struct cfg80211_ops mac80211_config_ops = {
 	.set_ttlm = ieee80211_set_ttlm,
 	.adv_ttlm_request = ieee80211_adv_ttlm_request,
 	.adv_ttlm_cancel = ieee80211_adv_ttlm_cancel,
+	.add_btwt = ieee80211_add_btwt,
+	.del_btwt = ieee80211_del_btwt,
 	.set_sta_ttlm = ieee80211_set_sta_ttlm,
 	.get_radio_mask = ieee80211_get_radio_mask,
 	.assoc_ml_reconf = ieee80211_assoc_ml_reconf,

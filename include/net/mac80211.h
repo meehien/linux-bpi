@@ -4109,6 +4109,22 @@ enum ieee80211_reconfig_type {
 };
 
 /**
+ * struct ieee80211_btwt_sched - broadcast TWT schedule of an AP link
+ *
+ * @params: the parameters that user space set
+ * @start_tsf: TSF of the start of a service period, a multiple of 1024 us;
+ *	the other service periods start a multiple of the TWT Wake Interval
+ *	before or after it. 0 unless the driver sets it in the add_btwt
+ *	callback. When mac80211 adds the schedule again after a hardware
+ *	restart, it holds the value from before the restart, which the driver
+ *	keeps or replaces.
+ */
+struct ieee80211_btwt_sched {
+	struct cfg80211_broadcast_twt_settings params;
+	u64 start_tsf;
+};
+
+/**
  * struct ieee80211_prep_tx_info - prepare TX information
  * @duration: if non-zero, hint about the required duration,
  *	only used with the mgd_prepare_tx() method.
@@ -4775,6 +4791,13 @@ struct ieee80211_flow_stats {
  *	twt structure.
  * @twt_teardown_request: Update the hw with TWT teardown request received
  *	from the peer.
+ * @add_btwt: Add a broadcast TWT schedule to an AP link, see
+ *	%NL80211_CMD_ADD_BROADCAST_TWT. The driver can set @sched->start_tsf.
+ *	mac80211 calls it again for each schedule after a hardware restart,
+ *	with the @sched->start_tsf of the schedule. This callback can sleep.
+ * @del_btwt: Delete the broadcast TWT schedule with the given Broadcast TWT
+ *	ID from an AP link, also when the link stops. mac80211 removes the
+ *	members of the schedule before. This callback can sleep.
  * @set_radar_background: Configure dedicated offchannel chain available for
  *	radar/CAC detection on some hw. This chain can't be used to transmit
  *	or receive frames and it is bounded to a running wdev.
@@ -5296,6 +5319,11 @@ struct ieee80211_ops {
 			      struct ieee80211_twt_setup *twt);
 	void (*twt_teardown_request)(struct ieee80211_hw *hw,
 				     struct ieee80211_sta *sta, u8 flowid);
+	int (*add_btwt)(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+			struct ieee80211_bss_conf *link_conf,
+			struct ieee80211_btwt_sched *sched);
+	void (*del_btwt)(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+			 struct ieee80211_bss_conf *link_conf, u8 id);
 	int (*set_radar_background)(struct ieee80211_hw *hw,
 				    struct cfg80211_chan_def *chandef);
 	int (*net_fill_forward_path)(struct ieee80211_hw *hw,
