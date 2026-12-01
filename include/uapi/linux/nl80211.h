@@ -1625,7 +1625,9 @@
  *	until %NL80211_CMD_ADV_TTLM_ENDED. A device that cannot stop a mapping
  *	keeps it until its regular end. When the interface goes down or
  *	changes its type, cfg80211 sends %NL80211_CMD_ADV_TTLM_ENDED for a
- *	mapping that did not end yet. See %NL80211_EXT_FEATURE_AP_ADV_TTLM.
+ *	mapping that did not end yet. See %NL80211_EXT_FEATURE_AP_ADV_TTLM, and
+ *	%NL80211_EXT_FEATURE_MBSSID_ADV_TTLM where an affiliated AP of the AP
+ *	MLD is a nontransmitted BSSID.
  * @NL80211_CMD_ADV_TTLM_STARTED: Notify user space that the driver scheduled
  *	the requested mapping. Sent for each link of the AP MLD, with
  *	%NL80211_ATTR_MLO_LINK_ID and %NL80211_ATTR_MLO_ADV_TTLM_SWITCH_TSF,
@@ -7682,6 +7684,13 @@ enum nl80211_feature_flags {
  *	%NL80211_CMD_ADD_BROADCAST_TWT and %NL80211_CMD_DEL_BROADCAST_TWT, and
  *	keeps the Target Wake Time field of each broadcast TWT parameter set of
  *	a schedule current in the Beacon frames of the link.
+ * @NL80211_EXT_FEATURE_MBSSID_ADV_TTLM: With
+ *	%NL80211_EXT_FEATURE_AP_ADV_TTLM, the driver also advertises a
+ *	TID-to-link mapping of an AP MLD where an affiliated AP of the AP MLD
+ *	is a nontransmitted BSSID. User space adds the TID-To-Link Mapping
+ *	element of the AP MLD to the Nontransmitted BSSID Profile of that
+ *	affiliated AP, and the driver counts its Expected Duration field down
+ *	in the Beacon frames of the transmitted BSSID.
  *
  * @NUM_NL80211_EXT_FEATURES: number of extended features.
  * @MAX_NL80211_EXT_FEATURES: highest extended feature index.
@@ -7778,6 +7787,7 @@ enum nl80211_ext_feature_index {
 	NL80211_EXT_FEATURE_AP_EPCS,
 	NL80211_EXT_FEATURE_EPCS_STA_RESP,
 	NL80211_EXT_FEATURE_AP_BCAST_TWT,
+	NL80211_EXT_FEATURE_MBSSID_ADV_TTLM,
 
 	/* add new features before the definition below */
 	NUM_NL80211_EXT_FEATURES,
