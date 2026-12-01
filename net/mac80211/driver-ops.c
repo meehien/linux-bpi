@@ -313,6 +313,31 @@ void drv_reset_tsf(struct ieee80211_local *local,
 	trace_drv_return_void(local);
 }
 
+u64 drv_get_link_tsf(struct ieee80211_local *local,
+		     struct ieee80211_link_data *link)
+{
+	struct ieee80211_sub_if_data *sdata = link->sdata;
+	u64 ret = -1ULL;
+
+	if (!local->ops->get_link_tsf) {
+		if (ieee80211_vif_is_mld(&sdata->vif))
+			return ret;
+
+		return drv_get_tsf(local, sdata);
+	}
+
+	might_sleep();
+	lockdep_assert_wiphy(local->hw.wiphy);
+
+	if (!check_sdata_in_driver(sdata))
+		return ret;
+
+	trace_drv_get_link_tsf(local, sdata, link->link_id);
+	ret = local->ops->get_link_tsf(&local->hw, &sdata->vif, link->link_id);
+	trace_drv_return_u64(local, ret);
+	return ret;
+}
+
 int drv_assign_vif_chanctx(struct ieee80211_local *local,
 			   struct ieee80211_sub_if_data *sdata,
 			   struct ieee80211_bss_conf *link_conf,
