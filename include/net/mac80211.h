@@ -2183,6 +2183,18 @@ enum ieee80211_neg_ttlm_res {
 };
 
 /**
+ * struct ieee80211_sta_epcs - EPCS priority access of a station link
+ *
+ * @edca_valid: @edca holds the EDCA parameter set of the link
+ * @edca: EDCA parameter set for the traffic of the station on the link,
+ *	indexed by &enum ieee80211_ac_numbers
+ */
+struct ieee80211_sta_epcs {
+	bool edca_valid;
+	struct ieee80211_tx_queue_params edca[IEEE80211_NUM_ACS];
+};
+
+/**
  * struct ieee80211_vif - per-interface data
  *
  * Data in this structure is continually present for driver
@@ -4827,6 +4839,12 @@ struct ieee80211_flow_stats {
  *	applies the mapping again when it adds the station. A driver that
  *	implements this sets %NL80211_EXT_FEATURE_AP_NEG_TTLM. This callback
  *	can sleep.
+ * @sta_set_epcs: for an AP MLD, set the EPCS priority access state of a link
+ *	of the given non-AP MLD: enabled with @epcs, torn down with %NULL
+ *	@epcs. mac80211 tears the state down when the station disassociates
+ *	or loses the link, and sets it again after a hardware restart. A
+ *	driver that implements this sets %NL80211_EXT_FEATURE_AP_EPCS. This
+ *	callback can sleep.
  * @adv_ttlm_cancel: cancel the advertised TID-to-link mapping of the given
  *	cookie, when a link of the AP MLD stops before its end. cfg80211 calls
  *	this once for a mapping. The driver stops the mapping in the device if
@@ -5317,6 +5335,9 @@ struct ieee80211_ops {
 	int (*set_sta_ttlm)(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 			    struct ieee80211_sta *sta,
 			    const struct ieee80211_neg_ttlm *ttlm);
+	int (*sta_set_epcs)(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+			    struct ieee80211_link_sta *link_sta,
+			    const struct ieee80211_sta_epcs *epcs);
 	void (*prep_add_interface)(struct ieee80211_hw *hw,
 				   enum nl80211_iftype type);
 	int (*set_eml_op_mode)(struct ieee80211_hw *hw,

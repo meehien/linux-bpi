@@ -1922,6 +1922,30 @@ drv_set_sta_ttlm(struct ieee80211_local *local,
 	return ret;
 }
 
+static inline int
+drv_sta_set_epcs(struct ieee80211_local *local,
+		 struct ieee80211_sub_if_data *sdata,
+		 struct ieee80211_link_sta *link_sta,
+		 const struct ieee80211_sta_epcs *epcs)
+{
+	int ret = -EOPNOTSUPP;
+
+	might_sleep();
+	lockdep_assert_wiphy(local->hw.wiphy);
+
+	sdata = get_bss_sdata(sdata);
+	if (!check_sdata_in_driver(sdata))
+		return -EIO;
+
+	trace_drv_sta_set_epcs(local, sdata, link_sta, epcs);
+	if (local->ops->sta_set_epcs)
+		ret = local->ops->sta_set_epcs(&local->hw, &sdata->vif,
+					       link_sta, epcs);
+	trace_drv_return_int(local, ret);
+
+	return ret;
+}
+
 static inline void
 drv_adv_ttlm_cancel(struct ieee80211_local *local,
 		    struct ieee80211_sub_if_data *sdata, u64 cookie)

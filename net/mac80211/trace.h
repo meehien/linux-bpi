@@ -3473,6 +3473,36 @@ TRACE_EVENT(drv_set_sta_ttlm,
 		  LOCAL_PR_ARG, VIF_PR_ARG, STA_PR_ARG, __entry->valid)
 );
 
+TRACE_EVENT(drv_sta_set_epcs,
+	    TP_PROTO(struct ieee80211_local *local,
+		     struct ieee80211_sub_if_data *sdata,
+		     struct ieee80211_link_sta *link_sta,
+		     const struct ieee80211_sta_epcs *epcs),
+
+	TP_ARGS(local, sdata, link_sta, epcs),
+
+	TP_STRUCT__entry(LOCAL_ENTRY
+			 VIF_ENTRY
+			 STA_ENTRY
+			 __field(u32, link_id)
+			 __field(bool, enable)
+			 __field(bool, edca_valid)
+	),
+
+	TP_fast_assign(LOCAL_ASSIGN;
+		       VIF_ASSIGN;
+		       STA_NAMED_ASSIGN(link_sta->sta);
+		       __entry->link_id = link_sta->link_id;
+		       __entry->enable = !!epcs;
+		       __entry->edca_valid = epcs && epcs->edca_valid;
+	),
+
+	TP_printk(LOCAL_PR_FMT ", " VIF_PR_FMT ", " STA_PR_FMT
+		  " (link %d) enable:%d edca:%d",
+		  LOCAL_PR_ARG, VIF_PR_ARG, STA_PR_ARG, __entry->link_id,
+		  __entry->enable, __entry->edca_valid)
+);
+
 TRACE_EVENT(drv_neg_ttlm_res,
 	    TP_PROTO(struct ieee80211_local *local,
 		     struct ieee80211_sub_if_data *sdata,

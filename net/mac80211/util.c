@@ -1746,6 +1746,7 @@ static void ieee80211_reconfig_stations(struct ieee80211_sub_if_data *sdata)
 					      state + 1));
 
 		ieee80211_sta_scs_reconfig(sta);
+		ieee80211_sta_epcs_reconfig(sta);
 	}
 }
 

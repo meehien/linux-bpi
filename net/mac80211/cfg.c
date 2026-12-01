@@ -6592,6 +6592,30 @@ ieee80211_set_epcs(struct wiphy *wiphy, struct net_device *dev, bool enable)
 }
 
 static int
+ieee80211_set_sta_epcs(struct wiphy *wiphy, struct net_device *dev,
+		       struct cfg80211_sta_epcs_params *params)
+{
+	struct ieee80211_sub_if_data *sdata = IEEE80211_DEV_TO_SUB_IF(dev);
+	struct sta_info *sta;
+
+	lockdep_assert_wiphy(sdata->local->hw.wiphy);
+
+	if (sdata->vif.type != NL80211_IFTYPE_AP ||
+	    !ieee80211_vif_is_mld(&sdata->vif))
+		return -EOPNOTSUPP;
+
+	sta = sta_info_get_bss(sdata, params->mac);
+	if (!sta)
+		return -ENOENT;
+
+	if (!sta->sta.mlo || !test_sta_flag(sta, WLAN_STA_ASSOC) ||
+	    params->edca_links & ~sta->sta.valid_links)
+		return -EINVAL;
+
+	return ieee80211_sta_epcs_set(sta, params);
+}
+
+static int
 ieee80211_set_local_nan_sched(struct wiphy *wiphy,
 			      struct wireless_dev *wdev,
 			      struct cfg80211_nan_local_sched *sched)
@@ -6736,6 +6760,7 @@ const struct cfg80211_ops mac80211_config_ops = {
 	.get_radio_mask = ieee80211_get_radio_mask,
 	.assoc_ml_reconf = ieee80211_assoc_ml_reconf,
 	.set_epcs = ieee80211_set_epcs,
+	.set_sta_epcs = ieee80211_set_sta_epcs,
 	.nan_set_local_sched = ieee80211_set_local_nan_sched,
 	.nan_set_peer_sched = ieee80211_set_peer_nan_sched,
 };

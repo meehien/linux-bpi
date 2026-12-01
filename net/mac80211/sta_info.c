@@ -1492,6 +1492,7 @@ static int _sta_info_move_state(struct sta_info *sta,
 		if (sta->sta_state == IEEE80211_STA_NONE) {
 			set_bit(WLAN_STA_AUTH, &sta->_flags);
 		} else if (sta->sta_state == IEEE80211_STA_ASSOC) {
+			ieee80211_sta_epcs_teardown(sta);
 			clear_bit(WLAN_STA_ASSOC, &sta->_flags);
 			if (recalc) {
 				ieee80211_recalc_min_chandef(sta->sdata, -1);
@@ -3628,13 +3629,31 @@ static void sta_link_drv_stats_free(struct link_station_info *link_sinfo)
 	kfree(link_sinfo);
 }
 
+static void ieee80211_link_sta_epcs_disable(struct sta_info *sta,
+					    struct link_sta_info *link_sta)
+{
+	if (!link_sta->epcs_enabled)
+		return;
+
+	link_sta->epcs_enabled = false;
+	memset(&link_sta->epcs, 0, sizeof(link_sta->epcs));
+
+	if (sta->uploaded)
+		drv_sta_set_epcs(sta->local, sta->sdata, link_sta->pub, NULL);
+}
+
 void ieee80211_sta_remove_link(struct sta_info *sta, unsigned int link_id)
 {
 	struct ieee80211_sub_if_data *sdata = sta->sdata;
 	u16 old_links = sta->sta.valid_links;
+	struct link_sta_info *link_sta;
 	struct link_station_info *drv;
 
 	lockdep_assert_wiphy(sdata->local->hw.wiphy);
+
+	link_sta = wiphy_dereference(sdata->local->hw.wiphy, sta->link[link_id]);
+	if (link_sta)
+		ieee80211_link_sta_epcs_disable(sta, link_sta);
 
 	drv = sta_link_drv_stats_get(sta, link_id);
 
@@ -3646,6 +3665,104 @@ void ieee80211_sta_remove_link(struct sta_info *sta, unsigned int link_id)
 
 	sta_remove_link(sta, link_id, true, drv);
 	sta_link_drv_stats_free(drv);
+}
+
+static void ieee80211_sta_epcs_edca(struct ieee80211_link_data *link,
+				    struct ieee80211_sta_epcs *epcs,
+				    const struct ieee80211_txq_params *txq)
+{
+	int ac;
+
+	for (ac = 0; ac < IEEE80211_NUM_ACS; ac++) {
+		struct ieee80211_tx_queue_params *p = &epcs->edca[ac];
+
+		p->txop = txq[ac].txop;
+		p->cw_min = txq[ac].cwmin;
+		p->cw_max = txq[ac].cwmax;
+		p->aifs = txq[ac].aifs;
+		ieee80211_regulatory_limit_wmm_params(link, p, ac);
+	}
+	epcs->edca_valid = true;
+}
+
+int ieee80211_sta_epcs_set(struct sta_info *sta,
+			   const struct cfg80211_sta_epcs_params *params)
+{
+	struct ieee80211_sub_if_data *sdata = get_bss_sdata(sta->sdata);
+	unsigned long links = sta->sta.valid_links;
+	struct ieee80211_local *local = sta->local;
+	unsigned int link_id;
+	int ret;
+
+	lockdep_assert_wiphy(local->hw.wiphy);
+
+	if (!params->enable) {
+		ieee80211_sta_epcs_teardown(sta);
+		return 0;
+	}
+
+	if (!sta->uploaded)
+		return -EIO;
+
+	for_each_set_bit(link_id, &links, IEEE80211_MLD_MAX_NUM_LINKS) {
+		struct ieee80211_sta_epcs epcs = {};
+		struct ieee80211_link_data *link;
+		struct link_sta_info *link_sta;
+
+		link_sta = wiphy_dereference(local->hw.wiphy,
+					     sta->link[link_id]);
+		link = wiphy_dereference(local->hw.wiphy, sdata->link[link_id]);
+		if (WARN_ON(!link_sta || !link))
+			continue;
+
+		if (params->edca_links & BIT(link_id))
+			ieee80211_sta_epcs_edca(link, &epcs,
+						params->edca[link_id]);
+
+		ret = drv_sta_set_epcs(local, sta->sdata, link_sta->pub, &epcs);
+		if (ret) {
+			ieee80211_sta_epcs_teardown(sta);
+			return ret;
+		}
+
+		link_sta->epcs = epcs;
+		link_sta->epcs_enabled = true;
+	}
+
+	return 0;
+}
+
+void ieee80211_sta_epcs_teardown(struct sta_info *sta)
+{
+	unsigned int link_id;
+
+	lockdep_assert_wiphy(sta->local->hw.wiphy);
+
+	for (link_id = 0; link_id < ARRAY_SIZE(sta->link); link_id++) {
+		struct link_sta_info *link_sta;
+
+		link_sta = wiphy_dereference(sta->local->hw.wiphy,
+					     sta->link[link_id]);
+		if (link_sta)
+			ieee80211_link_sta_epcs_disable(sta, link_sta);
+	}
+}
+
+void ieee80211_sta_epcs_reconfig(struct sta_info *sta)
+{
+	unsigned int link_id;
+
+	lockdep_assert_wiphy(sta->local->hw.wiphy);
+
+	for (link_id = 0; link_id < ARRAY_SIZE(sta->link); link_id++) {
+		struct link_sta_info *link_sta;
+
+		link_sta = wiphy_dereference(sta->local->hw.wiphy,
+					     sta->link[link_id]);
+		if (link_sta && link_sta->epcs_enabled)
+			drv_sta_set_epcs(sta->local, sta->sdata, link_sta->pub,
+					 &link_sta->epcs);
+	}
 }
 
 static u8 ieee80211_sta_nss_capability(struct link_sta_info *link_sta)
