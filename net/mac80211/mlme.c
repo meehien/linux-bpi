@@ -5892,14 +5892,14 @@ static void ieee80211_epcs_teardown(struct ieee80211_sub_if_data *sdata)
 
 		if (link->u.mgd.disable_wmm_tracking) {
 			rcu_read_unlock();
-			ieee80211_set_wmm_default(link, false, false);
+			ieee80211_set_wmm_default(link, false, true);
 			continue;
 		}
 
 		ies = rcu_dereference(link->conf->bss->beacon_ies);
 		if (!ies) {
 			rcu_read_unlock();
-			ieee80211_set_wmm_default(link, false, false);
+			ieee80211_set_wmm_default(link, false, true);
 			continue;
 		}
 
@@ -5909,7 +5909,7 @@ static void ieee80211_epcs_teardown(struct ieee80211_sub_if_data *sdata)
 					       NULL);
 		if (!elems) {
 			rcu_read_unlock();
-			ieee80211_set_wmm_default(link, false, false);
+			ieee80211_set_wmm_default(link, false, true);
 			continue;
 		}
 
@@ -5922,7 +5922,7 @@ static void ieee80211_epcs_teardown(struct ieee80211_sub_if_data *sdata)
 		rcu_read_unlock();
 
 		if (!ret) {
-			ieee80211_set_wmm_default(link, false, false);
+			ieee80211_set_wmm_default(link, false, true);
 			continue;
 		}
 
