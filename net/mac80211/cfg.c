@@ -6079,6 +6079,24 @@ void ieee80211_adv_ttlm_duration_set(struct ieee80211_vif *vif,
 }
 EXPORT_SYMBOL_GPL(ieee80211_adv_ttlm_duration_set);
 
+void ieee80211_beacon_tbtt_set(struct ieee80211_vif *vif,
+			       unsigned int link_id, u64 tbtt)
+{
+	struct ieee80211_sub_if_data *sdata = vif_to_sdata(vif);
+	struct ieee80211_link_data *link;
+
+	if (WARN_ON(vif->type != NL80211_IFTYPE_AP ||
+		    link_id >= IEEE80211_MLD_MAX_NUM_LINKS))
+		return;
+
+	rcu_read_lock();
+	link = rcu_dereference(sdata->link[link_id]);
+	if (link)
+		atomic64_set(&link->u.ap.beacon_tbtt, tbtt);
+	rcu_read_unlock();
+}
+EXPORT_SYMBOL_GPL(ieee80211_beacon_tbtt_set);
+
 static struct ieee80211_link_data *
 ieee80211_crit_update_beacon_link(struct ieee80211_link_data *link)
 {

@@ -6036,6 +6036,10 @@ void ieee80211_report_low_ack(struct ieee80211_sta *sta, u32 num_packets);
  * @mbssid_crit_update.bssid_index: BSSID Index of the profile
  * @mbssid_crit_update.crit_update_id: ID of the critical update of the
  *	nontransmitted BSSID, as @crit_update_id is for the beacon
+ * @btwt_offset: position of the first broadcast TWT element, 0 if the
+ *	beacon holds no such element or the driver does not declare
+ *	%NL80211_EXT_FEATURE_AP_BCAST_TWT. The driver keeps the Target Wake
+ *	Time field of each parameter set of a schedule that it holds current.
  */
 struct ieee80211_mutable_offsets {
 	u16 tim_offset;
@@ -6053,6 +6057,8 @@ struct ieee80211_mutable_offsets {
 		u8 bssid_index;
 		u32 crit_update_id;
 	} mbssid_crit_update[IEEE80211_MAX_MBSSID_CRIT_UPDATE];
+
+	u16 btwt_offset;
 };
 
 /**
@@ -6294,6 +6300,22 @@ void ieee80211_adv_ttlm_notify(struct ieee80211_vif *vif,
  */
 void ieee80211_adv_ttlm_duration_set(struct ieee80211_vif *vif,
 				     unsigned int link_id, s32 duration);
+
+/**
+ * ieee80211_beacon_tbtt_set - set the TBTT of the next Beacon frame of an AP
+ *	link
+ * @vif: &struct ieee80211_vif pointer from the add_interface callback.
+ * @link_id: valid link_id during MLO or 0 for non-MLO
+ * @tbtt: TSF of the TBTT at which the next Beacon frame that mac80211 builds
+ *	for the link goes out, or 0 if not known
+ *
+ * A driver that gets each Beacon frame from mac80211 at its TBTT calls this
+ * before ieee80211_beacon_get(). mac80211 then writes the Target Wake Time
+ * field of each broadcast TWT parameter set of a schedule of the link, see
+ * %NL80211_CMD_ADD_BROADCAST_TWT, before it protects the Beacon frame.
+ */
+void ieee80211_beacon_tbtt_set(struct ieee80211_vif *vif,
+			       unsigned int link_id, u64 tbtt);
 
 /**
  * ieee80211_crit_update_done - notify mac80211 that the Critical Update flag

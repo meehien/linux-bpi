@@ -6196,6 +6196,32 @@ static void ieee80211_beacon_adv_ttlm(struct ieee80211_link_data *link,
 	}
 }
 
+static void ieee80211_beacon_btwt(struct ieee80211_link_data *link,
+				  struct sk_buff *skb,
+				  struct ieee80211_mutable_offsets *offs)
+{
+	size_t hdr_len = offsetof(struct ieee80211_mgmt, u.beacon.variable);
+	struct wiphy *wiphy = link->sdata->local->hw.wiphy;
+	u64 tbtt = atomic64_read(&link->u.ap.beacon_tbtt);
+	struct ieee80211_mgmt *mgmt = (void *)skb->data;
+	struct ieee80211_btwt_list *list;
+
+	if (offs &&
+	    wiphy_ext_feature_isset(wiphy, NL80211_EXT_FEATURE_AP_BCAST_TWT)) {
+		const struct element *elem;
+
+		elem = ieee80211_btwt_find_elem(mgmt->u.beacon.variable,
+						skb->len - hdr_len);
+		if (elem)
+			offs->btwt_offset = (const u8 *)elem - skb->data;
+	}
+
+	list = rcu_dereference(link->u.ap.btwt);
+	if (list && tbtt)
+		ieee80211_btwt_update_elems(mgmt->u.beacon.variable,
+					    skb->len - hdr_len, list, tbtt);
+}
+
 static struct sk_buff *
 __ieee80211_beacon_get_ap(struct ieee80211_hw *hw,
 			  struct ieee80211_vif *vif,
@@ -6273,6 +6299,7 @@ __ieee80211_beacon_get_ap(struct ieee80211_hw *hw,
 		skb_put_data(skb, beacon->tail, beacon->tail_len);
 
 	ieee80211_beacon_adv_ttlm(link, skb);
+	ieee80211_beacon_btwt(link, skb, offs);
 
 	if (ieee80211_beacon_protect(skb, local, sdata, link) < 0) {
 		dev_kfree_skb(skb);

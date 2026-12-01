@@ -1218,6 +1218,8 @@ struct ieee80211_link_data_ap {
 	u64 beacon_pulled;
 
 	struct ieee80211_btwt_list __rcu *btwt;
+	/* ieee80211_beacon_tbtt_set() */
+	atomic64_t beacon_tbtt;
 };
 
 struct ieee80211_link_data {
@@ -2573,6 +2575,9 @@ void ieee80211_btwt_accept_twts(struct ieee80211_btwt_list *list, u8 *pos,
 void ieee80211_btwt_sta_authorized(struct sta_info *sta, int link_id);
 void ieee80211_btwt_sta_remove(struct sta_info *sta, int link_id);
 void ieee80211_btwt_sta_reconfig(struct sta_info *sta);
+const struct element *ieee80211_btwt_find_elem(const u8 *ies, size_t len);
+void ieee80211_btwt_update_elems(u8 *ies, size_t len,
+				 struct ieee80211_btwt_list *list, u64 tsf);
 void ieee80211_s1g_cap_to_sta_s1g_cap(struct ieee80211_sub_if_data *sdata,
 				      const struct ieee80211_s1g_cap *s1g_cap_ie,
 				      struct link_sta_info *link_sta);

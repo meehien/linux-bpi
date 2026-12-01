@@ -528,6 +528,63 @@ static bool ieee80211_btwt_dur_in_tu(struct ieee80211_btwt_list *list,
 	return true;
 }
 
+static u8 *ieee80211_btwt_elem_sets_end(const struct element *elem)
+{
+	u8 control;
+
+	if (elem->datalen < 1)
+		return NULL;
+
+	control = elem->data[0];
+	if (u8_get_bits(control, IEEE80211_TWT_CONTROL_NEG_TYPE) !=
+	    IEEE80211_TWT_NEG_TYPE_BCAST ||
+	    control & IEEE80211_TWT_CONTROL_LINK_ID_BITMAP)
+		return NULL;
+
+	return ieee80211_btwt_sets_end((u8 *)elem->data + 1,
+				       elem->data + elem->datalen);
+}
+
+const struct element *ieee80211_btwt_find_elem(const u8 *ies, size_t len)
+{
+	const struct element *elem;
+
+	for_each_element_id(elem, WLAN_EID_S1G_TWT, ies, len)
+		if (ieee80211_btwt_elem_sets_end(elem))
+			return elem;
+
+	return NULL;
+}
+
+void ieee80211_btwt_update_elems(u8 *ies, size_t len,
+				 struct ieee80211_btwt_list *list, u64 tsf)
+{
+	const struct element *elem;
+
+	for_each_element_id(elem, WLAN_EID_S1G_TWT, ies, len) {
+		u8 *pos = (u8 *)elem->data + 1, *end;
+
+		end = ieee80211_btwt_elem_sets_end(elem);
+		if (!end)
+			continue;
+
+		while (pos < end) {
+			struct ieee80211_twt_bcast_params *p = (void *)pos;
+			struct ieee80211_btwt_sched *sched;
+			u16 twt;
+
+			pos += ieee80211_btwt_set_len(p);
+			sched = ieee80211_btwt_set_sched(list, p);
+			if (!sched)
+				continue;
+
+			/* a Beacon frame goes out at its TBTT */
+			twt = ieee80211_btwt_target_wake_time(sched, tsf, true);
+			p->twt = cpu_to_le16(twt);
+		}
+	}
+}
+
 static bool ieee80211_btwt_demand_ok(const struct ieee80211_btwt_sched *sched,
 				     const struct ieee80211_twt_bcast_params *p,
 				     bool dur_tu)
