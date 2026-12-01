@@ -522,6 +522,9 @@ struct ieee80211_fragment_cache {
  *	enablement
  * @uhr_dbe_enabled: for STAs as clients to an AP interface indicates
  *	DBE is enabled by the STA
+ * @epcs_enabled: for STAs as clients to an AP MLD interface, EPCS priority
+ *	access is enabled on this link with @epcs
+ * @epcs: EPCS priority access parameters of the link
  * @debugfs_dir: debug filesystem directory dentry
  * @pub: public (driver visible) link STA data
  */
@@ -577,6 +580,9 @@ struct link_sta_info {
 	enum ieee80211_sta_rx_bandwidth uhr_usable_tx_width;
 
 	bool uhr_dbe_enabled;
+
+	bool epcs_enabled;
+	struct ieee80211_sta_epcs epcs;
 
 #ifdef CONFIG_MAC80211_DEBUGFS
 	struct dentry *debugfs_dir;
@@ -1103,6 +1109,11 @@ int ieee80211_sta_allocate_link(struct sta_info *sta, unsigned int link_id);
 void ieee80211_sta_free_link(struct sta_info *sta, unsigned int link_id);
 int ieee80211_sta_activate_link(struct sta_info *sta, unsigned int link_id);
 void ieee80211_sta_remove_link(struct sta_info *sta, unsigned int link_id);
+
+int ieee80211_sta_epcs_set(struct sta_info *sta,
+			   const struct cfg80211_sta_epcs_params *params);
+void ieee80211_sta_epcs_teardown(struct sta_info *sta);
+void ieee80211_sta_epcs_reconfig(struct sta_info *sta);
 
 void ieee80211_sta_ps_deliver_wakeup(struct sta_info *sta);
 void ieee80211_sta_ps_deliver_poll_response(struct sta_info *sta);
