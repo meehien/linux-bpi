@@ -4323,8 +4323,6 @@ static int mtk_rings_start(struct mtk_eth *eth)
 		}
 	}
 
-	eth->dummy_dev->threaded = 1;
-
 	return 0;
 }
 
