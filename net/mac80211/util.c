@@ -1928,6 +1928,7 @@ static void ieee80211_reconfig_ap_links(struct ieee80211_local *local,
 			   BSS_CHANGED_BEACON_ENABLED;
 
 		ieee80211_link_info_change_notify(sdata, link, changed);
+		ieee80211_btwt_reconfig(link);
 	}
 }
 
@@ -2269,6 +2270,8 @@ int ieee80211_reconfig(struct ieee80211_local *local)
 				changed |= BSS_CHANGED_BEACON |
 					   BSS_CHANGED_BEACON_ENABLED;
 				ieee80211_bss_info_change_notify(sdata, changed);
+				if (sdata->vif.type == NL80211_IFTYPE_AP)
+					ieee80211_btwt_reconfig(&sdata->deflink);
 			}
 			break;
 		case NL80211_IFTYPE_NAN:
