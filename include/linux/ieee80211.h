@@ -1283,6 +1283,22 @@ struct ieee80211_wmm_param_ie {
 	struct ieee80211_wmm_ac_param ac[4];
 } __packed;
 
+/**
+ * struct ieee80211_edca_param_set - EDCA Parameter Set element
+ *
+ * This structure is the "EDCA Parameter Set element" as described in
+ * IEEE Std 802.11-2024 section 9.4.2.27, without its element header.
+ *
+ * @qos_info: QoS Info field
+ * @update_edca_info: Update EDCA Info field, reserved outside S1G
+ * @ac: AC_BE, AC_BK, AC_VI and AC_VO Parameter Record fields
+ */
+struct ieee80211_edca_param_set {
+	u8 qos_info;
+	u8 update_edca_info;
+	struct ieee80211_wmm_ac_param ac[4];
+} __packed;
+
 /* Control frames */
 struct ieee80211_rts {
 	__le16 frame_control;
