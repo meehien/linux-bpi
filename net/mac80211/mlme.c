@@ -3076,6 +3076,9 @@ static void ieee80211_chswitch_post_beacon(struct ieee80211_link_data *link)
 		return;
 	}
 
+	if (sdata->u.mgd.epcs.enabled)
+		ieee80211_mgd_set_link_qos_params(link);
+
 	ap_sta = sta_info_get(sdata, sdata->vif.cfg.ap_addr);
 	if (WARN_ON(!ap_sta))
 		return;
@@ -4160,49 +4163,35 @@ void ieee80211_mgd_set_link_qos_params(struct ieee80211_link_data *link)
 }
 
 /* MLME */
+static const struct ieee80211_he_mu_edca_param_ac_rec *
+ieee80211_mu_edca_ac_rec(const struct ieee80211_mu_edca_param_set *mu_edca,
+			 int ac)
+{
+	switch (ac) {
+	case IEEE80211_AC_BK:
+		return &mu_edca->ac_bk;
+	case IEEE80211_AC_VI:
+		return &mu_edca->ac_vi;
+	case IEEE80211_AC_VO:
+		return &mu_edca->ac_vo;
+	default:
+		return &mu_edca->ac_be;
+	}
+}
+
 static bool
-_ieee80211_sta_wmm_params(struct ieee80211_local *local,
-			  struct ieee80211_link_data *link,
-			  const u8 *wmm_param, size_t wmm_param_len,
-			  const struct ieee80211_mu_edca_param_set *mu_edca)
+ieee80211_sta_ac_params(struct ieee80211_link_data *link,
+			const u8 *pos, size_t left,
+			const struct ieee80211_mu_edca_param_set *mu_edca)
 {
 	struct ieee80211_sub_if_data *sdata = link->sdata;
 	struct ieee80211_tx_queue_params params[IEEE80211_NUM_ACS];
 	struct ieee80211_if_managed *ifmgd = &sdata->u.mgd;
-	size_t left;
-	int count, mu_edca_count, ac;
-	const u8 *pos;
 	u8 uapsd_queues = 0;
-
-	if (!local->ops->conf_tx)
-		return false;
-
-	if (local->hw.queues < IEEE80211_NUM_ACS)
-		return false;
-
-	if (!wmm_param)
-		return false;
-
-	if (wmm_param_len < 8 || wmm_param[5] /* version */ != 1)
-		return false;
+	int ac;
 
 	if (ifmgd->flags & IEEE80211_STA_UAPSD_ENABLED)
 		uapsd_queues = ifmgd->uapsd_queues;
-
-	count = wmm_param[6] & 0x0f;
-	/* -1 is the initial value of ifmgd->mu_edca_last_param_set.
-	 * if mu_edca was preset before and now it disappeared tell
-	 * the driver about it.
-	 */
-	mu_edca_count = mu_edca ? mu_edca->mu_qos_info & 0x0f : -1;
-	if (count == link->u.mgd.wmm_last_param_set &&
-	    mu_edca_count == link->u.mgd.mu_edca_last_param_set)
-		return false;
-	link->u.mgd.wmm_last_param_set = count;
-	link->u.mgd.mu_edca_last_param_set = mu_edca_count;
-
-	pos = wmm_param + 8;
-	left = wmm_param_len - 8;
 
 	memset(&params, 0, sizeof(params));
 
@@ -4219,9 +4208,6 @@ _ieee80211_sta_wmm_params(struct ieee80211_local *local,
 				sdata->wmm_acm |= BIT(1) | BIT(2); /* BK/- */
 			if (uapsd_queues & IEEE80211_WMM_IE_STA_QOSINFO_AC_BK)
 				uapsd = true;
-			params[ac].mu_edca = !!mu_edca;
-			if (mu_edca)
-				params[ac].mu_edca_param_rec = mu_edca->ac_bk;
 			break;
 		case 2: /* AC_VI */
 			ac = IEEE80211_AC_VI;
@@ -4229,9 +4215,6 @@ _ieee80211_sta_wmm_params(struct ieee80211_local *local,
 				sdata->wmm_acm |= BIT(4) | BIT(5); /* CL/VI */
 			if (uapsd_queues & IEEE80211_WMM_IE_STA_QOSINFO_AC_VI)
 				uapsd = true;
-			params[ac].mu_edca = !!mu_edca;
-			if (mu_edca)
-				params[ac].mu_edca_param_rec = mu_edca->ac_vi;
 			break;
 		case 3: /* AC_VO */
 			ac = IEEE80211_AC_VO;
@@ -4239,9 +4222,6 @@ _ieee80211_sta_wmm_params(struct ieee80211_local *local,
 				sdata->wmm_acm |= BIT(6) | BIT(7); /* VO/NC */
 			if (uapsd_queues & IEEE80211_WMM_IE_STA_QOSINFO_AC_VO)
 				uapsd = true;
-			params[ac].mu_edca = !!mu_edca;
-			if (mu_edca)
-				params[ac].mu_edca_param_rec = mu_edca->ac_vo;
 			break;
 		case 0: /* AC_BE */
 		default:
@@ -4250,11 +4230,13 @@ _ieee80211_sta_wmm_params(struct ieee80211_local *local,
 				sdata->wmm_acm |= BIT(0) | BIT(3); /* BE/EE */
 			if (uapsd_queues & IEEE80211_WMM_IE_STA_QOSINFO_AC_BE)
 				uapsd = true;
-			params[ac].mu_edca = !!mu_edca;
-			if (mu_edca)
-				params[ac].mu_edca_param_rec = mu_edca->ac_be;
 			break;
 		}
+
+		params[ac].mu_edca = !!mu_edca;
+		if (mu_edca)
+			params[ac].mu_edca_param_rec =
+				*ieee80211_mu_edca_ac_rec(mu_edca, ac);
 
 		params[ac].aifs = pos[0] & 0x0f;
 
@@ -4294,6 +4276,44 @@ _ieee80211_sta_wmm_params(struct ieee80211_local *local,
 		link->tx_conf[ac] = params[ac];
 
 	return true;
+}
+
+static bool ieee80211_sta_can_conf_tx(struct ieee80211_local *local)
+{
+	return local->ops->conf_tx && local->hw.queues >= IEEE80211_NUM_ACS;
+}
+
+static bool
+_ieee80211_sta_wmm_params(struct ieee80211_local *local,
+			  struct ieee80211_link_data *link,
+			  const u8 *wmm_param, size_t wmm_param_len,
+			  const struct ieee80211_mu_edca_param_set *mu_edca)
+{
+	int count, mu_edca_count;
+
+	if (!ieee80211_sta_can_conf_tx(local))
+		return false;
+
+	if (!wmm_param)
+		return false;
+
+	if (wmm_param_len < 8 || wmm_param[5] /* version */ != 1)
+		return false;
+
+	count = wmm_param[6] & 0x0f;
+	/* -1 is the initial value of ifmgd->mu_edca_last_param_set.
+	 * if mu_edca was preset before and now it disappeared tell
+	 * the driver about it.
+	 */
+	mu_edca_count = mu_edca ? mu_edca->mu_qos_info & 0x0f : -1;
+	if (count == link->u.mgd.wmm_last_param_set &&
+	    mu_edca_count == link->u.mgd.mu_edca_last_param_set)
+		return false;
+	link->u.mgd.wmm_last_param_set = count;
+	link->u.mgd.mu_edca_last_param_set = mu_edca_count;
+
+	return ieee80211_sta_ac_params(link, wmm_param + 8, wmm_param_len - 8,
+				       mu_edca);
 }
 
 static bool
@@ -11836,20 +11856,92 @@ int ieee80211_mgd_set_epcs(struct ieee80211_sub_if_data *sdata, bool enable)
 	return 0;
 }
 
-static void ieee80211_ml_epcs(struct ieee80211_sub_if_data *sdata,
-			      struct ieee802_11_elems *elems)
+static bool ieee80211_epcs_ac_params(struct ieee80211_link_data *link,
+				     const struct ieee802_11_elems *elems)
+{
+	const struct ieee80211_edca_param_set *edca = elems->edca_param_set;
+
+	if (edca)
+		return ieee80211_sta_ac_params(link, (const u8 *)edca->ac,
+					       sizeof(edca->ac),
+					       elems->mu_edca_param_set);
+
+	if (elems->wmm_param && elems->wmm_param_len >= 8 &&
+	    elems->wmm_param[5] /* version */ == 1)
+		return ieee80211_sta_ac_params(link, elems->wmm_param + 8,
+					       elems->wmm_param_len - 8,
+					       elems->mu_edca_param_set);
+
+	return false;
+}
+
+static void ieee80211_epcs_default_ac_params(struct ieee80211_link_data *link)
+{
+	/*
+	 * IEEE Std 802.11-2024 Table 9-194; the EHT PHY falls under "Other
+	 * PHYs", whose TXOP limit is 0.
+	 */
+	static const struct ieee80211_tx_queue_params dflt[IEEE80211_NUM_ACS] = {
+		[IEEE80211_AC_VO] = { .cw_min = 3, .cw_max = 7, .aifs = 2 },
+		[IEEE80211_AC_VI] = { .cw_min = 7, .cw_max = 15, .aifs = 2 },
+		[IEEE80211_AC_BE] = { .cw_min = 15, .cw_max = 1023, .aifs = 3 },
+		[IEEE80211_AC_BK] = { .cw_min = 15, .cw_max = 1023, .aifs = 7 },
+	};
+	struct ieee80211_sub_if_data *sdata = link->sdata;
+	struct ieee80211_if_managed *ifmgd = &sdata->u.mgd;
+	int ac;
+
+	for (ac = 0; ac < IEEE80211_NUM_ACS; ac++) {
+		struct ieee80211_tx_queue_params params = dflt[ac];
+
+		params.uapsd = (ifmgd->flags & IEEE80211_STA_UAPSD_ENABLED) &&
+			       (ifmgd->uapsd_queues &
+				ieee80211_ac_to_qos_mask[ac]);
+		link->tx_conf[ac] = params;
+	}
+}
+
+static void ieee80211_epcs_link_edca(struct ieee80211_link_data *link,
+				     const struct ieee802_11_elems *elems)
+{
+	const struct ieee80211_mu_edca_param_set *mu_edca =
+		elems ? elems->mu_edca_param_set : NULL;
+	struct ieee80211_tx_queue_params prev[IEEE80211_NUM_ACS];
+	int ac;
+
+	/* so that the teardown takes the set of the Beacon frame again */
+	link->u.mgd.wmm_last_param_set = -1;
+	link->u.mgd.mu_edca_last_param_set = -1;
+
+	memcpy(prev, link->tx_conf, sizeof(prev));
+	if (!elems || !ieee80211_epcs_ac_params(link, elems))
+		ieee80211_epcs_default_ac_params(link);
+
+	/* only an MU EDCA Parameter Set element of the profile changes them */
+	for (ac = 0; ac < IEEE80211_NUM_ACS; ac++) {
+		struct ieee80211_tx_queue_params *p = &link->tx_conf[ac];
+
+		p->mu_edca = mu_edca || prev[ac].mu_edca;
+		p->mu_edca_param_rec = mu_edca ?
+			*ieee80211_mu_edca_ac_rec(mu_edca, ac) :
+			prev[ac].mu_edca_param_rec;
+	}
+
+	ieee80211_mgd_set_link_qos_params(link);
+	link->conf->qos = true;
+	ieee80211_link_info_change_notify(link->sdata, link, BSS_CHANGED_QOS);
+}
+
+static u16 ieee80211_ml_epcs_profiles(struct ieee80211_sub_if_data *sdata,
+				      struct ieee802_11_elems *elems)
 {
 	const struct element *sub;
 	size_t scratch_len = elems->ml_epcs_len;
 	u8 *scratch __free(kfree) = kzalloc(scratch_len, GFP_KERNEL);
+	u16 links = 0;
 
-	lockdep_assert_wiphy(sdata->local->hw.wiphy);
-
-	if (!ieee80211_vif_is_mld(&sdata->vif) || !elems->ml_epcs)
-		return;
-
-	if (WARN_ON(!scratch))
-		return;
+	if (!elems->ml_epcs || WARN_ON(!scratch))
+		return 0;
 
 	/* Directly parse the sub elements as the common information doesn't
 	 * hold any useful information.
@@ -11893,15 +11985,34 @@ static void ieee80211_ml_epcs(struct ieee80211_sub_if_data *sdata,
 						    IEEE80211_FTYPE_MGMT |
 						    IEEE80211_STYPE_ACTION,
 						    NULL);
-		if (!link_elems)
-			continue;
+		ieee80211_epcs_link_edca(link, link_elems);
+		links |= BIT(link_id);
+	}
 
-		if (ieee80211_sta_wmm_params(sdata->local, link,
-					     link_elems->wmm_param,
-					     link_elems->wmm_param_len,
-					     link_elems->mu_edca_param_set))
-			ieee80211_link_info_change_notify(sdata, link,
-							  BSS_CHANGED_QOS);
+	return links;
+}
+
+static void ieee80211_ml_epcs(struct ieee80211_sub_if_data *sdata,
+			      struct ieee802_11_elems *elems)
+{
+	unsigned long links;
+	unsigned int link_id;
+
+	lockdep_assert_wiphy(sdata->local->hw.wiphy);
+
+	if (!ieee80211_vif_is_mld(&sdata->vif) ||
+	    !ieee80211_sta_can_conf_tx(sdata->local))
+		return;
+
+	links = sdata->vif.valid_links &
+		~ieee80211_ml_epcs_profiles(sdata, elems);
+
+	for_each_set_bit(link_id, &links, IEEE80211_MLD_MAX_NUM_LINKS) {
+		struct ieee80211_link_data *link;
+
+		link = sdata_dereference(sdata->link[link_id], sdata);
+		if (link)
+			ieee80211_epcs_link_edca(link, NULL);
 	}
 }
 

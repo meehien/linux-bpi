@@ -1947,6 +1947,7 @@ struct ieee802_11_elems {
 	const u8 *ext_supp_rates;
 	const u8 *wmm_info;
 	const u8 *wmm_param;
+	const struct ieee80211_edca_param_set *edca_param_set;
 	const struct ieee80211_ht_cap *ht_cap_elem;
 	const struct ieee80211_ht_operation *ht_operation;
 	const struct ieee80211_vht_cap *vht_cap_elem;
