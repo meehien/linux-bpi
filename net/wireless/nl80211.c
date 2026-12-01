@@ -668,6 +668,18 @@ nl80211_mbssid_crit_update_policy[NL80211_MBSSID_CRIT_UPDATE_ATTR_MAX + 1] = {
 };
 
 static const struct nla_policy
+nl80211_broadcast_twt_policy[NL80211_BROADCAST_TWT_ATTR_MAX + 1] = {
+	[NL80211_BROADCAST_TWT_ATTR_ID] = NLA_POLICY_MAX(NLA_U8, 31),
+	[NL80211_BROADCAST_TWT_ATTR_MIN_WAKE_DUR] = NLA_POLICY_MIN(NLA_U8, 1),
+	[NL80211_BROADCAST_TWT_ATTR_MANTISSA] = NLA_POLICY_MIN(NLA_U16, 1),
+	[NL80211_BROADCAST_TWT_ATTR_EXPONENT] = NLA_POLICY_MAX(NLA_U8, 31),
+	[NL80211_BROADCAST_TWT_ATTR_TRIGGER] = { .type = NLA_FLAG },
+	[NL80211_BROADCAST_TWT_ATTR_FLOW_TYPE] = { .type = NLA_FLAG },
+	[NL80211_BROADCAST_TWT_ATTR_RECOMMENDATION] = NLA_POLICY_MAX(NLA_U8, 3),
+	[NL80211_BROADCAST_TWT_ATTR_PERSISTENCE] = NLA_POLICY_MIN(NLA_U8, 255),
+};
+
+static const struct nla_policy
 nl80211_sta_wme_policy[NL80211_STA_WME_MAX + 1] = {
 	[NL80211_STA_WME_UAPSD_QUEUES] = { .type = NLA_U8 },
 	[NL80211_STA_WME_MAX_SP] = { .type = NLA_U8 },
@@ -1154,6 +1166,8 @@ static const struct nla_policy nl80211_policy[NUM_NL80211_ATTR] = {
 		NLA_POLICY_NESTED_ARRAY(nl80211_policy),
 	[NL80211_ATTR_MBSSID_CRIT_UPDATE] =
 		NLA_POLICY_NESTED_ARRAY(nl80211_mbssid_crit_update_policy),
+	[NL80211_ATTR_BROADCAST_TWT_PARAMS] =
+		NLA_POLICY_NESTED(nl80211_broadcast_twt_policy),
 };
 
 /* policy for the key attributes */
@@ -20093,6 +20107,110 @@ nl80211_adv_ttlm_request(struct sk_buff *skb, struct genl_info *info)
 	return err;
 }
 
+static int nl80211_broadcast_twt_parse(struct genl_info *info,
+				       struct nlattr **tb,
+				       unsigned int *link_id)
+{
+	struct cfg80211_registered_device *rdev = info->user_ptr[0];
+	struct net_device *dev = info->user_ptr[1];
+	struct wireless_dev *wdev = dev->ieee80211_ptr;
+	int err;
+
+	if (!wiphy_ext_feature_isset(&rdev->wiphy,
+				     NL80211_EXT_FEATURE_AP_BCAST_TWT))
+		return -EOPNOTSUPP;
+
+	if (wdev->iftype != NL80211_IFTYPE_AP)
+		return -EOPNOTSUPP;
+
+	if (!info->attrs[NL80211_ATTR_BROADCAST_TWT_PARAMS])
+		return -EINVAL;
+
+	*link_id = nl80211_link_id(info->attrs);
+	if (!wdev->links[*link_id].ap.beacon_interval)
+		return -ENOLINK;
+
+	err = nla_parse_nested(tb, NL80211_BROADCAST_TWT_ATTR_MAX,
+			       info->attrs[NL80211_ATTR_BROADCAST_TWT_PARAMS],
+			       nl80211_broadcast_twt_policy, info->extack);
+	if (err)
+		return err;
+
+	if (!tb[NL80211_BROADCAST_TWT_ATTR_ID])
+		return -EINVAL;
+
+	return 0;
+}
+
+static int nl80211_add_broadcast_twt(struct sk_buff *skb,
+				     struct genl_info *info)
+{
+	struct cfg80211_registered_device *rdev = info->user_ptr[0];
+	struct nlattr *tb[NL80211_BROADCAST_TWT_ATTR_MAX + 1];
+	struct cfg80211_broadcast_twt_settings settings = {};
+	struct net_device *dev = info->user_ptr[1];
+	unsigned int link_id;
+	int err;
+
+	err = nl80211_broadcast_twt_parse(info, tb, &link_id);
+	if (err)
+		return err;
+
+	if (!tb[NL80211_BROADCAST_TWT_ATTR_MIN_WAKE_DUR] ||
+	    !tb[NL80211_BROADCAST_TWT_ATTR_MANTISSA] ||
+	    !tb[NL80211_BROADCAST_TWT_ATTR_EXPONENT])
+		return -EINVAL;
+
+	settings.id = nla_get_u8(tb[NL80211_BROADCAST_TWT_ATTR_ID]);
+	settings.min_wake_dur =
+		nla_get_u8(tb[NL80211_BROADCAST_TWT_ATTR_MIN_WAKE_DUR]);
+	settings.mantissa = nla_get_u16(tb[NL80211_BROADCAST_TWT_ATTR_MANTISSA]);
+	settings.exp = nla_get_u8(tb[NL80211_BROADCAST_TWT_ATTR_EXPONENT]);
+	if (!IS_ALIGNED((u64)settings.mantissa << settings.exp, 1024)) {
+		NL_SET_ERR_MSG_ATTR(info->extack,
+				    tb[NL80211_BROADCAST_TWT_ATTR_MANTISSA],
+				    "TWT Wake Interval is not a multiple of 1024 us");
+		return -EINVAL;
+	}
+
+	settings.trigger = nla_get_flag(tb[NL80211_BROADCAST_TWT_ATTR_TRIGGER]);
+	settings.unannounced =
+		nla_get_flag(tb[NL80211_BROADCAST_TWT_ATTR_FLOW_TYPE]);
+	settings.recommendation =
+		nla_get_u8_default(tb[NL80211_BROADCAST_TWT_ATTR_RECOMMENDATION],
+				   0);
+	settings.persistence =
+		nla_get_u8_default(tb[NL80211_BROADCAST_TWT_ATTR_PERSISTENCE],
+				   255);
+
+	if ((settings.recommendation == 1 || settings.recommendation == 2) &&
+	    !settings.trigger) {
+		NL_SET_ERR_MSG_ATTR(info->extack,
+				    tb[NL80211_BROADCAST_TWT_ATTR_RECOMMENDATION],
+				    "Broadcast TWT Recommendation needs trigger-enabled service periods");
+		return -EINVAL;
+	}
+
+	return rdev_add_btwt(rdev, dev, link_id, &settings);
+}
+
+static int nl80211_del_broadcast_twt(struct sk_buff *skb,
+				     struct genl_info *info)
+{
+	struct cfg80211_registered_device *rdev = info->user_ptr[0];
+	struct nlattr *tb[NL80211_BROADCAST_TWT_ATTR_MAX + 1];
+	struct net_device *dev = info->user_ptr[1];
+	unsigned int link_id;
+	int err;
+
+	err = nl80211_broadcast_twt_parse(info, tb, &link_id);
+	if (err)
+		return err;
+
+	return rdev_del_btwt(rdev, dev, link_id,
+			     nla_get_u8(tb[NL80211_BROADCAST_TWT_ATTR_ID]));
+}
+
 static int nl80211_assoc_ml_reconf(struct sk_buff *skb, struct genl_info *info)
 {
 	struct cfg80211_registered_device *rdev = info->user_ptr[0];
@@ -21559,6 +21677,20 @@ static const struct genl_small_ops nl80211_small_ops[] = {
 		.doit = nl80211_nan_set_peer_sched,
 		.flags = GENL_ADMIN_PERM,
 		.internal_flags = IFLAGS(NL80211_FLAG_NEED_WDEV_UP),
+	},
+	{
+		.cmd = NL80211_CMD_ADD_BROADCAST_TWT,
+		.doit = nl80211_add_broadcast_twt,
+		.flags = GENL_UNS_ADMIN_PERM,
+		.internal_flags = IFLAGS(NL80211_FLAG_NEED_NETDEV_UP |
+					 NL80211_FLAG_MLO_VALID_LINK_ID),
+	},
+	{
+		.cmd = NL80211_CMD_DEL_BROADCAST_TWT,
+		.doit = nl80211_del_broadcast_twt,
+		.flags = GENL_UNS_ADMIN_PERM,
+		.internal_flags = IFLAGS(NL80211_FLAG_NEED_NETDEV_UP |
+					 NL80211_FLAG_MLO_VALID_LINK_ID),
 	},
 };
 

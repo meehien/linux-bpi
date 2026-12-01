@@ -3317,6 +3317,65 @@ TRACE_EVENT(rdev_adv_ttlm_cancel,
 		  WIPHY_PR_ARG, NETDEV_PR_ARG, __entry->cookie)
 );
 
+TRACE_EVENT(rdev_add_btwt,
+	TP_PROTO(struct wiphy *wiphy, struct net_device *netdev,
+		 unsigned int link_id,
+		 const struct cfg80211_broadcast_twt_settings *settings),
+	TP_ARGS(wiphy, netdev, link_id, settings),
+	TP_STRUCT__entry(
+		WIPHY_ENTRY
+		NETDEV_ENTRY
+		__field(unsigned int, link_id)
+		__field(u8, id)
+		__field(u8, min_wake_dur)
+		__field(u16, mantissa)
+		__field(u8, exp)
+		__field(bool, trigger)
+		__field(bool, unannounced)
+		__field(u8, recommendation)
+		__field(u8, persistence)
+	),
+	TP_fast_assign(
+		WIPHY_ASSIGN;
+		NETDEV_ASSIGN;
+		__entry->link_id = link_id;
+		__entry->id = settings->id;
+		__entry->min_wake_dur = settings->min_wake_dur;
+		__entry->mantissa = settings->mantissa;
+		__entry->exp = settings->exp;
+		__entry->trigger = settings->trigger;
+		__entry->unannounced = settings->unannounced;
+		__entry->recommendation = settings->recommendation;
+		__entry->persistence = settings->persistence;
+	),
+	TP_printk(WIPHY_PR_FMT ", " NETDEV_PR_FMT
+		  ", link: %u, id: %u, min wake dur: %u, mantissa: %u, exp: %u, trigger: %d, unannounced: %d, recommendation: %u, persistence: %u",
+		  WIPHY_PR_ARG, NETDEV_PR_ARG, __entry->link_id, __entry->id,
+		  __entry->min_wake_dur, __entry->mantissa, __entry->exp,
+		  __entry->trigger, __entry->unannounced,
+		  __entry->recommendation, __entry->persistence)
+);
+
+TRACE_EVENT(rdev_del_btwt,
+	TP_PROTO(struct wiphy *wiphy, struct net_device *netdev,
+		 unsigned int link_id, u8 id),
+	TP_ARGS(wiphy, netdev, link_id, id),
+	TP_STRUCT__entry(
+		WIPHY_ENTRY
+		NETDEV_ENTRY
+		__field(unsigned int, link_id)
+		__field(u8, id)
+	),
+	TP_fast_assign(
+		WIPHY_ASSIGN;
+		NETDEV_ASSIGN;
+		__entry->link_id = link_id;
+		__entry->id = id;
+	),
+	TP_printk(WIPHY_PR_FMT ", " NETDEV_PR_FMT ", link: %u, id: %u",
+		  WIPHY_PR_ARG, NETDEV_PR_ARG, __entry->link_id, __entry->id)
+);
+
 TRACE_EVENT(rdev_set_epcs,
 	TP_PROTO(struct wiphy *wiphy, struct net_device *netdev,
 		 bool val),

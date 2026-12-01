@@ -1963,6 +1963,34 @@ struct cfg80211_adv_ttlm_event {
 };
 
 /**
+ * struct cfg80211_broadcast_twt_settings - broadcast TWT schedule of an AP
+ *
+ * Used with %NL80211_CMD_ADD_BROADCAST_TWT, see
+ * &enum nl80211_broadcast_twt_attrs.
+ *
+ * @id: Broadcast TWT ID, 0 to 31
+ * @min_wake_dur: Nominal Minimum TWT Wake Duration, in units of 256 us
+ * @mantissa: TWT Wake Interval Mantissa
+ * @exp: TWT Wake Interval Exponent; the wake interval in us is
+ *	@mantissa * 2^@exp, a multiple of 1024
+ * @trigger: the service periods hold Trigger frames
+ * @unannounced: the service periods are unannounced
+ * @recommendation: Broadcast TWT Recommendation, 0 to 3; 1 and 2 only with
+ *	@trigger
+ * @persistence: Broadcast TWT Persistence, 255 (present until deleted)
+ */
+struct cfg80211_broadcast_twt_settings {
+	u8 id;
+	u8 min_wake_dur;
+	u16 mantissa;
+	u8 exp;
+	bool trigger;
+	bool unannounced;
+	u8 recommendation;
+	u8 persistence;
+};
+
+/**
  * struct station_parameters - station parameters
  *
  * Used to change and create a new station.
@@ -5689,6 +5717,14 @@ struct mgmt_frame_regs {
  *	associated non-AP MLD with the given MLD address; %NULL @params sets
  *	the default mapping. See %NL80211_CMD_SET_TID_TO_LINK_MAPPING.
  *	(invoked with the wiphy mutex held)
+ * @add_btwt: add a broadcast TWT schedule to an AP link, see
+ *	%NL80211_CMD_ADD_BROADCAST_TWT. cfg80211 checks that the link beacons.
+ *	The schedule ends when the link stops: the driver removes it in
+ *	@stop_ap, since cfg80211 does not call @del_btwt then.
+ *	(invoked with the wiphy mutex held)
+ * @del_btwt: delete the broadcast TWT schedule with the given Broadcast TWT
+ *	ID from an AP link, see %NL80211_CMD_DEL_BROADCAST_TWT.
+ *	(invoked with the wiphy mutex held)
  * @adv_ttlm_request: advertise a TID-to-link mapping of an AP MLD, see
  *	%NL80211_CMD_ADV_TTLM_REQUEST. cfg80211 calls it only while no mapping
  *	is requested or established. The driver reports each step with
@@ -6108,6 +6144,11 @@ struct cfg80211_ops {
 	int	(*set_sta_ttlm)(struct wiphy *wiphy, struct net_device *dev,
 				const u8 *mac,
 				struct cfg80211_ttlm_params *params);
+	int	(*add_btwt)(struct wiphy *wiphy, struct net_device *dev,
+			    unsigned int link_id,
+			    const struct cfg80211_broadcast_twt_settings *settings);
+	int	(*del_btwt)(struct wiphy *wiphy, struct net_device *dev,
+			    unsigned int link_id, u8 id);
 	int	(*adv_ttlm_request)(struct wiphy *wiphy, struct net_device *dev,
 				    struct cfg80211_adv_ttlm_params *params);
 	void	(*adv_ttlm_cancel)(struct wiphy *wiphy, struct net_device *dev,

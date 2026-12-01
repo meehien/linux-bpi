@@ -1657,6 +1657,21 @@
  *	restart, the driver can report the start again, with the timing of the
  *	new count.
  *
+ * @NL80211_CMD_ADD_BROADCAST_TWT: Add a broadcast TWT schedule to the AP link
+ *	given by %NL80211_ATTR_MLO_LINK_ID, with the parameters in
+ *	%NL80211_ATTR_BROADCAST_TWT_PARAMS. The Broadcast TWT ID must not be
+ *	in use on the link, and the TWT Wake Interval must be a multiple of
+ *	1024 us. User space puts the broadcast TWT element in the Beacon
+ *	frames; the driver or mac80211 keeps its Target Wake Time fields
+ *	current. The schedule ends when the AP link stops, for
+ *	example at %NL80211_CMD_STOP_AP, at the removal of the link, when the
+ *	interface goes down, or at a suspend without WoWLAN. See
+ *	%NL80211_EXT_FEATURE_AP_BCAST_TWT.
+ * @NL80211_CMD_DEL_BROADCAST_TWT: Delete the broadcast TWT schedule whose
+ *	Broadcast TWT ID %NL80211_ATTR_BROADCAST_TWT_PARAMS gives from the AP
+ *	link given by %NL80211_ATTR_MLO_LINK_ID. The members of the schedule
+ *	lose their membership.
+ *
  * @NL80211_CMD_MAX: highest used command number
  * @__NL80211_CMD_AFTER_LAST: internal use
  */
@@ -1955,6 +1970,9 @@ enum nl80211_commands {
 	NL80211_CMD_ADV_TTLM_ENDED,
 
 	NL80211_CMD_AP_REMOVAL_TIMER_STARTED,
+
+	NL80211_CMD_ADD_BROADCAST_TWT,
+	NL80211_CMD_DEL_BROADCAST_TWT,
 
 	/* add new commands above here */
 
@@ -3512,6 +3530,11 @@ enum nl80211_commands {
  *	%NL80211_CMD_COLOR_CHANGE_REQUEST, see
  *	%NL80211_EXT_FEATURE_MBSSID_CRIT_UPDATE.
  *
+ * @NL80211_ATTR_BROADCAST_TWT_PARAMS: Nested attribute with the parameters
+ *	of a broadcast TWT schedule, see &enum nl80211_broadcast_twt_attrs.
+ *	Used with %NL80211_CMD_ADD_BROADCAST_TWT and
+ *	%NL80211_CMD_DEL_BROADCAST_TWT.
+ *
  * @NUM_NL80211_ATTR: total number of nl80211_attrs available
  * @NL80211_ATTR_MAX: highest attribute number currently defined
  * @__NL80211_ATTR_AFTER_LAST: internal use
@@ -4137,6 +4160,8 @@ enum nl80211_attrs {
 	NL80211_ATTR_CNTDWN_OFFS_STA_PROF,
 
 	NL80211_ATTR_MBSSID_CRIT_UPDATE,
+
+	NL80211_ATTR_BROADCAST_TWT_PARAMS,
 
 	/* add attributes here, update the policy in nl80211.c */
 
@@ -7652,6 +7677,11 @@ enum nl80211_feature_flags {
  * @NL80211_EXT_FEATURE_EPCS_STA_RESP: On a station interface, user space
  *	answers an EPCS Priority Access Enable Request of the AP MLD with
  *	%NL80211_CMD_EPCS_CFG.
+ * @NL80211_EXT_FEATURE_AP_BCAST_TWT: The driver supports broadcast TWT
+ *	schedules on an AP (IEEE 802.11-2024, 26.8.3), set with
+ *	%NL80211_CMD_ADD_BROADCAST_TWT and %NL80211_CMD_DEL_BROADCAST_TWT, and
+ *	keeps the Target Wake Time field of each broadcast TWT parameter set of
+ *	a schedule current in the Beacon frames of the link.
  *
  * @NUM_NL80211_EXT_FEATURES: number of extended features.
  * @MAX_NL80211_EXT_FEATURES: highest extended feature index.
@@ -7747,6 +7777,7 @@ enum nl80211_ext_feature_index {
 	NL80211_EXT_FEATURE_MBSSID_CRIT_UPDATE,
 	NL80211_EXT_FEATURE_AP_EPCS,
 	NL80211_EXT_FEATURE_EPCS_STA_RESP,
+	NL80211_EXT_FEATURE_AP_BCAST_TWT,
 
 	/* add new features before the definition below */
 	NUM_NL80211_EXT_FEATURES,
@@ -9684,5 +9715,51 @@ enum nl80211_nan_peer_map_attrs {
 };
 
 #define NL80211_NAN_SCHED_NOT_AVAIL_SLOT 0xff
+
+/**
+ * enum nl80211_broadcast_twt_attrs - parameters of a broadcast TWT schedule
+ *
+ * Nested in %NL80211_ATTR_BROADCAST_TWT_PARAMS. The service periods of a
+ * schedule are the TWT Wake Interval apart.
+ *
+ * @__NL80211_BROADCAST_TWT_ATTR_INVALID: Invalid
+ * @NL80211_BROADCAST_TWT_ATTR_ID: (u8) Broadcast TWT ID, 0 to 31. The only
+ *	attribute of %NL80211_CMD_DEL_BROADCAST_TWT.
+ * @NL80211_BROADCAST_TWT_ATTR_MIN_WAKE_DUR: (u8) Nominal Minimum TWT Wake
+ *	Duration in units of 256 us, at least 1
+ * @NL80211_BROADCAST_TWT_ATTR_MANTISSA: (u16) TWT Wake Interval Mantissa,
+ *	at least 1
+ * @NL80211_BROADCAST_TWT_ATTR_EXPONENT: (u8) TWT Wake Interval Exponent,
+ *	0 to 31; the TWT Wake Interval in us is the mantissa times 2 to the
+ *	power of the exponent, and must be a multiple of 1024
+ * @NL80211_BROADCAST_TWT_ATTR_TRIGGER: (flag) the service periods are
+ *	trigger-enabled
+ * @NL80211_BROADCAST_TWT_ATTR_FLOW_TYPE: (flag) the service periods are
+ *	unannounced
+ * @NL80211_BROADCAST_TWT_ATTR_RECOMMENDATION: (u8) Broadcast TWT
+ *	Recommendation, 0 to 3; 0 if absent. 1 and 2 need
+ *	%NL80211_BROADCAST_TWT_ATTR_TRIGGER.
+ * @NL80211_BROADCAST_TWT_ATTR_PERSISTENCE: (u8) Broadcast TWT Persistence;
+ *	only 255, a schedule that lasts until it is deleted, is supported, and
+ *	255 if absent
+ * @__NL80211_BROADCAST_TWT_ATTR_LAST: Internal
+ * @NL80211_BROADCAST_TWT_ATTR_MAX: Highest broadcast TWT attribute
+ */
+enum nl80211_broadcast_twt_attrs {
+	__NL80211_BROADCAST_TWT_ATTR_INVALID,
+
+	NL80211_BROADCAST_TWT_ATTR_ID,
+	NL80211_BROADCAST_TWT_ATTR_MIN_WAKE_DUR,
+	NL80211_BROADCAST_TWT_ATTR_MANTISSA,
+	NL80211_BROADCAST_TWT_ATTR_EXPONENT,
+	NL80211_BROADCAST_TWT_ATTR_TRIGGER,
+	NL80211_BROADCAST_TWT_ATTR_FLOW_TYPE,
+	NL80211_BROADCAST_TWT_ATTR_RECOMMENDATION,
+	NL80211_BROADCAST_TWT_ATTR_PERSISTENCE,
+
+	/* keep last */
+	__NL80211_BROADCAST_TWT_ATTR_LAST,
+	NL80211_BROADCAST_TWT_ATTR_MAX = __NL80211_BROADCAST_TWT_ATTR_LAST - 1,
+};
 
 #endif /* __LINUX_NL80211_H */

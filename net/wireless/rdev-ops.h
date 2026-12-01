@@ -1672,6 +1672,37 @@ rdev_adv_ttlm_cancel(struct cfg80211_registered_device *rdev,
 	trace_rdev_return_void(wiphy);
 }
 
+static inline int
+rdev_add_btwt(struct cfg80211_registered_device *rdev,
+	      struct net_device *dev, unsigned int link_id,
+	      const struct cfg80211_broadcast_twt_settings *settings)
+{
+	struct wiphy *wiphy = &rdev->wiphy;
+	int ret = -EOPNOTSUPP;
+
+	trace_rdev_add_btwt(wiphy, dev, link_id, settings);
+	if (rdev->ops->add_btwt)
+		ret = rdev->ops->add_btwt(wiphy, dev, link_id, settings);
+	trace_rdev_return_int(wiphy, ret);
+
+	return ret;
+}
+
+static inline int
+rdev_del_btwt(struct cfg80211_registered_device *rdev,
+	      struct net_device *dev, unsigned int link_id, u8 id)
+{
+	struct wiphy *wiphy = &rdev->wiphy;
+	int ret = -EOPNOTSUPP;
+
+	trace_rdev_del_btwt(wiphy, dev, link_id, id);
+	if (rdev->ops->del_btwt)
+		ret = rdev->ops->del_btwt(wiphy, dev, link_id, id);
+	trace_rdev_return_int(wiphy, ret);
+
+	return ret;
+}
+
 static inline u32
 rdev_get_radio_mask(struct cfg80211_registered_device *rdev,
 		    struct net_device *dev)
