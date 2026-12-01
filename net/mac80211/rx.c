@@ -3713,23 +3713,38 @@ ieee80211_rx_h_mgmt_check(struct ieee80211_rx_data *rx)
 	return ieee80211_drop_unencrypted_mgmt(rx);
 }
 
+/* a frame of a non-AP MLD can be for the affiliated STA of another link */
+static bool ieee80211_rx_btwt(struct ieee80211_rx_data *rx)
+{
+	struct ieee80211_link_data *link;
+
+	if (!rx->sta->sta.mlo)
+		return rcu_access_pointer(rx->link->u.ap.btwt);
+
+	for_each_link_data_rcu(rx->sdata, link)
+		if (rcu_access_pointer(link->u.ap.btwt))
+			return true;
+
+	return false;
+}
+
 static bool
 ieee80211_process_rx_twt_action(struct ieee80211_rx_data *rx)
 {
 	struct ieee80211_mgmt *mgmt = (struct ieee80211_mgmt *)rx->skb->data;
 	struct ieee80211_sub_if_data *sdata = rx->sdata;
+	bool itwt, btwt;
 
 	/* TWT actions are only supported in AP for the moment */
 	if (sdata->vif.type != NL80211_IFTYPE_AP)
 		return false;
 
-	if (!rx->local->ops->add_twt_setup)
-		return false;
-
-	if (!rx->link->conf->twt_responder)
-		return false;
-
 	if (!rx->sta)
+		return false;
+
+	itwt = rx->local->ops->add_twt_setup && rx->link->conf->twt_responder;
+	btwt = ieee80211_rx_btwt(rx);
+	if (!itwt && !btwt)
 		return false;
 
 	if (!ieee80211_is_our_addr(sdata, mgmt->da, NULL))
@@ -3753,13 +3768,28 @@ ieee80211_process_rx_twt_action(struct ieee80211_rx_data *rx)
 				   twt->length)
 			break;
 
-		return true; /* queue the frame */
-	}
-	case WLAN_S1G_TWT_TEARDOWN:
-		if (rx->skb->len < IEEE80211_MIN_ACTION_SIZE(action_code) + 1)
+		if (!(twt->control & IEEE80211_TWT_CONTROL_NEG_TYPE_BROADCAST) &&
+		    !itwt)
 			break;
 
 		return true; /* queue the frame */
+	}
+	case WLAN_S1G_TWT_TEARDOWN: {
+		bool bcast;
+		u8 flow;
+
+		if (rx->skb->len < IEEE80211_MIN_ACTION_SIZE(action_code) + 1)
+			break;
+
+		flow = mgmt->u.action.s1g.variable[0];
+		bcast = u8_get_bits(flow, IEEE80211_TWT_FLOW_NEG_TYPE) ==
+			IEEE80211_TWT_NEG_TYPE_BCAST_MEMBERSHIP;
+		if (!(flow & IEEE80211_TWT_FLOW_TEARDOWN_ALL) &&
+		    (bcast ? !btwt : !itwt))
+			break;
+
+		return true; /* queue the frame */
+	}
 	default:
 		break;
 	}

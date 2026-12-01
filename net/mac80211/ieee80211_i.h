@@ -112,6 +112,7 @@ enum ieee80211_status_data {
 	IEEE80211_STATUS_TYPE_NEG_TTLM	= 2,
 	IEEE80211_STATUS_TYPE_UHR_OMP	= 3,
 	IEEE80211_STATUS_TYPE_4ADDR_NULLFUNC = 4,
+	IEEE80211_STATUS_TYPE_TWT_LINK	= 5,
 	IEEE80211_STATUS_SUBDATA_MASK	= 0x1ff0,
 };
 
@@ -2567,6 +2568,11 @@ int ieee80211_btwt_add(struct ieee80211_link_data *link,
 int ieee80211_btwt_del(struct ieee80211_link_data *link, u8 id);
 void ieee80211_btwt_flush(struct ieee80211_link_data *link);
 void ieee80211_btwt_reconfig(struct ieee80211_link_data *link);
+void ieee80211_btwt_accept_twts(struct ieee80211_btwt_list *list, u8 *pos,
+				const u8 *end, u64 tsf);
+void ieee80211_btwt_sta_authorized(struct sta_info *sta, int link_id);
+void ieee80211_btwt_sta_remove(struct sta_info *sta, int link_id);
+void ieee80211_btwt_sta_reconfig(struct sta_info *sta);
 void ieee80211_s1g_cap_to_sta_s1g_cap(struct ieee80211_sub_if_data *sdata,
 				      const struct ieee80211_s1g_cap *s1g_cap_ie,
 				      struct link_sta_info *link_sta);

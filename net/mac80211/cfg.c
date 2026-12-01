@@ -6434,6 +6434,8 @@ ieee80211_add_link_station(struct wiphy *wiphy, struct net_device *dev,
 
 	/* ieee80211_sta_activate_link frees the link upon failure */
 	ret = ieee80211_sta_activate_link(sta, params->link_id);
+	if (!ret && test_sta_flag(sta, WLAN_STA_AUTHORIZED))
+		ieee80211_btwt_sta_authorized(sta, params->link_id);
 out:
 	if (ret)
 		ieee80211_apvlan_sync_sta_links(sta, sta->sta.valid_links);

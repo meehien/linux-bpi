@@ -483,6 +483,8 @@ struct ieee80211_fragment_cache {
  *	and set to the corresponding vif LinkId for MLD STA
  * @op_mode_nss: NSS limit as set by operating mode notification, or 0
  * @capa_nss: NSS limit as determined by local and peer capabilities
+ * @btwt_member: bitmap of the Broadcast TWT IDs of the broadcast TWT
+ *	schedules of the AP link of which the station link is a member
  * @link_hash_node: hash node for rhashtable
  * @sta: Points to the STA info
  * @gtk: group keys negotiated with this station, if any
@@ -532,6 +534,8 @@ struct link_sta_info {
 	u8 link_id;
 
 	u8 op_mode_nss, capa_nss;
+
+	u32 btwt_member;
 
 	struct rhlist_head link_hash_node;
 

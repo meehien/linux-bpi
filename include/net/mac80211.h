@@ -4471,9 +4471,10 @@ struct ieee80211_flow_stats {
  *	Returns a negative error code on failure.
  *	The callback can sleep.
  *
- * @get_tsf: Get the current TSF timer value from firmware/hardware. Currently,
- *	this is only used for IBSS mode BSSID merging and debugging. Is not a
- *	required function.
+ * @get_tsf: Get the current TSF timer value from firmware/hardware. This is
+ *	used for IBSS mode BSSID merging, for debugging and, without
+ *	@get_link_tsf, for the Target Wake Time field of a TWT Setup frame
+ *	that accepts a broadcast TWT request.
  *	The callback can sleep.
  *
  * @set_tsf: Set the TSF timer to the specified value in the firmware/hardware.
@@ -4491,6 +4492,12 @@ struct ieee80211_flow_stats {
  *	with other STAs in the IBSS. This is only used in IBSS mode. This
  *	function is optional if the firmware/hardware takes full care of
  *	TSF synchronization.
+ *	The callback can sleep.
+ *
+ * @get_link_tsf: Get the current TSF timer value of the given link from
+ *	firmware/hardware; @link_id is 0 for an interface that is not an MLD.
+ *	mac80211 uses it in place of @get_tsf for the Target Wake Time field
+ *	of a TWT Setup frame that accepts a broadcast TWT request.
  *	The callback can sleep.
  *
  * @tx_last_beacon: Determine whether the last IBSS beacon was sent by us.
@@ -4794,10 +4801,18 @@ struct ieee80211_flow_stats {
  * @add_btwt: Add a broadcast TWT schedule to an AP link, see
  *	%NL80211_CMD_ADD_BROADCAST_TWT. The driver can set @sched->start_tsf.
  *	mac80211 calls it again for each schedule after a hardware restart,
- *	with the @sched->start_tsf of the schedule. This callback can sleep.
+ *	with the @sched->start_tsf of the schedule. A driver that implements
+ *	this callback must also implement @get_link_tsf, or @get_tsf if it
+ *	does not support MLO. This callback can sleep.
  * @del_btwt: Delete the broadcast TWT schedule with the given Broadcast TWT
  *	ID from an AP link, also when the link stops. mac80211 removes the
  *	members of the schedule before. This callback can sleep.
+ * @btwt_sta_add: Make a station link a member of the broadcast TWT schedule
+ *	with the given Broadcast TWT ID on its AP link. mac80211 refuses the
+ *	membership when the driver returns an error, and calls it again for
+ *	each membership after a hardware restart. This callback can sleep.
+ * @btwt_sta_remove: End the membership of a station link in the broadcast
+ *	TWT schedule with the given Broadcast TWT ID. This callback can sleep.
  * @set_radar_background: Configure dedicated offchannel chain available for
  *	radar/CAC detection on some hw. This chain can't be used to transmit
  *	or receive frames and it is bounded to a running wdev.
@@ -5024,6 +5039,8 @@ struct ieee80211_ops {
 	void (*offset_tsf)(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 			   s64 offset);
 	void (*reset_tsf)(struct ieee80211_hw *hw, struct ieee80211_vif *vif);
+	u64 (*get_link_tsf)(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+			    unsigned int link_id);
 	int (*tx_last_beacon)(struct ieee80211_hw *hw);
 	void (*link_sta_statistics)(struct ieee80211_hw *hw,
 				    struct ieee80211_vif *vif,
@@ -5324,6 +5341,11 @@ struct ieee80211_ops {
 			struct ieee80211_btwt_sched *sched);
 	void (*del_btwt)(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 			 struct ieee80211_bss_conf *link_conf, u8 id);
+	int (*btwt_sta_add)(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+			    struct ieee80211_link_sta *link_sta, u8 id);
+	void (*btwt_sta_remove)(struct ieee80211_hw *hw,
+				struct ieee80211_vif *vif,
+				struct ieee80211_link_sta *link_sta, u8 id);
 	int (*set_radar_background)(struct ieee80211_hw *hw,
 				    struct cfg80211_chan_def *chandef);
 	int (*net_fill_forward_path)(struct ieee80211_hw *hw,

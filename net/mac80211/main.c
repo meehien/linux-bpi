@@ -1162,6 +1162,11 @@ int ieee80211_register_hw(struct ieee80211_hw *hw)
 		     (local->ops->add_nan_func || local->ops->del_nan_func)))))
 		return -EINVAL;
 
+	if (WARN_ON(local->ops->add_btwt && !local->ops->get_link_tsf &&
+		    (!local->ops->get_tsf ||
+		     hw->wiphy->flags & WIPHY_FLAG_SUPPORTS_MLO)))
+		return -EINVAL;
+
 	if (hw->wiphy->flags & WIPHY_FLAG_SUPPORTS_MLO) {
 		/*
 		 * For drivers capable of doing MLO, assume modern driver

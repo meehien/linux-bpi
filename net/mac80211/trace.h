@@ -1234,6 +1234,31 @@ DEFINE_EVENT(local_sdata_evt, drv_reset_tsf,
 	TP_ARGS(local, sdata)
 );
 
+TRACE_EVENT(drv_get_link_tsf,
+	TP_PROTO(struct ieee80211_local *local,
+		 struct ieee80211_sub_if_data *sdata,
+		 unsigned int link_id),
+
+	TP_ARGS(local, sdata, link_id),
+
+	TP_STRUCT__entry(
+		LOCAL_ENTRY
+		VIF_ENTRY
+		__field(unsigned int, link_id)
+	),
+
+	TP_fast_assign(
+		LOCAL_ASSIGN;
+		VIF_ASSIGN;
+		__entry->link_id = link_id;
+	),
+
+	TP_printk(
+		LOCAL_PR_FMT  VIF_PR_FMT  " link_id:%u",
+		LOCAL_PR_ARG, VIF_PR_ARG, __entry->link_id
+	)
+);
+
 DEFINE_EVENT(local_only_evt, drv_tx_last_beacon,
 	TP_PROTO(struct ieee80211_local *local),
 	TP_ARGS(local)
@@ -2636,6 +2661,50 @@ DEFINE_EVENT(local_sdata_link_btwt, drv_del_btwt,
 		 struct ieee80211_sub_if_data *sdata,
 		 struct ieee80211_bss_conf *link_conf, u8 id),
 	TP_ARGS(local, sdata, link_conf, id)
+);
+
+DECLARE_EVENT_CLASS(local_sdata_link_sta_btwt,
+	TP_PROTO(struct ieee80211_local *local,
+		 struct ieee80211_sub_if_data *sdata,
+		 struct ieee80211_link_sta *link_sta, u8 id),
+
+	TP_ARGS(local, sdata, link_sta, id),
+
+	TP_STRUCT__entry(
+		LOCAL_ENTRY
+		VIF_ENTRY
+		STA_ENTRY
+		__field(u32, link_id)
+		__field(u8, id)
+	),
+
+	TP_fast_assign(
+		LOCAL_ASSIGN;
+		VIF_ASSIGN;
+		STA_NAMED_ASSIGN(link_sta->sta);
+		__entry->link_id = link_sta->link_id;
+		__entry->id = id;
+	),
+
+	TP_printk(
+		LOCAL_PR_FMT VIF_PR_FMT STA_PR_FMT " (link %d) id:%u",
+		LOCAL_PR_ARG, VIF_PR_ARG, STA_PR_ARG, __entry->link_id,
+		__entry->id
+	)
+);
+
+DEFINE_EVENT(local_sdata_link_sta_btwt, drv_btwt_sta_add,
+	TP_PROTO(struct ieee80211_local *local,
+		 struct ieee80211_sub_if_data *sdata,
+		 struct ieee80211_link_sta *link_sta, u8 id),
+	TP_ARGS(local, sdata, link_sta, id)
+);
+
+DEFINE_EVENT(local_sdata_link_sta_btwt, drv_btwt_sta_remove,
+	TP_PROTO(struct ieee80211_local *local,
+		 struct ieee80211_sub_if_data *sdata,
+		 struct ieee80211_link_sta *link_sta, u8 id),
+	TP_ARGS(local, sdata, link_sta, id)
 );
 
 DEFINE_EVENT(sta_event, drv_net_fill_forward_path,

@@ -1011,6 +1011,10 @@ static int sta_info_insert_finish(struct sta_info *sta) __acquires(RCU)
 
 	set_sta_flag(sta, WLAN_STA_INSERTED);
 
+	/* a move to AUTHORIZED before the insert had no station in the driver */
+	if (test_sta_flag(sta, WLAN_STA_AUTHORIZED))
+		ieee80211_btwt_sta_authorized(sta, -1);
+
 	/* accept BA sessions now */
 	clear_sta_flag(sta, WLAN_STA_BLOCK_BA);
 
@@ -1493,6 +1497,7 @@ static int _sta_info_move_state(struct sta_info *sta,
 			set_bit(WLAN_STA_AUTH, &sta->_flags);
 		} else if (sta->sta_state == IEEE80211_STA_ASSOC) {
 			ieee80211_sta_epcs_teardown(sta);
+			ieee80211_btwt_sta_remove(sta, -1);
 			clear_bit(WLAN_STA_ASSOC, &sta->_flags);
 			if (recalc) {
 				ieee80211_recalc_min_chandef(sta->sdata, -1);
@@ -1550,9 +1555,11 @@ static int _sta_info_move_state(struct sta_info *sta,
 				ieee80211_nan_update_ndi_carrier(sta->sdata);
 		}
 		if (sta->sdata->vif.type == NL80211_IFTYPE_AP_VLAN ||
-		    sta->sdata->vif.type == NL80211_IFTYPE_AP)
+		    sta->sdata->vif.type == NL80211_IFTYPE_AP) {
 			cfg80211_send_layer2_update(sta->sdata->dev,
 						    sta->sta.addr);
+			ieee80211_btwt_sta_authorized(sta, -1);
+		}
 		break;
 	default:
 		break;
@@ -3654,6 +3661,8 @@ void ieee80211_sta_remove_link(struct sta_info *sta, unsigned int link_id)
 	link_sta = wiphy_dereference(sdata->local->hw.wiphy, sta->link[link_id]);
 	if (link_sta)
 		ieee80211_link_sta_epcs_disable(sta, link_sta);
+
+	ieee80211_btwt_sta_remove(sta, link_id);
 
 	drv = sta_link_drv_stats_get(sta, link_id);
 

@@ -668,6 +668,8 @@ void drv_offset_tsf(struct ieee80211_local *local,
 		    s64 offset);
 void drv_reset_tsf(struct ieee80211_local *local,
 		   struct ieee80211_sub_if_data *sdata);
+u64 drv_get_link_tsf(struct ieee80211_local *local,
+		     struct ieee80211_link_data *link);
 
 static inline int drv_tx_last_beacon(struct ieee80211_local *local)
 {
@@ -1798,6 +1800,45 @@ static inline void drv_del_btwt(struct ieee80211_local *local,
 	trace_drv_del_btwt(local, sdata, link_conf, id);
 	if (local->ops->del_btwt)
 		local->ops->del_btwt(&local->hw, &sdata->vif, link_conf, id);
+	trace_drv_return_void(local);
+}
+
+static inline int drv_btwt_sta_add(struct ieee80211_local *local,
+				   struct ieee80211_sub_if_data *sdata,
+				   struct ieee80211_link_sta *link_sta, u8 id)
+{
+	int ret = -EOPNOTSUPP;
+
+	might_sleep();
+	lockdep_assert_wiphy(local->hw.wiphy);
+	sdata = get_bss_sdata(sdata);
+	if (!check_sdata_in_driver(sdata))
+		return -EIO;
+
+	trace_drv_btwt_sta_add(local, sdata, link_sta, id);
+	if (local->ops->btwt_sta_add)
+		ret = local->ops->btwt_sta_add(&local->hw, &sdata->vif,
+					       link_sta, id);
+	trace_drv_return_int(local, ret);
+
+	return ret;
+}
+
+static inline void drv_btwt_sta_remove(struct ieee80211_local *local,
+				       struct ieee80211_sub_if_data *sdata,
+				       struct ieee80211_link_sta *link_sta,
+				       u8 id)
+{
+	might_sleep();
+	lockdep_assert_wiphy(local->hw.wiphy);
+	sdata = get_bss_sdata(sdata);
+	if (!check_sdata_in_driver(sdata))
+		return;
+
+	trace_drv_btwt_sta_remove(local, sdata, link_sta, id);
+	if (local->ops->btwt_sta_remove)
+		local->ops->btwt_sta_remove(&local->hw, &sdata->vif, link_sta,
+					    id);
 	trace_drv_return_void(local);
 }
 
