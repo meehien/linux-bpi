@@ -1170,6 +1170,7 @@ struct mt76_dev {
 	spinlock_t status_lock;
 
 	u32 wcid_mask[DIV_ROUND_UP(MT76_N_WCIDS, 32)];
+	int wcid_next;
 
 	u64 vif_mask;
 

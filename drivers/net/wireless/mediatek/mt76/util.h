@@ -32,6 +32,7 @@ static inline int mt76_wcid_alloc(u32 *mask, int size)
 {
 	return __mt76_wcid_alloc(mask, 0, size);
 }
+int mt76_wcid_alloc_next(u32 *mask, int size, int *next);
 
 static inline void
 mt76_wcid_mask_set(u32 *mask, int idx)
