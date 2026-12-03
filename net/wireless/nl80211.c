@@ -1168,6 +1168,7 @@ static const struct nla_policy nl80211_policy[NUM_NL80211_ATTR] = {
 		NLA_POLICY_NESTED_ARRAY(nl80211_mbssid_crit_update_policy),
 	[NL80211_ATTR_BROADCAST_TWT_PARAMS] =
 		NLA_POLICY_NESTED(nl80211_broadcast_twt_policy),
+	[NL80211_ATTR_MLO_LINK_ADDR] = NLA_POLICY_EXACT_LEN(ETH_ALEN),
 };
 
 /* policy for the key attributes */
@@ -13022,6 +13023,26 @@ static int nl80211_dump_survey(struct sk_buff *skb, struct netlink_callback *cb)
 	return res;
 }
 
+static int nl80211_parse_sta_link_addr(struct cfg80211_registered_device *rdev,
+				       struct nlattr *attr,
+				       struct netlink_ext_ack *extack,
+				       const u8 **addr)
+{
+	if (!wiphy_ext_feature_isset(&rdev->wiphy,
+				     NL80211_EXT_FEATURE_MLO_STA_LINK_ADDR)) {
+		NL_SET_ERR_MSG_ATTR(extack, attr, "link address not supported");
+		return -EOPNOTSUPP;
+	}
+
+	if (!is_valid_ether_addr(nla_data(attr))) {
+		NL_SET_ERR_MSG_ATTR(extack, attr, "invalid link address");
+		return -EINVAL;
+	}
+
+	*addr = nla_data(attr);
+	return 0;
+}
+
 static int nl80211_authenticate(struct sk_buff *skb, struct genl_info *info)
 {
 	struct cfg80211_registered_device *rdev = info->user_ptr[0];
@@ -13161,6 +13182,17 @@ static int nl80211_authenticate(struct sk_buff *skb, struct genl_info *info)
 		req.ap_mld_addr = nla_data(info->attrs[NL80211_ATTR_MLD_ADDR]);
 		if (!is_valid_ether_addr(req.ap_mld_addr))
 			return -EINVAL;
+
+		if (info->attrs[NL80211_ATTR_MLO_LINK_ADDR]) {
+			err = nl80211_parse_sta_link_addr(rdev,
+							  info->attrs[NL80211_ATTR_MLO_LINK_ADDR],
+							  info->extack,
+							  &req.link_addr);
+			if (err)
+				return err;
+		}
+	} else if (info->attrs[NL80211_ATTR_MLO_LINK_ADDR]) {
+		return -EINVAL;
 	}
 
 	req.bss = __cfg80211_get_bss(&rdev->wiphy, chan, bssid, ssid, ssid_len,
@@ -13395,6 +13427,15 @@ static int nl80211_process_links(struct cfg80211_registered_device *rdev,
 			/* the BSS lookup set the specific message already */
 			NL_SET_BAD_ATTR(info->extack, link);
 			return err;
+		}
+
+		if (attrs[NL80211_ATTR_MLO_LINK_ADDR]) {
+			err = nl80211_parse_sta_link_addr(rdev,
+							  attrs[NL80211_ATTR_MLO_LINK_ADDR],
+							  info->extack,
+							  &links[link_id].addr);
+			if (err)
+				return err;
 		}
 
 		if (attrs[NL80211_ATTR_IE]) {
@@ -20245,6 +20286,12 @@ static int nl80211_assoc_ml_reconf(struct sk_buff *skb, struct genl_info *info)
 		     link_id++) {
 			if (!req.add_links[link_id].bss)
 				continue;
+			if (req.add_links[link_id].addr) {
+				GENL_SET_ERR_MSG(info,
+						 "cannot set the address of an added link");
+				err = -EINVAL;
+				goto out;
+			}
 			add_links |= BIT(link_id);
 		}
 	}

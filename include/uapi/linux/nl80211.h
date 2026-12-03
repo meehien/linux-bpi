@@ -3537,6 +3537,12 @@ enum nl80211_commands {
  *	Used with %NL80211_CMD_ADD_BROADCAST_TWT and
  *	%NL80211_CMD_DEL_BROADCAST_TWT.
  *
+ * @NL80211_ATTR_MLO_LINK_ADDR: Own address of a link of a non-AP MLD (6
+ *	octets): with %NL80211_ATTR_MLO_LINK_ID in %NL80211_CMD_AUTHENTICATE
+ *	for the link that authenticates, and in an entry of
+ *	%NL80211_ATTR_MLO_LINKS in %NL80211_CMD_ASSOCIATE, see
+ *	%NL80211_EXT_FEATURE_MLO_STA_LINK_ADDR.
+ *
  * @NUM_NL80211_ATTR: total number of nl80211_attrs available
  * @NL80211_ATTR_MAX: highest attribute number currently defined
  * @__NL80211_ATTR_AFTER_LAST: internal use
@@ -4164,6 +4170,8 @@ enum nl80211_attrs {
 	NL80211_ATTR_MBSSID_CRIT_UPDATE,
 
 	NL80211_ATTR_BROADCAST_TWT_PARAMS,
+
+	NL80211_ATTR_MLO_LINK_ADDR,
 
 	/* add attributes here, update the policy in nl80211.c */
 
@@ -7691,6 +7699,10 @@ enum nl80211_feature_flags {
  *	element of the AP MLD to the Nontransmitted BSSID Profile of that
  *	affiliated AP, and the driver counts its Expected Duration field down
  *	in the Beacon frames of the transmitted BSSID.
+ * @NL80211_EXT_FEATURE_MLO_STA_LINK_ADDR: The driver uses the link addresses
+ *	of a non-AP MLD that %NL80211_ATTR_MLO_LINK_ADDR gives in
+ *	%NL80211_CMD_AUTHENTICATE and %NL80211_CMD_ASSOCIATE. The address of
+ *	the link that authenticated does not change until the association.
  *
  * @NUM_NL80211_EXT_FEATURES: number of extended features.
  * @MAX_NL80211_EXT_FEATURES: highest extended feature index.
@@ -7788,6 +7800,7 @@ enum nl80211_ext_feature_index {
 	NL80211_EXT_FEATURE_EPCS_STA_RESP,
 	NL80211_EXT_FEATURE_AP_BCAST_TWT,
 	NL80211_EXT_FEATURE_MBSSID_ADV_TTLM,
+	NL80211_EXT_FEATURE_MLO_STA_LINK_ADDR,
 
 	/* add new features before the definition below */
 	NUM_NL80211_EXT_FEATURES,

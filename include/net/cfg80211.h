@@ -3476,6 +3476,9 @@ static inline const u8 *ieee80211_bss_get_ie(struct cfg80211_bss *bss, u8 id)
  *	given an MLD address) by the driver
  * @ap_mld_addr: AP MLD address in case of authentication request with
  *	an AP MLD, valid iff @link_id >= 0
+ * @link_addr: own address of the link that authenticates, or %NULL to let
+ *	the driver choose it, see %NL80211_EXT_FEATURE_MLO_STA_LINK_ADDR;
+ *	valid iff @link_id >= 0
  */
 struct cfg80211_auth_request {
 	struct cfg80211_bss *bss;
@@ -3491,6 +3494,7 @@ struct cfg80211_auth_request {
 	size_t auth_data_len;
 	s8 link_id;
 	const u8 *ap_mld_addr;
+	const u8 *link_addr;
 };
 
 /**
@@ -3501,12 +3505,15 @@ struct cfg80211_auth_request {
  * @elems_len: length of the elements
  * @error: per-link error code, must be <= 0. If there is an error, then the
  *	operation as a whole must fail.
+ * @addr: own address of this link, or %NULL to let the driver choose it,
+ *	see %NL80211_EXT_FEATURE_MLO_STA_LINK_ADDR
  */
 struct cfg80211_assoc_link {
 	struct cfg80211_bss *bss;
 	const u8 *elems;
 	size_t elems_len;
 	int error;
+	const u8 *addr;
 };
 
 /**
