@@ -9821,6 +9821,10 @@ void ieee80211_mgd_setup_link(struct ieee80211_link_data *link)
 	else if (sdata->u.mgd.reconf.add_links_data)
 		ether_addr_copy(link->conf->addr,
 				sdata->u.mgd.reconf.add_links_data->link[link_id].addr);
+	else if (sdata->u.mgd.auth_data &&
+		 is_valid_ether_addr(sdata->u.mgd.auth_data->link_addr))
+		ether_addr_copy(link->conf->addr,
+				sdata->u.mgd.auth_data->link_addr);
 	else if (!is_valid_ether_addr(link->conf->addr))
 		eth_random_addr(link->conf->addr);
 }
@@ -10214,6 +10218,8 @@ int ieee80211_mgd_auth(struct ieee80211_sub_if_data *sdata,
 	       ETH_ALEN);
 	auth_data->bss = req->bss;
 	auth_data->link_id = req->link_id;
+	if (req->link_addr)
+		ether_addr_copy(auth_data->link_addr, req->link_addr);
 
 	if (req->auth_data_len >= 4) {
 		if (req->auth_type == NL80211_AUTHTYPE_SAE ||
@@ -10237,6 +10243,15 @@ int ieee80211_mgd_auth(struct ieee80211_sub_if_data *sdata,
 	 */
 	cont_auth = ifmgd->auth_data && req->bss == ifmgd->auth_data->bss &&
 		    ifmgd->auth_data->link_id == req->link_id;
+
+	if (cont_auth && req->link_addr) {
+		link = sdata_dereference(sdata->link[req->link_id], sdata);
+		if (link && !ether_addr_equal(link->conf->addr,
+					      req->link_addr)) {
+			kfree(auth_data);
+			return -EINVAL;
+		}
+	}
 
 	if (req->ie && req->ie_len) {
 		memcpy(&auth_data->data[auth_data->data_len],
@@ -10564,6 +10579,26 @@ ieee80211_mgd_assoc_bss_has_mld_ext_capa_ops(struct cfg80211_assoc_request *req)
 
 }
 
+static int
+ieee80211_mgd_assoc_dup_link_addr(struct ieee80211_mgd_assoc_data *assoc_data)
+{
+	int i, j;
+
+	for (i = 0; i < IEEE80211_MLD_MAX_NUM_LINKS; i++) {
+		if (!assoc_data->link[i].bss)
+			continue;
+
+		for (j = 0; j < i; j++) {
+			if (assoc_data->link[j].bss &&
+			    ether_addr_equal(assoc_data->link[i].addr,
+					     assoc_data->link[j].addr))
+				return i;
+		}
+	}
+
+	return -1;
+}
+
 int ieee80211_mgd_assoc(struct ieee80211_sub_if_data *sdata,
 			struct cfg80211_assoc_request *req)
 {
@@ -10708,10 +10743,22 @@ int ieee80211_mgd_assoc(struct ieee80211_sub_if_data *sdata,
 				goto err_free;
 			}
 
-			link = sdata_dereference(sdata->link[i], sdata);
+			link = ieee80211_vif_is_mld(&sdata->vif) ?
+			       sdata_dereference(sdata->link[i], sdata) : NULL;
+			if (link && req->links[i].addr &&
+			    !ether_addr_equal(req->links[i].addr,
+					      link->conf->addr)) {
+				err = -EINVAL;
+				req->links[i].error = err;
+				goto err_free;
+			}
+
 			if (link)
 				ether_addr_copy(assoc_data->link[i].addr,
 						link->conf->addr);
+			else if (req->links[i].addr)
+				ether_addr_copy(assoc_data->link[i].addr,
+						req->links[i].addr);
 			else
 				eth_random_addr(assoc_data->link[i].addr);
 			sband = local->hw.wiphy->bands[link_cbss->channel->band];
@@ -10742,6 +10789,13 @@ int ieee80211_mgd_assoc(struct ieee80211_sub_if_data *sdata,
 				req->links[i].error = err;
 				goto err_free;
 			}
+		}
+
+		i = ieee80211_mgd_assoc_dup_link_addr(assoc_data);
+		if (i >= 0) {
+			err = -EINVAL;
+			req->links[i].error = err;
+			goto err_free;
 		}
 
 		assoc_data->wmm = true;
@@ -10827,6 +10881,7 @@ int ieee80211_mgd_assoc(struct ieee80211_sub_if_data *sdata,
 	assoc_data->timeout_started = true;
 
 	assoc_data->assoc_link_id = assoc_link_id;
+	ifmgd->assoc_data = assoc_data;
 
 	if (req->ap_mld_addr) {
 		/* if there was no authentication, set up the link */
@@ -10892,8 +10947,6 @@ int ieee80211_mgd_assoc(struct ieee80211_sub_if_data *sdata,
 	sdata->control_port_no_preauth = req->crypto.control_port_no_preauth;
 
 	/* kick off associate process */
-	ifmgd->assoc_data = assoc_data;
-
 	for (i = 0; i < ARRAY_SIZE(assoc_data->link); i++) {
 		if (!assoc_data->link[i].bss)
 			continue;
