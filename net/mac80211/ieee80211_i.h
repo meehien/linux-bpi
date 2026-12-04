@@ -565,6 +565,7 @@ struct ieee80211_adv_ttlm_info {
 	u32 duration; /* duration of the planned T2L map in TUs */
 	u16 map; /* map of usable links for all TIDs */
 	bool active; /* whether the advertised mapping is active or not */
+	bool held; /* the switch waits for the authorization of the AP */
 };
 
 DECLARE_EWMA(beacon_signal, 4, 4)
@@ -3176,6 +3177,7 @@ ieee80211_eht_cap_ie_to_sta_eht_cap(struct ieee80211_sub_if_data *sdata,
 				    struct link_sta_info *link_sta);
 int ieee80211_req_neg_ttlm(struct ieee80211_sub_if_data *sdata,
 			   struct cfg80211_ttlm_params *params);
+void ieee80211_mgd_sta_authorized(struct sta_info *sta);
 
 void ieee80211_check_wbrf_support(struct ieee80211_local *local);
 void ieee80211_add_wbrf(struct ieee80211_local *local, struct cfg80211_chan_def *chandef);

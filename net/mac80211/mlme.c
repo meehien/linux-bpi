@@ -8061,6 +8061,18 @@ static void ieee80211_tid_to_link_map_work(struct wiphy *wiphy,
 	struct ieee80211_sub_if_data *sdata =
 		container_of(work, struct ieee80211_sub_if_data,
 			     u.mgd.ttlm_work.work);
+	struct sta_info *sta;
+
+	/*
+	 * Before RSNA, the 4-way handshake uses the association link
+	 * (802.11be-2024 12.7.6.1), so do not leave it until authorized.
+	 */
+	sta = sta_info_get(sdata, sdata->vif.cfg.ap_addr);
+	if (sta && !test_sta_flag(sta, WLAN_STA_AUTHORIZED) &&
+	    !(sdata->u.mgd.ttlm_info.map & BIT(sta->deflink.link_id))) {
+		sdata->u.mgd.ttlm_info.held = true;
+		return;
+	}
 
 	new_active_links = sdata->u.mgd.ttlm_info.map &
 			   sdata->vif.valid_links;
@@ -8074,6 +8086,19 @@ static void ieee80211_tid_to_link_map_work(struct wiphy *wiphy,
 
 	sdata->u.mgd.ttlm_info.active = true;
 	sdata->u.mgd.ttlm_info.switch_time = 0;
+}
+
+void ieee80211_mgd_sta_authorized(struct sta_info *sta)
+{
+	struct ieee80211_sub_if_data *sdata = sta->sdata;
+
+	if (test_sta_flag(sta, WLAN_STA_TDLS_PEER) ||
+	    !sdata->u.mgd.ttlm_info.held)
+		return;
+
+	sdata->u.mgd.ttlm_info.held = false;
+	wiphy_hrtimer_work_queue(sdata->local->hw.wiphy,
+				 &sdata->u.mgd.ttlm_work, 0);
 }
 
 static bool ieee80211_process_adv_ttlm(struct ieee80211_sub_if_data *sdata,
