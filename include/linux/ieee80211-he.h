@@ -48,6 +48,7 @@ enum ieee80211_twt_neg_type {
 #define IEEE80211_TWT_BCAST_RECOMM_RTWT			4
 
 #define IEEE80211_TWT_BCAST_INFO_RTWT_TRAFFIC		BIT(0)
+#define IEEE80211_TWT_BCAST_INFO_RTWT_SCHED		GENMASK(2, 1)
 #define IEEE80211_TWT_BCAST_INFO_ID			GENMASK(7, 3)
 #define IEEE80211_TWT_BCAST_INFO_PERSISTENCE		GENMASK(15, 8)
 
@@ -80,6 +81,15 @@ struct ieee80211_twt_bcast_params {
 	u8 min_twt_dur;
 	__le16 mantissa;
 	__le16 bcast_info;
+} __packed;
+
+#define IEEE80211_TWT_RTWT_TRAFFIC_DL_VALID		BIT(0)
+#define IEEE80211_TWT_RTWT_TRAFFIC_UL_VALID		BIT(1)
+
+struct ieee80211_twt_rtwt_traffic {
+	u8 control;
+	u8 dl_tids;
+	u8 ul_tids;
 } __packed;
 
 struct ieee80211_twt_setup {
