@@ -6128,6 +6128,95 @@ static void ieee80211_adv_ttlm_duration_write(u32 duration, u8 *data,
 	}
 }
 
+static void
+ieee80211_mbssid_sta_prof_cntdwn_write(struct ieee80211_beacon_mbssid_data *data,
+				       struct ieee80211_link_data *link,
+				       const struct element *sub)
+{
+	const struct ieee80211_mle_per_sta_profile *prof = (const void *)sub->data;
+	u8 count = ieee80211_sta_prof_cntdwn(link, data->is_template);
+	u16 cntdwn_offs[IEEE80211_MAX_CNTDWN_COUNTERS_NUM] = {};
+	const u8 *pos = sub->data + 2 + prof->sta_info_len;
+	struct ieee80211_mutable_offsets *offs = data->offs;
+	const struct element *elem;
+	u8 n = 0, *cnt;
+
+	for_each_element(elem, pos, sub->data + sub->datalen - pos) {
+		if (elem->id == WLAN_EID_CHANNEL_SWITCH &&
+		    elem->datalen >= sizeof(struct ieee80211_channel_sw_ie))
+			cnt = (u8 *)elem->data +
+			      offsetof(struct ieee80211_channel_sw_ie, count);
+		else if (elem->id == WLAN_EID_EXT_CHANSWITCH_ANN &&
+			 elem->datalen >= sizeof(struct ieee80211_ext_chansw_ie))
+			cnt = (u8 *)elem->data +
+			      offsetof(struct ieee80211_ext_chansw_ie, count);
+		else
+			continue;
+
+		*cnt = count;
+		if (n < ARRAY_SIZE(cntdwn_offs))
+			cntdwn_offs[n++] = cnt - data->skb->data;
+	}
+
+	if (!n || !offs || offs->n_mbssid_sta_prof_cntdwn >=
+			    ARRAY_SIZE(offs->mbssid_sta_prof_cntdwn))
+		return;
+
+	link = ieee80211_sta_prof_cntdwn_link(link);
+	if (!link)
+		return;
+
+	n = offs->n_mbssid_sta_prof_cntdwn++;
+	memcpy(offs->mbssid_sta_prof_cntdwn[n].offs, cntdwn_offs,
+	       sizeof(cntdwn_offs));
+	offs->mbssid_sta_prof_cntdwn[n].link_conf = link->conf;
+}
+
+/* IEEE 802.11be-2024, 35.3.11: the profile of a nontransmitted BSSID carries
+ * the channel switch of each other link of its AP MLD
+ */
+static void
+ieee80211_mbssid_sta_prof_cntdwn(struct ieee80211_beacon_mbssid_data *data,
+				 struct ieee80211_link_data *nlink,
+				 const struct ieee80211_mbssid_profile *profile)
+{
+	struct ieee80211_sub_if_data *sdata = nlink->sdata;
+	const struct element *elem, *sub;
+
+	if (!ieee80211_vif_is_mld(&sdata->vif))
+		return;
+
+	for_each_element_extid(elem, WLAN_EID_EXT_EHT_MULTI_LINK,
+			       profile->data, profile->datalen) {
+		const u8 *mle = elem->data + 1;
+		size_t mle_len = elem->datalen - 1;
+
+		if (!ieee80211_mle_type_ok(mle, IEEE80211_ML_CONTROL_TYPE_BASIC,
+					   mle_len))
+			continue;
+
+		for_each_mle_subelement(sub, mle, mle_len) {
+			const struct ieee80211_mle_per_sta_profile *prof =
+				(const void *)sub->data;
+			struct ieee80211_link_data *link;
+			u8 link_id;
+
+			if (sub->id != IEEE80211_MLE_SUBELEM_PER_STA_PROFILE ||
+			    !ieee80211_mle_basic_sta_prof_size_ok(sub->data,
+								  sub->datalen))
+				continue;
+
+			link_id = le16_to_cpu(prof->control) &
+				  IEEE80211_MLE_STA_CONTROL_LINK_ID;
+			link = rcu_dereference(sdata->link[link_id]);
+			if (link && link != nlink)
+				ieee80211_mbssid_sta_prof_cntdwn_write(data,
+								       link,
+								       sub);
+		}
+	}
+}
+
 static bool
 ieee80211_beacon_mbssid_profile(struct ieee80211_mbssid_profile *profile,
 				void *_data)
@@ -6149,9 +6238,11 @@ ieee80211_beacon_mbssid_profile(struct ieee80211_mbssid_profile *profile,
 	    ieee80211_mbssid_profile_crit_update_keep(data, nlink, profile))
 		data->flag = true;
 
-	if (nlink)
+	if (nlink) {
 		ieee80211_adv_ttlm_duration_write(READ_ONCE(nlink->u.ap.adv_ttlm_duration),
 						  profile->data, profile->datalen);
+		ieee80211_mbssid_sta_prof_cntdwn(data, nlink, profile);
+	}
 
 	return false;
 }
