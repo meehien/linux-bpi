@@ -6039,6 +6039,15 @@ void ieee80211_report_low_ack(struct ieee80211_sta *sta, u32 num_packets);
  * @mbssid_crit_update.bssid_index: BSSID Index of the profile
  * @mbssid_crit_update.crit_update_id: ID of the critical update of the
  *	nontransmitted BSSID, as @crit_update_id is for the beacon
+ * @n_mbssid_sta_prof_cntdwn: number of entries in @mbssid_sta_prof_cntdwn
+ * @mbssid_sta_prof_cntdwn: the channel switch counters in the per-STA profiles
+ *	of the Nontransmitted BSSID Profiles in the beacon of a transmitted
+ *	BSSID, up to %IEEE80211_MAX_MBSSID_CRIT_UPDATE. The driver sets them to
+ *	the counter of the named link, as for @sta_prof_cntdwn_offs. mac80211
+ *	writes the counters of further profiles, but does not report them.
+ * @mbssid_sta_prof_cntdwn.offs: positions of the counters; zero values
+ *	should be ignored
+ * @mbssid_sta_prof_cntdwn.link_conf: the link whose counter they carry
  * @btwt_offset: position of the first broadcast TWT element, 0 if the
  *	beacon holds no such element or the driver does not declare
  *	%NL80211_EXT_FEATURE_AP_BCAST_TWT. The driver keeps the Target Wake
@@ -6060,6 +6069,12 @@ struct ieee80211_mutable_offsets {
 		u8 bssid_index;
 		u32 crit_update_id;
 	} mbssid_crit_update[IEEE80211_MAX_MBSSID_CRIT_UPDATE];
+
+	u8 n_mbssid_sta_prof_cntdwn;
+	struct {
+		u16 offs[IEEE80211_MAX_CNTDWN_COUNTERS_NUM];
+		struct ieee80211_bss_conf *link_conf;
+	} mbssid_sta_prof_cntdwn[IEEE80211_MAX_MBSSID_CRIT_UPDATE];
 
 	u16 btwt_offset;
 };
