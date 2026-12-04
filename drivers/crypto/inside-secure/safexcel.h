@@ -317,6 +317,10 @@
 #define EIP197_MST_CTRL_RD_CACHE(n)		(((n) & 0xf) << 0)
 #define EIP197_MST_CTRL_WD_CACHE(n)		(((n) & 0xf) << 4)
 #define EIP197_MST_CTRL_TX_MAX_CMD(n)		(((n) & 0xf) << 20)
+/* EIP197_HIA_MST_CTRL: maximum AXI bursts of 2^n beats (reset value 4) */
+#define EIP197_MST_CTRL_RX_BURST(n)		(((n) & 0xf) << 0)
+#define EIP197_MST_CTRL_BUS_BURST(n)		(((n) & 0xf) << 4)
+#define EIP197_MST_CTRL_BURST_MASK		GENMASK(7, 0)
 #define EIP197_MST_CTRL_BYTE_SWAP		BIT(24)
 #define EIP197_MST_CTRL_NO_BYTE_SWAP		BIT(25)
 #define EIP197_MST_CTRL_BYTE_SWAP_BITS          GENMASK(25, 24)
@@ -739,6 +743,12 @@ enum safexcel_eip_version {
 struct safexcel_priv_data {
 	enum safexcel_eip_version version;
 	bool fw_little_endian;
+	/* the engine clocks do not switch on by themselves: force them on */
+	bool force_clocks;
+	/* HIA_MST_CTRL burst sizes, 0 keeps the reset value */
+	u8 burst;
+	/* algorithms the EIP96 options register claims but the engine does not compute */
+	u32 algo_unsupported;
 };
 
 /* Priority we use for advertising our algorithms */
