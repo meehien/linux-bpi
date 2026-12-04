@@ -1795,7 +1795,8 @@ static inline void drv_del_btwt(struct ieee80211_local *local,
 
 static inline int drv_btwt_sta_add(struct ieee80211_local *local,
 				   struct ieee80211_sub_if_data *sdata,
-				   struct ieee80211_link_sta *link_sta, u8 id)
+				   struct ieee80211_link_sta *link_sta, u8 id,
+				   u8 dl_tids, u8 ul_tids)
 {
 	int ret = -EOPNOTSUPP;
 
@@ -1805,10 +1806,10 @@ static inline int drv_btwt_sta_add(struct ieee80211_local *local,
 	if (!check_sdata_in_driver(sdata))
 		return -EIO;
 
-	trace_drv_btwt_sta_add(local, sdata, link_sta, id);
+	trace_drv_btwt_sta_add(local, sdata, link_sta, id, dl_tids, ul_tids);
 	if (local->ops->btwt_sta_add)
 		ret = local->ops->btwt_sta_add(&local->hw, &sdata->vif,
-					       link_sta, id);
+					       link_sta, id, dl_tids, ul_tids);
 	trace_drv_return_int(local, ret);
 
 	return ret;
