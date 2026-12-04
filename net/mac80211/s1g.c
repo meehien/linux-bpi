@@ -340,7 +340,8 @@ static void ieee80211_btwt_set(struct ieee80211_link_data *link,
 }
 
 int ieee80211_btwt_add(struct ieee80211_link_data *link,
-		       const struct cfg80211_broadcast_twt_settings *settings)
+		       const struct cfg80211_broadcast_twt_settings *settings,
+		       u64 *start_tsf)
 {
 	struct ieee80211_sub_if_data *sdata = link->sdata;
 	struct ieee80211_btwt_list *old, *new;
@@ -377,6 +378,7 @@ int ieee80211_btwt_add(struct ieee80211_link_data *link,
 		memcpy(new->sched, old->sched, n * sizeof(*new->sched));
 	new->sched[n] = sched;
 	ieee80211_btwt_set(link, new);
+	*start_tsf = sched.start_tsf;
 
 	if (!settings->id) {
 		struct sta_info *sta;

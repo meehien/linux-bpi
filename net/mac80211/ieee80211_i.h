@@ -2569,7 +2569,8 @@ void ieee80211_s1g_rx_twt_action(struct ieee80211_sub_if_data *sdata,
 void ieee80211_s1g_status_twt_action(struct ieee80211_sub_if_data *sdata,
 				     struct sk_buff *skb);
 int ieee80211_btwt_add(struct ieee80211_link_data *link,
-		       const struct cfg80211_broadcast_twt_settings *settings);
+		       const struct cfg80211_broadcast_twt_settings *settings,
+		       u64 *start_tsf);
 int ieee80211_btwt_del(struct ieee80211_link_data *link, u8 id);
 void ieee80211_btwt_flush(struct ieee80211_link_data *link);
 void ieee80211_btwt_reconfig(struct ieee80211_link_data *link);

@@ -3334,6 +3334,8 @@ TRACE_EVENT(rdev_add_btwt,
 		__field(bool, unannounced)
 		__field(u8, recommendation)
 		__field(u8, persistence)
+		__field(u8, dl_tids)
+		__field(u8, ul_tids)
 	),
 	TP_fast_assign(
 		WIPHY_ASSIGN;
@@ -3347,13 +3349,16 @@ TRACE_EVENT(rdev_add_btwt,
 		__entry->unannounced = settings->unannounced;
 		__entry->recommendation = settings->recommendation;
 		__entry->persistence = settings->persistence;
+		__entry->dl_tids = settings->dl_tids;
+		__entry->ul_tids = settings->ul_tids;
 	),
 	TP_printk(WIPHY_PR_FMT ", " NETDEV_PR_FMT
-		  ", link: %u, id: %u, min wake dur: %u, mantissa: %u, exp: %u, trigger: %d, unannounced: %d, recommendation: %u, persistence: %u",
+		  ", link: %u, id: %u, min wake dur: %u, mantissa: %u, exp: %u, trigger: %d, unannounced: %d, recommendation: %u, persistence: %u, dl tids: 0x%x, ul tids: 0x%x",
 		  WIPHY_PR_ARG, NETDEV_PR_ARG, __entry->link_id, __entry->id,
 		  __entry->min_wake_dur, __entry->mantissa, __entry->exp,
 		  __entry->trigger, __entry->unannounced,
-		  __entry->recommendation, __entry->persistence)
+		  __entry->recommendation, __entry->persistence,
+		  __entry->dl_tids, __entry->ul_tids)
 );
 
 TRACE_EVENT(rdev_del_btwt,
@@ -4573,6 +4578,48 @@ TRACE_EVENT(rdev_assoc_ml_reconf,
 	TP_printk(WIPHY_PR_FMT ", " NETDEV_PR_FMT ", add_links=0x%x, rem_links=0x%x",
 		  WIPHY_PR_ARG, NETDEV_PR_ARG,
 		  __entry->add_links, __entry->rem_links)
+);
+
+TRACE_EVENT(cfg80211_btwt_started,
+	TP_PROTO(struct net_device *netdev, unsigned int link_id, u8 id,
+		 u64 start_tsf),
+	TP_ARGS(netdev, link_id, id, start_tsf),
+	TP_STRUCT__entry(
+		NETDEV_ENTRY
+		__field(unsigned int, link_id)
+		__field(u8, id)
+		__field(u64, start_tsf)
+	),
+	TP_fast_assign(
+		NETDEV_ASSIGN;
+		__entry->link_id = link_id;
+		__entry->id = id;
+		__entry->start_tsf = start_tsf;
+	),
+	TP_printk(NETDEV_PR_FMT ", link: %u, id: %u, start_tsf: %llu",
+		  NETDEV_PR_ARG, __entry->link_id, __entry->id,
+		  __entry->start_tsf)
+);
+
+TRACE_EVENT(cfg80211_btwt_members,
+	TP_PROTO(struct net_device *netdev, unsigned int link_id, u8 id,
+		 u32 members),
+	TP_ARGS(netdev, link_id, id, members),
+	TP_STRUCT__entry(
+		NETDEV_ENTRY
+		__field(unsigned int, link_id)
+		__field(u8, id)
+		__field(u32, members)
+	),
+	TP_fast_assign(
+		NETDEV_ASSIGN;
+		__entry->link_id = link_id;
+		__entry->id = id;
+		__entry->members = members;
+	),
+	TP_printk(NETDEV_PR_FMT ", link: %u, id: %u, members: %u",
+		  NETDEV_PR_ARG, __entry->link_id, __entry->id,
+		  __entry->members)
 );
 
 TRACE_EVENT(cfg80211_epcs_changed,

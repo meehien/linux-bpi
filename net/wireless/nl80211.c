@@ -675,8 +675,13 @@ nl80211_broadcast_twt_policy[NL80211_BROADCAST_TWT_ATTR_MAX + 1] = {
 	[NL80211_BROADCAST_TWT_ATTR_EXPONENT] = NLA_POLICY_MAX(NLA_U8, 31),
 	[NL80211_BROADCAST_TWT_ATTR_TRIGGER] = { .type = NLA_FLAG },
 	[NL80211_BROADCAST_TWT_ATTR_FLOW_TYPE] = { .type = NLA_FLAG },
-	[NL80211_BROADCAST_TWT_ATTR_RECOMMENDATION] = NLA_POLICY_MAX(NLA_U8, 3),
+	[NL80211_BROADCAST_TWT_ATTR_RECOMMENDATION] =
+		NLA_POLICY_MAX(NLA_U8, IEEE80211_TWT_BCAST_RECOMM_RTWT),
 	[NL80211_BROADCAST_TWT_ATTR_PERSISTENCE] = NLA_POLICY_MIN(NLA_U8, 255),
+	[NL80211_BROADCAST_TWT_ATTR_DL_TID_BITMAP] = NLA_POLICY_MIN(NLA_U8, 1),
+	[NL80211_BROADCAST_TWT_ATTR_UL_TID_BITMAP] = NLA_POLICY_MIN(NLA_U8, 1),
+	[NL80211_BROADCAST_TWT_ATTR_START_TSF] = { .type = NLA_REJECT },
+	[NL80211_BROADCAST_TWT_ATTR_MEMBERS] = { .type = NLA_REJECT },
 };
 
 static const struct nla_policy
@@ -20183,6 +20188,41 @@ static int nl80211_broadcast_twt_parse(struct genl_info *info,
 	return 0;
 }
 
+static int
+nl80211_restricted_twt_parse(struct genl_info *info, struct nlattr **tb,
+			     struct cfg80211_broadcast_twt_settings *settings)
+{
+	struct nlattr *dl = tb[NL80211_BROADCAST_TWT_ATTR_DL_TID_BITMAP];
+	struct nlattr *ul = tb[NL80211_BROADCAST_TWT_ATTR_UL_TID_BITMAP];
+	struct cfg80211_registered_device *rdev = info->user_ptr[0];
+
+	if (settings->recommendation != IEEE80211_TWT_BCAST_RECOMM_RTWT) {
+		if (dl || ul) {
+			NL_SET_ERR_MSG(info->extack,
+				       "TID bitmaps need a restricted TWT schedule");
+			return -EINVAL;
+		}
+		return 0;
+	}
+
+	if (!wiphy_ext_feature_isset(&rdev->wiphy,
+				     NL80211_EXT_FEATURE_AP_RESTRICTED_TWT))
+		return -EOPNOTSUPP;
+
+	/* ID 0 has every station as a member, ID 31 names another BSS's schedule */
+	if (!settings->id || settings->id == 31) {
+		NL_SET_ERR_MSG_ATTR(info->extack,
+				    tb[NL80211_BROADCAST_TWT_ATTR_ID],
+				    "restricted TWT schedule needs ID 1 to 30");
+		return -EINVAL;
+	}
+
+	settings->dl_tids = nla_get_u8_default(dl, 0xff);
+	settings->ul_tids = nla_get_u8_default(ul, 0xff);
+
+	return 0;
+}
+
 static int nl80211_add_broadcast_twt(struct sk_buff *skb,
 				     struct genl_info *info)
 {
@@ -20190,7 +20230,11 @@ static int nl80211_add_broadcast_twt(struct sk_buff *skb,
 	struct nlattr *tb[NL80211_BROADCAST_TWT_ATTR_MAX + 1];
 	struct cfg80211_broadcast_twt_settings settings = {};
 	struct net_device *dev = info->user_ptr[1];
+	struct nlattr *params;
 	unsigned int link_id;
+	struct sk_buff *msg;
+	u64 start_tsf = 0;
+	void *hdr;
 	int err;
 
 	err = nl80211_broadcast_twt_parse(info, tb, &link_id);
@@ -20224,6 +20268,10 @@ static int nl80211_add_broadcast_twt(struct sk_buff *skb,
 		nla_get_u8_default(tb[NL80211_BROADCAST_TWT_ATTR_PERSISTENCE],
 				   255);
 
+	err = nl80211_restricted_twt_parse(info, tb, &settings);
+	if (err)
+		return err;
+
 	if ((settings.recommendation == 1 || settings.recommendation == 2) &&
 	    !settings.trigger) {
 		NL_SET_ERR_MSG_ATTR(info->extack,
@@ -20232,7 +20280,37 @@ static int nl80211_add_broadcast_twt(struct sk_buff *skb,
 		return -EINVAL;
 	}
 
-	return rdev_add_btwt(rdev, dev, link_id, &settings);
+	msg = nlmsg_new(NLMSG_DEFAULT_SIZE, GFP_KERNEL);
+	if (!msg)
+		return -ENOMEM;
+
+	hdr = nl80211hdr_put(msg, info->snd_portid, info->snd_seq, 0,
+			     NL80211_CMD_ADD_BROADCAST_TWT);
+	if (!hdr) {
+		err = -ENOBUFS;
+		goto free_msg;
+	}
+
+	err = rdev_add_btwt(rdev, dev, link_id, &settings, &start_tsf);
+	if (err)
+		goto free_msg;
+
+	params = nla_nest_start(msg, NL80211_ATTR_BROADCAST_TWT_PARAMS);
+	if (!params ||
+	    nla_put_u8(msg, NL80211_BROADCAST_TWT_ATTR_ID, settings.id) ||
+	    nla_put_u64_64bit(msg, NL80211_BROADCAST_TWT_ATTR_START_TSF,
+			      start_tsf, NL80211_BROADCAST_TWT_ATTR_PAD)) {
+		err = -ENOBUFS;
+		goto free_msg;
+	}
+	nla_nest_end(msg, params);
+
+	genlmsg_end(msg, hdr);
+	return genlmsg_reply(msg, info);
+
+free_msg:
+	nlmsg_free(msg);
+	return err;
 }
 
 static int nl80211_del_broadcast_twt(struct sk_buff *skb,
@@ -24883,6 +24961,76 @@ void cfg80211_epcs_changed(struct net_device *netdev, bool enabled)
 	nlmsg_free(msg);
 }
 EXPORT_SYMBOL(cfg80211_epcs_changed);
+
+static void nl80211_send_btwt_event(struct net_device *dev,
+				    unsigned int link_id, u8 cmd, u8 id,
+				    const u32 *members, const u64 *start_tsf)
+{
+	struct wireless_dev *wdev = dev->ieee80211_ptr;
+	struct wiphy *wiphy = wdev->wiphy;
+	struct cfg80211_registered_device *rdev = wiphy_to_rdev(wiphy);
+	struct nlattr *params;
+	struct sk_buff *msg;
+	void *hdr;
+
+	msg = nlmsg_new(NLMSG_DEFAULT_SIZE, GFP_KERNEL);
+	if (!msg)
+		return;
+
+	hdr = nl80211hdr_put(msg, 0, 0, 0, cmd);
+	if (!hdr)
+		goto nla_put_failure;
+
+	if (nla_put_u32(msg, NL80211_ATTR_WIPHY, rdev->wiphy_idx) ||
+	    nla_put_u32(msg, NL80211_ATTR_IFINDEX, dev->ifindex) ||
+	    (wdev->valid_links &&
+	     nla_put_u8(msg, NL80211_ATTR_MLO_LINK_ID, link_id)))
+		goto nla_put_failure;
+
+	params = nla_nest_start(msg, NL80211_ATTR_BROADCAST_TWT_PARAMS);
+	if (!params ||
+	    nla_put_u8(msg, NL80211_BROADCAST_TWT_ATTR_ID, id) ||
+	    (members &&
+	     nla_put_u32(msg, NL80211_BROADCAST_TWT_ATTR_MEMBERS, *members)) ||
+	    (start_tsf &&
+	     nla_put_u64_64bit(msg, NL80211_BROADCAST_TWT_ATTR_START_TSF,
+			       *start_tsf, NL80211_BROADCAST_TWT_ATTR_PAD)))
+		goto nla_put_failure;
+	nla_nest_end(msg, params);
+
+	genlmsg_end(msg, hdr);
+	genlmsg_multicast_netns(&nl80211_fam, wiphy_net(wiphy), msg, 0,
+				NL80211_MCGRP_MLME, GFP_KERNEL);
+	return;
+
+ nla_put_failure:
+	nlmsg_free(msg);
+}
+
+void cfg80211_btwt_started(struct net_device *dev, unsigned int link_id,
+			   u8 id, u64 start_tsf)
+{
+	lockdep_assert_wiphy(dev->ieee80211_ptr->wiphy);
+
+	trace_cfg80211_btwt_started(dev, link_id, id, start_tsf);
+
+	nl80211_send_btwt_event(dev, link_id, NL80211_CMD_ADD_BROADCAST_TWT,
+				id, NULL, &start_tsf);
+}
+EXPORT_SYMBOL(cfg80211_btwt_started);
+
+void cfg80211_btwt_members(struct net_device *dev, unsigned int link_id,
+			   u8 id, u32 members)
+{
+	lockdep_assert_wiphy(dev->ieee80211_ptr->wiphy);
+
+	trace_cfg80211_btwt_members(dev, link_id, id, members);
+
+	nl80211_send_btwt_event(dev, link_id,
+				NL80211_CMD_BROADCAST_TWT_MEMBERS, id,
+				&members, NULL);
+}
+EXPORT_SYMBOL(cfg80211_btwt_members);
 
 void cfg80211_next_nan_dw_notif(struct wireless_dev *wdev,
 				struct ieee80211_channel *chan, gfp_t gfp)

@@ -1675,14 +1675,16 @@ rdev_adv_ttlm_cancel(struct cfg80211_registered_device *rdev,
 static inline int
 rdev_add_btwt(struct cfg80211_registered_device *rdev,
 	      struct net_device *dev, unsigned int link_id,
-	      const struct cfg80211_broadcast_twt_settings *settings)
+	      const struct cfg80211_broadcast_twt_settings *settings,
+	      u64 *start_tsf)
 {
 	struct wiphy *wiphy = &rdev->wiphy;
 	int ret = -EOPNOTSUPP;
 
 	trace_rdev_add_btwt(wiphy, dev, link_id, settings);
 	if (rdev->ops->add_btwt)
-		ret = rdev->ops->add_btwt(wiphy, dev, link_id, settings);
+		ret = rdev->ops->add_btwt(wiphy, dev, link_id, settings,
+					  start_tsf);
 	trace_rdev_return_int(wiphy, ret);
 
 	return ret;

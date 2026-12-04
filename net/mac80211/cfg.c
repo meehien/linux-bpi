@@ -6614,7 +6614,8 @@ ieee80211_adv_ttlm_cancel(struct wiphy *wiphy, struct net_device *dev,
 static int
 ieee80211_add_btwt(struct wiphy *wiphy, struct net_device *dev,
 		   unsigned int link_id,
-		   const struct cfg80211_broadcast_twt_settings *settings)
+		   const struct cfg80211_broadcast_twt_settings *settings,
+		   u64 *start_tsf)
 {
 	struct ieee80211_sub_if_data *sdata = IEEE80211_DEV_TO_SUB_IF(dev);
 	struct ieee80211_link_data *link;
@@ -6623,7 +6624,7 @@ ieee80211_add_btwt(struct wiphy *wiphy, struct net_device *dev,
 	if (!link)
 		return -ENOLINK;
 
-	return ieee80211_btwt_add(link, settings);
+	return ieee80211_btwt_add(link, settings, start_tsf);
 }
 
 static int

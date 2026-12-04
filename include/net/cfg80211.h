@@ -1975,9 +1975,13 @@ struct cfg80211_adv_ttlm_event {
  *	@mantissa * 2^@exp, a multiple of 1024
  * @trigger: the service periods hold Trigger frames
  * @unannounced: the service periods are unannounced
- * @recommendation: Broadcast TWT Recommendation, 0 to 3; 1 and 2 only with
- *	@trigger
+ * @recommendation: Broadcast TWT Recommendation, 0 to 4; 1 and 2 only with
+ *	@trigger; 4 makes the schedule a restricted TWT schedule (IEEE Std
+ *	802.11be-2024)
  * @persistence: Broadcast TWT Persistence, 255 (present until deleted)
+ * @dl_tids: TIDs of a restricted TWT schedule that the AP accepts as
+ *	latency sensitive traffic in the downlink, 0 for another schedule
+ * @ul_tids: as @dl_tids, for the uplink
  */
 struct cfg80211_broadcast_twt_settings {
 	u8 id;
@@ -1988,6 +1992,8 @@ struct cfg80211_broadcast_twt_settings {
 	bool unannounced;
 	u8 recommendation;
 	u8 persistence;
+	u8 dl_tids;
+	u8 ul_tids;
 };
 
 /**
@@ -5726,6 +5732,8 @@ struct mgmt_frame_regs {
  *	(invoked with the wiphy mutex held)
  * @add_btwt: add a broadcast TWT schedule to an AP link, see
  *	%NL80211_CMD_ADD_BROADCAST_TWT. cfg80211 checks that the link beacons.
+ *	The driver sets @start_tsf to the TSF of the start of the first
+ *	service period of the schedule.
  *	The schedule ends when the link stops: the driver removes it in
  *	@stop_ap, since cfg80211 does not call @del_btwt then.
  *	(invoked with the wiphy mutex held)
@@ -6153,7 +6161,8 @@ struct cfg80211_ops {
 				struct cfg80211_ttlm_params *params);
 	int	(*add_btwt)(struct wiphy *wiphy, struct net_device *dev,
 			    unsigned int link_id,
-			    const struct cfg80211_broadcast_twt_settings *settings);
+			    const struct cfg80211_broadcast_twt_settings *settings,
+			    u64 *start_tsf);
 	int	(*del_btwt)(struct wiphy *wiphy, struct net_device *dev,
 			    unsigned int link_id, u8 id);
 	int	(*adv_ttlm_request)(struct wiphy *wiphy, struct net_device *dev,
@@ -11359,6 +11368,36 @@ struct cfg80211_ap_removal_timer_event {
 void cfg80211_ap_removal_timer_started(struct net_device *dev,
 				       const struct cfg80211_ap_removal_timer_event *event,
 				       gfp_t gfp);
+
+/**
+ * cfg80211_btwt_started - notify the new start of a broadcast TWT schedule
+ * @dev: network device of the AP
+ * @link_id: link ID of the AP link, 0 for an AP that is not an AP MLD
+ * @id: Broadcast TWT ID of the schedule
+ * @start_tsf: TSF of the start of the first service period
+ *
+ * The driver calls this when a hardware restart gave a schedule another
+ * start than the one of %NL80211_CMD_ADD_BROADCAST_TWT, for example because
+ * the TSF of the device started again. It must be called with the wiphy
+ * mutex held.
+ */
+void cfg80211_btwt_started(struct net_device *dev, unsigned int link_id,
+			   u8 id, u64 start_tsf);
+
+/**
+ * cfg80211_btwt_members - notify the member count of a broadcast TWT schedule
+ * @dev: network device of the AP
+ * @link_id: link ID of the AP link, 0 for an AP that is not an AP MLD
+ * @id: Broadcast TWT ID of the schedule
+ * @members: number of stations that are members of the schedule
+ *
+ * The driver calls this when the first station joins a broadcast TWT
+ * schedule and when the last member leaves it, but not when the schedule
+ * is deleted; at a stop of the link, the removal of the last member
+ * station reports 0 members. It must be called with the wiphy mutex held.
+ */
+void cfg80211_btwt_members(struct net_device *dev, unsigned int link_id,
+			   u8 id, u32 members);
 
 /**
  * cfg80211_crit_update_done - notify that the Critical Update flag is clear
