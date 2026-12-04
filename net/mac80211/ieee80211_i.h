@@ -375,6 +375,13 @@ struct ieee80211_if_ap {
 	unsigned long flow_gc_last;
 	atomic_t flow_gc_kick;
 	struct wiphy_work flow_flush_work;
+
+	/* the advertised TID-to-link mapping: requested links, and the cookie
+	 * of the one that the driver reported established
+	 */
+	u16 adv_ttlm_links;
+	atomic64_t adv_ttlm_established;
+	struct wiphy_work adv_ttlm_work;
 };
 
 struct ieee80211_if_vlan {
@@ -2579,6 +2586,8 @@ void ieee80211_btwt_accept_twts(struct ieee80211_btwt_list *list, u8 *pos,
 void ieee80211_btwt_sta_authorized(struct sta_info *sta, int link_id);
 void ieee80211_btwt_sta_remove(struct sta_info *sta, int link_id);
 void ieee80211_btwt_sta_reconfig(struct sta_info *sta);
+void ieee80211_btwt_ttlm_check(struct sta_info *sta);
+void ieee80211_btwt_adv_ttlm_work(struct wiphy *wiphy, struct wiphy_work *work);
 const struct element *ieee80211_btwt_find_elem(const u8 *ies, size_t len);
 void ieee80211_btwt_update_elems(u8 *ies, size_t len,
 				 struct ieee80211_btwt_list *list, u64 tsf);

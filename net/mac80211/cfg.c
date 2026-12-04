@@ -6061,6 +6061,17 @@ void ieee80211_adv_ttlm_notify(struct ieee80211_vif *vif,
 			       gfp_t gfp)
 {
 	struct ieee80211_sub_if_data *sdata = vif_to_sdata(vif);
+	struct ieee80211_if_ap *ap = &sdata->u.ap;
+
+	/* the established mapping can tear down restricted TWT memberships */
+	if (vif->type == NL80211_IFTYPE_AP &&
+	    event->cmd == NL80211_CMD_ADV_TTLM_ESTABLISHED) {
+		atomic64_set(&ap->adv_ttlm_established, event->cookie);
+		wiphy_work_queue(sdata->local->hw.wiphy, &ap->adv_ttlm_work);
+	} else if (vif->type == NL80211_IFTYPE_AP &&
+		   event->cmd == NL80211_CMD_ADV_TTLM_ENDED) {
+		atomic64_cmpxchg(&ap->adv_ttlm_established, event->cookie, 0);
+	}
 
 	cfg80211_adv_ttlm_notify(sdata->dev, event, gfp);
 }
@@ -6550,6 +6561,7 @@ ieee80211_adv_ttlm_request(struct wiphy *wiphy, struct net_device *dev,
 {
 	struct ieee80211_sub_if_data *sdata = IEEE80211_DEV_TO_SUB_IF(dev);
 	struct ieee80211_link_data *link;
+	int ret;
 
 	if (sdata->vif.type != NL80211_IFTYPE_AP ||
 	    !ieee80211_vif_is_mld(&sdata->vif))
@@ -6562,7 +6574,13 @@ ieee80211_adv_ttlm_request(struct wiphy *wiphy, struct net_device *dev,
 				return -EOPNOTSUPP;
 	}
 
-	return drv_adv_ttlm_request(sdata->local, sdata, params);
+	ret = drv_adv_ttlm_request(sdata->local, sdata, params);
+	if (ret)
+		return ret;
+
+	sdata->u.ap.adv_ttlm_links = params->links;
+
+	return 0;
 }
 
 static int
@@ -6573,7 +6591,7 @@ ieee80211_set_sta_ttlm(struct wiphy *wiphy, struct net_device *dev,
 	struct ieee80211_neg_ttlm ttlm = {};
 	struct sta_info *sta;
 	u16 links;
-	int tid;
+	int tid, ret;
 
 	lockdep_assert_wiphy(sdata->local->hw.wiphy);
 
@@ -6599,7 +6617,14 @@ ieee80211_set_sta_ttlm(struct wiphy *wiphy, struct net_device *dev,
 	}
 	ttlm.valid = !!params;
 
-	return drv_set_sta_ttlm(sdata->local, sdata, sta, &ttlm);
+	ret = drv_set_sta_ttlm(sdata->local, sdata, sta, &ttlm);
+	if (ret)
+		return ret;
+
+	sta->neg_ttlm = ttlm;
+	ieee80211_btwt_ttlm_check(sta);
+
+	return 0;
 }
 
 static void

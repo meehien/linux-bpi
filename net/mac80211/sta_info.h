@@ -485,6 +485,10 @@ struct ieee80211_fragment_cache {
  * @capa_nss: NSS limit as determined by local and peer capabilities
  * @btwt_member: bitmap of the Broadcast TWT IDs of the broadcast TWT
  *	schedules of the AP link of which the station link is a member
+ * @btwt_dl_tids: downlink TIDs of each restricted TWT membership, by
+ *	Broadcast TWT ID
+ * @btwt_ul_tids: uplink TIDs of each restricted TWT membership, by
+ *	Broadcast TWT ID
  * @link_hash_node: hash node for rhashtable
  * @sta: Points to the STA info
  * @gtk: group keys negotiated with this station, if any
@@ -536,6 +540,8 @@ struct link_sta_info {
 	u8 op_mode_nss, capa_nss;
 
 	u32 btwt_member;
+	u8 btwt_dl_tids[32];
+	u8 btwt_ul_tids[32];
 
 	struct rhlist_head link_hash_node;
 
@@ -796,6 +802,8 @@ struct ieee80211_flow_entry {
  * @mscs: the MSCS list, an RCU list that the wiphy mutex protects. Those that
  *	the station requested come before the configured ones.
  * @n_mscs: number of entries in @mscs
+ * @neg_ttlm: TID-to-link mapping that the AP MLD negotiated with the station
+ *	and that its driver applies; the default mapping where not valid
  * @tdls_chandef: a TDLS peer can have a wider chandef that is compatible to
  *	the BSS one.
  * @frags: fragment cache
@@ -835,6 +843,7 @@ struct sta_info {
 	struct ieee80211_scs_sta __rcu *scs;
 	struct list_head mscs;
 	u8 n_mscs;
+	struct ieee80211_neg_ttlm neg_ttlm;
 
 #ifdef CONFIG_MAC80211_MESH
 	struct mesh_sta *mesh;

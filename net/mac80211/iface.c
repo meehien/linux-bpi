@@ -543,6 +543,8 @@ static void ieee80211_do_stop(struct ieee80211_sub_if_data *sdata, bool going_do
 
 	if (sdata->vif.type == NL80211_IFTYPE_AP) {
 		ieee80211_flow_tbl_destroy(sdata);
+		wiphy_work_cancel(local->hw.wiphy, &sdata->u.ap.adv_ttlm_work);
+		atomic64_set(&sdata->u.ap.adv_ttlm_established, 0);
 
 		local->fif_pspoll--;
 		local->fif_probe_req--;
@@ -2059,6 +2061,8 @@ static void ieee80211_setup_sdata(struct ieee80211_sub_if_data *sdata,
 	case NL80211_IFTYPE_AP:
 		skb_queue_head_init(&sdata->u.ap.ps.bc_buf);
 		INIT_LIST_HEAD(&sdata->u.ap.vlans);
+		wiphy_work_init(&sdata->u.ap.adv_ttlm_work,
+				ieee80211_btwt_adv_ttlm_work);
 		sdata->vif.bss_conf.bssid = sdata->vif.addr;
 		break;
 	case NL80211_IFTYPE_P2P_CLIENT:

@@ -4114,10 +4114,14 @@ enum ieee80211_reconfig_type {
  * @params: the parameters that user space set
  * @start_tsf: TSF of the start of a service period, a multiple of 1024 us;
  *	the other service periods start a multiple of the TWT Wake Interval
- *	before or after it. 0 unless the driver sets it in the add_btwt
- *	callback. When mac80211 adds the schedule again after a hardware
- *	restart, it holds the value from before the restart, which the driver
- *	keeps or replaces.
+ *	after it. 0 unless the driver sets it in the add_btwt callback; for 0
+ *	mac80211 sets it after the callback to the first multiple of the TWT
+ *	Wake Interval at or after the TSF of the link, which is the first
+ *	service period of the schedule. When mac80211 adds the schedule again
+ *	after a hardware restart, it holds the value from before the restart;
+ *	the driver keeps it where the TSF of the device went on, and writes
+ *	the new start where the TSF restarted; mac80211 reports a new start
+ *	with cfg80211_btwt_started().
  */
 struct ieee80211_btwt_sched {
 	struct cfg80211_broadcast_twt_settings params;
@@ -4801,14 +4805,18 @@ struct ieee80211_flow_stats {
  * @add_btwt: Add a broadcast TWT schedule to an AP link, see
  *	%NL80211_CMD_ADD_BROADCAST_TWT. The driver can set @sched->start_tsf.
  *	mac80211 calls it again for each schedule after a hardware restart,
- *	with the @sched->start_tsf of the schedule. A driver that implements
+ *	with the @sched->start_tsf of the schedule, which the driver keeps or
+ *	replaces as that field says. A driver that implements
  *	this callback must also implement @get_link_tsf, or @get_tsf if it
  *	does not support MLO. This callback can sleep.
  * @del_btwt: Delete the broadcast TWT schedule with the given Broadcast TWT
  *	ID from an AP link, also when the link stops. mac80211 removes the
  *	members of the schedule before. This callback can sleep.
  * @btwt_sta_add: Make a station link a member of the broadcast TWT schedule
- *	with the given Broadcast TWT ID on its AP link. mac80211 refuses the
+ *	with the given Broadcast TWT ID on its AP link. For a restricted TWT
+ *	schedule the TIDs give the latency sensitive traffic of the
+ *	membership in each direction, at least one TID in one of them; for
+ *	another schedule both are 0. mac80211 refuses the
  *	membership when the driver returns an error, and calls it again for
  *	each membership after a hardware restart. This callback can sleep.
  * @btwt_sta_remove: End the membership of a station link in the broadcast
@@ -5345,7 +5353,8 @@ struct ieee80211_ops {
 	void (*del_btwt)(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 			 struct ieee80211_bss_conf *link_conf, u8 id);
 	int (*btwt_sta_add)(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
-			    struct ieee80211_link_sta *link_sta, u8 id);
+			    struct ieee80211_link_sta *link_sta, u8 id,
+			    u8 dl_tids, u8 ul_tids);
 	void (*btwt_sta_remove)(struct ieee80211_hw *hw,
 				struct ieee80211_vif *vif,
 				struct ieee80211_link_sta *link_sta, u8 id);
@@ -6048,10 +6057,14 @@ void ieee80211_report_low_ack(struct ieee80211_sta *sta, u32 num_packets);
  * @mbssid_sta_prof_cntdwn.offs: positions of the counters; zero values
  *	should be ignored
  * @mbssid_sta_prof_cntdwn.link_conf: the link whose counter they carry
- * @btwt_offset: position of the first broadcast TWT element, 0 if the
- *	beacon holds no such element or the driver does not declare
- *	%NL80211_EXT_FEATURE_AP_BCAST_TWT. The driver keeps the Target Wake
- *	Time field of each parameter set of a schedule that it holds current.
+ * @btwt_offset: position of the first broadcast TWT element that is not a
+ *	restricted TWT element (one with restricted TWT parameter sets
+ *	alone), 0 if the beacon holds no such element or the driver does not
+ *	declare %NL80211_EXT_FEATURE_AP_BCAST_TWT. The driver keeps the Target
+ *	Wake Time field of each parameter set of a schedule that it holds
+ *	current; a restricted set in that element then gets the next service
+ *	period too, so user space puts restricted sets into an element of
+ *	their own.
  */
 struct ieee80211_mutable_offsets {
 	u16 tim_offset;

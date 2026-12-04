@@ -2693,11 +2693,40 @@ DECLARE_EVENT_CLASS(local_sdata_link_sta_btwt,
 	)
 );
 
-DEFINE_EVENT(local_sdata_link_sta_btwt, drv_btwt_sta_add,
+TRACE_EVENT(drv_btwt_sta_add,
 	TP_PROTO(struct ieee80211_local *local,
 		 struct ieee80211_sub_if_data *sdata,
-		 struct ieee80211_link_sta *link_sta, u8 id),
-	TP_ARGS(local, sdata, link_sta, id)
+		 struct ieee80211_link_sta *link_sta, u8 id, u8 dl_tids,
+		 u8 ul_tids),
+
+	TP_ARGS(local, sdata, link_sta, id, dl_tids, ul_tids),
+
+	TP_STRUCT__entry(
+		LOCAL_ENTRY
+		VIF_ENTRY
+		STA_ENTRY
+		__field(u32, link_id)
+		__field(u8, id)
+		__field(u8, dl_tids)
+		__field(u8, ul_tids)
+	),
+
+	TP_fast_assign(
+		LOCAL_ASSIGN;
+		VIF_ASSIGN;
+		STA_NAMED_ASSIGN(link_sta->sta);
+		__entry->link_id = link_sta->link_id;
+		__entry->id = id;
+		__entry->dl_tids = dl_tids;
+		__entry->ul_tids = ul_tids;
+	),
+
+	TP_printk(
+		LOCAL_PR_FMT VIF_PR_FMT STA_PR_FMT
+		" (link %d) id:%u dl_tids:0x%x ul_tids:0x%x",
+		LOCAL_PR_ARG, VIF_PR_ARG, STA_PR_ARG, __entry->link_id,
+		__entry->id, __entry->dl_tids, __entry->ul_tids
+	)
 );
 
 DEFINE_EVENT(local_sdata_link_sta_btwt, drv_btwt_sta_remove,

@@ -187,29 +187,92 @@ static bool ieee80211_btwt_sta_capable(struct link_sta_info *link_sta)
 		IEEE80211_HE_MAC_CAP2_BCAST_TWT);
 }
 
+static bool ieee80211_btwt_restricted(const struct ieee80211_btwt_sched *sched)
+{
+	return sched->params.recommendation == IEEE80211_TWT_BCAST_RECOMM_RTWT;
+}
+
+static bool
+ieee80211_btwt_set_restricted(const struct ieee80211_twt_bcast_params *p)
+{
+	return le16_get_bits(p->req_type, IEEE80211_TWT_REQTYPE_BCAST_RECOMM) ==
+	       IEEE80211_TWT_BCAST_RECOMM_RTWT;
+}
+
+static u32 ieee80211_btwt_members_count(struct ieee80211_link_data *link,
+					u8 id)
+{
+	struct ieee80211_sub_if_data *sdata = link->sdata;
+	struct sta_info *sta;
+	u32 members = 0;
+
+	list_for_each_entry(sta, &sdata->local->sta_list, list) {
+		struct link_sta_info *link_sta;
+
+		if (sta->sdata->bss != &sdata->u.ap)
+			continue;
+
+		link_sta = sdata_dereference(sta->link[link->link_id], sdata);
+		if (link_sta && link_sta->btwt_member & BIT(id))
+			members++;
+	}
+
+	return members;
+}
+
+static void ieee80211_btwt_members_notify(struct sta_info *sta,
+					  struct link_sta_info *link_sta,
+					  u8 id, u32 members)
+{
+	struct ieee80211_sub_if_data *sdata = get_bss_sdata(sta->sdata);
+	struct ieee80211_link_data *link;
+
+	link = sdata_dereference(sdata->link[link_sta->link_id], sdata);
+	if (link && ieee80211_btwt_members_count(link, id) == members)
+		cfg80211_btwt_members(sdata->dev, link->link_id, id, members);
+}
+
 static int ieee80211_btwt_member_add(struct sta_info *sta,
-				     struct link_sta_info *link_sta, u8 id)
+				     struct link_sta_info *link_sta, u8 id,
+				     u8 dl_tids, u8 ul_tids)
 {
 	int ret;
 
 	if (link_sta->btwt_member & BIT(id))
 		return 0;
 
-	ret = drv_btwt_sta_add(sta->local, sta->sdata, link_sta->pub, id);
-	if (!ret)
-		link_sta->btwt_member |= BIT(id);
+	ret = drv_btwt_sta_add(sta->local, sta->sdata, link_sta->pub, id,
+			       dl_tids, ul_tids);
+	if (ret)
+		return ret;
 
-	return ret;
+	link_sta->btwt_member |= BIT(id);
+	link_sta->btwt_dl_tids[id] = dl_tids;
+	link_sta->btwt_ul_tids[id] = ul_tids;
+	ieee80211_btwt_members_notify(sta, link_sta, id, 1);
+
+	return 0;
+}
+
+static bool __ieee80211_btwt_member_del(struct sta_info *sta,
+					struct link_sta_info *link_sta, u8 id)
+{
+	if (!(link_sta->btwt_member & BIT(id)))
+		return false;
+
+	drv_btwt_sta_remove(sta->local, sta->sdata, link_sta->pub, id);
+	link_sta->btwt_member &= ~BIT(id);
+	link_sta->btwt_dl_tids[id] = 0;
+	link_sta->btwt_ul_tids[id] = 0;
+
+	return true;
 }
 
 static void ieee80211_btwt_member_del(struct sta_info *sta,
 				      struct link_sta_info *link_sta, u8 id)
 {
-	if (!(link_sta->btwt_member & BIT(id)))
-		return;
-
-	drv_btwt_sta_remove(sta->local, sta->sdata, link_sta->pub, id);
-	link_sta->btwt_member &= ~BIT(id);
+	if (__ieee80211_btwt_member_del(sta, link_sta, id))
+		ieee80211_btwt_members_notify(sta, link_sta, id, 0);
 }
 
 static void ieee80211_btwt_members_del(struct ieee80211_link_data *link,
@@ -226,7 +289,7 @@ static void ieee80211_btwt_members_del(struct ieee80211_link_data *link,
 
 		link_sta = sdata_dereference(sta->link[link->link_id], sdata);
 		if (link_sta)
-			ieee80211_btwt_member_del(sta, link_sta, id);
+			__ieee80211_btwt_member_del(sta, link_sta, id);
 	}
 }
 
@@ -243,7 +306,7 @@ static void ieee80211_btwt_implicit_join(struct ieee80211_link_data *link,
 
 	list = sdata_dereference(link->u.ap.btwt, link->sdata);
 	if (ieee80211_btwt_find(list, 0))
-		ieee80211_btwt_member_add(sta, link_sta, 0);
+		ieee80211_btwt_member_add(sta, link_sta, 0, 0, 0);
 }
 
 void ieee80211_btwt_sta_authorized(struct sta_info *sta, int link_id)
@@ -301,7 +364,9 @@ void ieee80211_btwt_sta_reconfig(struct sta_info *sta)
 		ids = link_sta->btwt_member;
 		for_each_set_bit(id, &ids, 32)
 			WARN_ON(drv_btwt_sta_add(sta->local, sta->sdata,
-						 link_sta->pub, id));
+						 link_sta->pub, id,
+						 link_sta->btwt_dl_tids[id],
+						 link_sta->btwt_ul_tids[id]));
 	}
 }
 
@@ -326,6 +391,33 @@ ieee80211_btwt_target_wake_time(const struct ieee80211_btwt_sched *sched,
 
 	/* the field holds bits 10 to 25 of the TSF of the next SP start */
 	return (next >> 10) & 0xffff;
+}
+
+/* an R-TWT schedule announces its first service period (802.11be 35.8.3.1) */
+static u16 ieee80211_btwt_announced_twt(const struct ieee80211_btwt_sched *sched,
+					u64 tsf)
+{
+	if (ieee80211_btwt_restricted(sched))
+		return (sched->start_tsf >> 10) & 0xffff;
+
+	return ieee80211_btwt_target_wake_time(sched, tsf, false);
+}
+
+static void ieee80211_btwt_start_tsf(struct ieee80211_link_data *link,
+				     struct ieee80211_btwt_sched *sched)
+{
+	u64 interval = (u64)sched->params.mantissa << sched->params.exp;
+	u64 tsf, rem;
+
+	if (sched->start_tsf)
+		return;
+
+	tsf = drv_get_link_tsf(link->sdata->local, link);
+	if (tsf == -1ULL)
+		return;
+
+	div64_u64_rem(tsf, interval, &rem);
+	sched->start_tsf = rem ? tsf + interval - rem : tsf;
 }
 
 static void ieee80211_btwt_set(struct ieee80211_link_data *link,
@@ -372,6 +464,8 @@ int ieee80211_btwt_add(struct ieee80211_link_data *link,
 		kfree(new);
 		return ret;
 	}
+
+	ieee80211_btwt_start_tsf(link, &sched);
 
 	new->n = n + 1;
 	if (n)
@@ -458,9 +552,19 @@ void ieee80211_btwt_reconfig(struct ieee80211_link_data *link)
 	if (WARN_ON(!list))
 		return;
 
-	for (i = 0; i < list->n; i++)
-		WARN_ON(drv_add_btwt(sdata->local, sdata, link->conf,
-				     &list->sched[i]));
+	for (i = 0; i < list->n; i++) {
+		struct ieee80211_btwt_sched *sched = &list->sched[i];
+		u64 start_tsf = sched->start_tsf;
+
+		if (WARN_ON(drv_add_btwt(sdata->local, sdata, link->conf,
+					 sched)))
+			continue;
+
+		if (sched->start_tsf != start_tsf)
+			cfg80211_btwt_started(sdata->dev, link->link_id,
+					      sched->params.id,
+					      sched->start_tsf);
+	}
 
 	ieee80211_btwt_set(link, list);
 }
@@ -510,7 +614,15 @@ static struct ieee80211_btwt_sched *
 ieee80211_btwt_set_sched(struct ieee80211_btwt_list *list,
 			 const struct ieee80211_twt_bcast_params *p)
 {
-	return ieee80211_btwt_find(list, ieee80211_btwt_set_id(p));
+	struct ieee80211_btwt_sched *sched;
+
+	/* an R-TWT set with ID 31 announces a schedule of another AP */
+	sched = ieee80211_btwt_find(list, ieee80211_btwt_set_id(p));
+	if (!sched ||
+	    ieee80211_btwt_restricted(sched) != ieee80211_btwt_set_restricted(p))
+		return NULL;
+
+	return sched;
 }
 
 static bool ieee80211_btwt_dur_in_tu(struct ieee80211_btwt_list *list,
@@ -547,13 +659,34 @@ static u8 *ieee80211_btwt_elem_sets_end(const struct element *elem)
 				       elem->data + elem->datalen);
 }
 
+/* a restricted TWT element holds R-TWT sets alone (802.11be 9.4.2.198) */
+static bool ieee80211_btwt_elem_restricted(const struct element *elem,
+					   const u8 *end)
+{
+	const u8 *pos = elem->data + 1;
+
+	while (pos < end) {
+		const struct ieee80211_twt_bcast_params *p = (const void *)pos;
+
+		if (!ieee80211_btwt_set_restricted(p))
+			return false;
+
+		pos += ieee80211_btwt_set_len(p);
+	}
+
+	return true;
+}
+
 const struct element *ieee80211_btwt_find_elem(const u8 *ies, size_t len)
 {
 	const struct element *elem;
 
-	for_each_element_id(elem, WLAN_EID_S1G_TWT, ies, len)
-		if (ieee80211_btwt_elem_sets_end(elem))
+	for_each_element_id(elem, WLAN_EID_S1G_TWT, ies, len) {
+		const u8 *end = ieee80211_btwt_elem_sets_end(elem);
+
+		if (end && !ieee80211_btwt_elem_restricted(elem, end))
 			return elem;
+	}
 
 	return NULL;
 }
@@ -577,7 +710,8 @@ void ieee80211_btwt_update_elems(u8 *ies, size_t len,
 
 			pos += ieee80211_btwt_set_len(p);
 			sched = ieee80211_btwt_set_sched(list, p);
-			if (!sched)
+			/* user space writes the fixed field of an R-TWT schedule */
+			if (!sched || ieee80211_btwt_restricted(sched))
 				continue;
 
 			/* a Beacon frame goes out at its TBTT */
@@ -607,10 +741,11 @@ static bool ieee80211_btwt_demand_ok(const struct ieee80211_btwt_sched *sched,
 
 static void ieee80211_btwt_accept(struct ieee80211_twt_bcast_params *p,
 				  const struct ieee80211_btwt_sched *sched,
-				  bool dur_tu)
+				  bool dur_tu, u8 dl_tids, u8 ul_tids)
 {
 	const struct cfg80211_broadcast_twt_settings *s = &sched->params;
 	u16 req = le16_to_cpu(p->req_type);
+	u16 info;
 
 	req &= IEEE80211_TWT_REQTYPE_LAST_BCAST_PARAM;
 	req |= u16_encode_bits(TWT_SETUP_CMD_ACCEPT,
@@ -626,10 +761,20 @@ static void ieee80211_btwt_accept(struct ieee80211_twt_bcast_params *p,
 	p->min_twt_dur = dur_tu ? s->min_wake_dur / IEEE80211_BTWT_DUR_PER_TU :
 				  s->min_wake_dur;
 	p->mantissa = cpu_to_le16(s->mantissa);
-	p->bcast_info =
-		cpu_to_le16(u16_encode_bits(s->id, IEEE80211_TWT_BCAST_INFO_ID) |
-			    u16_encode_bits(s->persistence,
-					    IEEE80211_TWT_BCAST_INFO_PERSISTENCE));
+
+	info = u16_encode_bits(s->id, IEEE80211_TWT_BCAST_INFO_ID) |
+	       u16_encode_bits(s->persistence,
+			       IEEE80211_TWT_BCAST_INFO_PERSISTENCE);
+	if (ieee80211_btwt_restricted(sched)) {
+		struct ieee80211_twt_rtwt_traffic *traffic = (void *)(p + 1);
+
+		info |= IEEE80211_TWT_BCAST_INFO_RTWT_TRAFFIC;
+		traffic->control = IEEE80211_TWT_RTWT_TRAFFIC_DL_VALID |
+				   IEEE80211_TWT_RTWT_TRAFFIC_UL_VALID;
+		traffic->dl_tids = dl_tids;
+		traffic->ul_tids = ul_tids;
+	}
+	p->bcast_info = cpu_to_le16(info);
 }
 
 /* The margin covers the time from the TSF read to the queueing of the frame */
@@ -654,9 +799,126 @@ void ieee80211_btwt_accept_twts(struct ieee80211_btwt_list *list, u8 *pos,
 		if (!sched)
 			continue;
 
-		twt = ieee80211_btwt_target_wake_time(sched, tsf, false);
+		twt = ieee80211_btwt_announced_twt(sched, tsf);
 		p->twt = cpu_to_le16(twt);
 	}
+}
+
+static bool
+ieee80211_btwt_adv_ttlm_disabled(struct ieee80211_sub_if_data *sdata,
+				 unsigned int link_id)
+{
+	u64 cookie = atomic64_read(&sdata->u.ap.adv_ttlm_established);
+
+	return cookie &&
+	       cookie == atomic64_read(&sdata->wdev.u.ap.adv_ttlm_cookie) &&
+	       !(sdata->u.ap.adv_ttlm_links & BIT(link_id));
+}
+
+static void ieee80211_btwt_mapped_tids(struct sta_info *sta,
+				       unsigned int link_id,
+				       u8 *dl_tids, u8 *ul_tids)
+{
+	const struct ieee80211_neg_ttlm *ttlm = &sta->neg_ttlm;
+	int tid;
+
+	*dl_tids = 0;
+	*ul_tids = 0;
+	if (sta->sta.mlo &&
+	    ieee80211_btwt_adv_ttlm_disabled(get_bss_sdata(sta->sdata),
+					     link_id))
+		return;
+
+	for (tid = 0; tid < IEEE80211_TTLM_NUM_TIDS; tid++) {
+		if (!ttlm->valid || ttlm->downlink[tid] & BIT(link_id))
+			*dl_tids |= BIT(tid);
+		if (!ttlm->valid || ttlm->uplink[tid] & BIT(link_id))
+			*ul_tids |= BIT(tid);
+	}
+}
+
+static bool ieee80211_btwt_rtwt_tids(struct sta_info *sta,
+				     struct link_sta_info *link_sta,
+				     const struct ieee80211_btwt_sched *sched,
+				     const struct ieee80211_twt_bcast_params *p,
+				     u8 *dl_tids, u8 *ul_tids)
+{
+	const struct ieee80211_twt_rtwt_traffic *traffic = (const void *)(p + 1);
+	const struct ieee80211_sta_eht_cap *eht_cap = &link_sta->pub->eht_cap;
+	u8 dl_mapped, ul_mapped;
+
+	/* 802.11be 35.8.2: the setup frames carry the latency sensitive TIDs */
+	if (!(le16_to_cpu(p->bcast_info) & IEEE80211_TWT_BCAST_INFO_RTWT_TRAFFIC) ||
+	    !eht_cap->has_eht ||
+	    !(eht_cap->eht_cap_elem.mac_cap_info[0] &
+	      IEEE80211_EHT_MAC_CAP0_RESTRICTED_TWT))
+		return false;
+
+	ieee80211_btwt_mapped_tids(sta, link_sta->link_id, &dl_mapped,
+				   &ul_mapped);
+
+	*dl_tids = sched->params.dl_tids & dl_mapped;
+	if (traffic->control & IEEE80211_TWT_RTWT_TRAFFIC_DL_VALID)
+		*dl_tids &= traffic->dl_tids;
+
+	*ul_tids = sched->params.ul_tids & ul_mapped;
+	if (traffic->control & IEEE80211_TWT_RTWT_TRAFFIC_UL_VALID)
+		*ul_tids &= traffic->ul_tids;
+
+	return *dl_tids || *ul_tids;
+}
+
+/*
+ * A restricted TWT membership none of whose TIDs the TID-to-link mapping
+ * keeps on its link in their direction is torn down (802.11be-2024 35.8.2).
+ */
+void ieee80211_btwt_ttlm_check(struct sta_info *sta)
+{
+	struct ieee80211_sub_if_data *sdata = get_bss_sdata(sta->sdata);
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(sta->link); i++) {
+		struct ieee80211_btwt_list *list;
+		struct ieee80211_link_data *link;
+		struct link_sta_info *link_sta;
+		u8 dl_mapped, ul_mapped;
+		unsigned long ids;
+		u8 id;
+
+		link_sta = sdata_dereference(sta->link[i], sdata);
+		link = sdata_dereference(sdata->link[i], sdata);
+		if (!link_sta || !link)
+			continue;
+
+		list = sdata_dereference(link->u.ap.btwt, sdata);
+		ieee80211_btwt_mapped_tids(sta, i, &dl_mapped, &ul_mapped);
+		ids = link_sta->btwt_member;
+		for_each_set_bit(id, &ids, 32) {
+			struct ieee80211_btwt_sched *sched;
+
+			sched = ieee80211_btwt_find(list, id);
+			if (!sched || !ieee80211_btwt_restricted(sched) ||
+			    link_sta->btwt_dl_tids[id] & dl_mapped ||
+			    link_sta->btwt_ul_tids[id] & ul_mapped)
+				continue;
+
+			ieee80211_btwt_member_del(sta, link_sta, id);
+		}
+	}
+}
+
+void ieee80211_btwt_adv_ttlm_work(struct wiphy *wiphy, struct wiphy_work *work)
+{
+	struct ieee80211_sub_if_data *sdata;
+	struct ieee80211_if_ap *ap;
+	struct sta_info *sta;
+
+	ap = container_of(work, struct ieee80211_if_ap, adv_ttlm_work);
+	sdata = container_of(ap, struct ieee80211_sub_if_data, u.ap);
+
+	list_for_each_entry(sta, &sdata->local->sta_list, list)
+		if (sta->sdata->bss == ap)
+			ieee80211_btwt_ttlm_check(sta);
 }
 
 static bool ieee80211_btwt_rx_set(struct ieee80211_link_data *link,
@@ -669,12 +931,11 @@ static bool ieee80211_btwt_rx_set(struct ieee80211_link_data *link,
 	u16 info = le16_to_cpu(p->bcast_info);
 	struct ieee80211_btwt_sched *sched;
 	u16 req = le16_to_cpu(p->req_type);
-	u8 cmd;
+	u8 cmd, dl_tids = 0, ul_tids = 0;
 
 	cmd = u16_get_bits(req, IEEE80211_TWT_REQTYPE_SETUP_CMD);
 	if (!(req & IEEE80211_TWT_REQTYPE_REQUEST) ||
 	    cmd > TWT_SETUP_CMD_DEMAND ||
-	    (info & IEEE80211_TWT_BCAST_INFO_RTWT_TRAFFIC) ||
 	    !ieee80211_btwt_sta_capable(link_sta))
 		return false;
 
@@ -682,14 +943,27 @@ static bool ieee80211_btwt_rx_set(struct ieee80211_link_data *link,
 	if (!sched)
 		return false;
 
+	if (ieee80211_btwt_restricted(sched)) {
+		if (!ieee80211_btwt_rtwt_tids(sta, link_sta, sched, p,
+					      &dl_tids, &ul_tids))
+			return false;
+	} else if (info & IEEE80211_TWT_BCAST_INFO_RTWT_TRAFFIC) {
+		return false;
+	}
+
 	if (cmd == TWT_SETUP_CMD_DEMAND &&
 	    !ieee80211_btwt_demand_ok(sched, p, dur_tu))
 		return false;
 
-	if (ieee80211_btwt_member_add(sta, link_sta, sched->params.id))
+	if (ieee80211_btwt_member_add(sta, link_sta, sched->params.id,
+				      dl_tids, ul_tids))
 		return false;
 
-	ieee80211_btwt_accept(p, sched, resp_dur_tu);
+	/* a member that asks again keeps the TIDs of its membership */
+	dl_tids = link_sta->btwt_dl_tids[sched->params.id];
+	ul_tids = link_sta->btwt_ul_tids[sched->params.id];
+
+	ieee80211_btwt_accept(p, sched, resp_dur_tu, dl_tids, ul_tids);
 
 	return true;
 }
