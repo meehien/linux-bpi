@@ -1467,6 +1467,31 @@ struct cfg80211_mbssid_crit_update {
 	} entry[] __counted_by(cnt);
 };
 
+/* the restricted TWT parameter sets of 9 octets that one TWT element holds */
+#define CFG80211_BTWT_ID31_MAX_SOURCES	28
+
+/**
+ * struct cfg80211_btwt_id31_sources - sources of the restricted TWT parameter
+ *	sets with the Broadcast TWT ID 31 in a beacon tail
+ * @cnt: number of entries
+ * @entry: one entry for each such set, see %NL80211_ATTR_BTWT_ID31_SOURCES
+ * @entry.ifindex: interface index of the AP of the schedule
+ * @entry.link_id: link ID of the AP link of the schedule, 0 for an AP that
+ *	is not an AP MLD
+ * @entry.id: Broadcast TWT ID of the schedule
+ * @entry.offset: offset in the tail of the Broadcast TWT Persistence octet
+ *	of the set
+ */
+struct cfg80211_btwt_id31_sources {
+	unsigned int cnt;
+	struct {
+		int ifindex;
+		u8 link_id;
+		u8 id;
+		u16 offset;
+	} entry[] __counted_by(cnt);
+};
+
 /**
  * struct cfg80211_beacon_data - beacon data
  * @link_id: the link ID for the AP MLD link sending this beacon
@@ -1516,6 +1541,8 @@ struct cfg80211_mbssid_crit_update {
  *	%NL80211_ATTR_CNTDWN_OFFS_STA_PROF
  * @mbssid_crit_update: critical updates of the nontransmitted BSSIDs in
  *	@mbssid_ies, or %NULL
+ * @btwt_id31_sources: sources of the restricted TWT parameter sets with the
+ *	Broadcast TWT ID 31 in @tail, or %NULL
  */
 struct cfg80211_beacon_data {
 	unsigned int link_id;
@@ -1555,6 +1582,7 @@ struct cfg80211_beacon_data {
 				[CFG80211_MAX_STA_PROF_CNTDWN];
 
 	struct cfg80211_mbssid_crit_update *mbssid_crit_update;
+	struct cfg80211_btwt_id31_sources *btwt_id31_sources;
 };
 
 struct mac_address {
@@ -1978,7 +2006,9 @@ struct cfg80211_adv_ttlm_event {
  * @recommendation: Broadcast TWT Recommendation, 0 to 4; 1 and 2 only with
  *	@trigger; 4 makes the schedule a restricted TWT schedule (IEEE Std
  *	802.11be-2024)
- * @persistence: Broadcast TWT Persistence, 255 (present until deleted)
+ * @persistence: Broadcast TWT Persistence, 0 to 254: the value of the Beacon
+ *	frames while the schedule lasts, and the start of the countdown at its
+ *	delete
  * @dl_tids: TIDs of a restricted TWT schedule that the AP accepts as
  *	latency sensitive traffic in the downlink, 0 for another schedule
  * @ul_tids: as @dl_tids, for the uplink
@@ -5737,8 +5767,11 @@ struct mgmt_frame_regs {
  *	The schedule ends when the link stops: the driver removes it in
  *	@stop_ap, since cfg80211 does not call @del_btwt then.
  *	(invoked with the wiphy mutex held)
- * @del_btwt: delete the broadcast TWT schedule with the given Broadcast TWT
- *	ID from an AP link, see %NL80211_CMD_DEL_BROADCAST_TWT.
+ * @del_btwt: start the countdown that ends the broadcast TWT schedule with
+ *	the given Broadcast TWT ID on an AP link, see
+ *	%NL80211_CMD_DEL_BROADCAST_TWT; -EALREADY if it runs. The driver reports
+ *	the Beacon frame with the Broadcast TWT Persistence 0 with
+ *	cfg80211_btwt_ended().
  *	(invoked with the wiphy mutex held)
  * @adv_ttlm_request: advertise a TID-to-link mapping of an AP MLD, see
  *	%NL80211_CMD_ADV_TTLM_REQUEST. cfg80211 calls it only while no mapping
@@ -11398,6 +11431,20 @@ void cfg80211_btwt_started(struct net_device *dev, unsigned int link_id,
  */
 void cfg80211_btwt_members(struct net_device *dev, unsigned int link_id,
 			   u8 id, u32 members);
+
+/**
+ * cfg80211_btwt_ended - notify the end of the countdown of a broadcast TWT
+ *	schedule
+ * @dev: network device of the AP
+ * @link_id: link ID of the AP link, 0 for an AP that is not an AP MLD
+ * @id: Broadcast TWT ID of the schedule
+ *
+ * The driver calls this after the Beacon frame that shows the schedule with
+ * Reject TWT and the Broadcast TWT Persistence 0, see
+ * %NL80211_CMD_DEL_BROADCAST_TWT, or when a hardware restart ends a schedule
+ * in its countdown. It must be called with the wiphy mutex held.
+ */
+void cfg80211_btwt_ended(struct net_device *dev, unsigned int link_id, u8 id);
 
 /**
  * cfg80211_links_changed - notify that the links of a non-AP MLD changed

@@ -1662,13 +1662,16 @@
  * @NL80211_CMD_ADD_BROADCAST_TWT: Add a broadcast TWT schedule to the AP link
  *	given by %NL80211_ATTR_MLO_LINK_ID, with the parameters in
  *	%NL80211_ATTR_BROADCAST_TWT_PARAMS. The Broadcast TWT ID must not be
- *	in use on the link, and the TWT Wake Interval must be a multiple of
- *	1024 us. User space puts the broadcast TWT element in the Beacon
- *	frames; the driver or mac80211 keeps its Target Wake Time fields
- *	current. The schedule ends when the AP link stops, for
- *	example at %NL80211_CMD_STOP_AP, at the removal of the link, when the
- *	interface goes down, or at a suspend without WoWLAN. The reply holds
- *	%NL80211_BROADCAST_TWT_ATTR_START_TSF in
+ *	in use on the link (-EEXIST, or -EBUSY while the schedule of that ID is
+ *	in the countdown of %NL80211_CMD_DEL_BROADCAST_TWT; after the
+ *	notification of its end and a Beacon update without its parameter set,
+ *	the add ends that schedule at once and takes the ID), and the TWT Wake
+ *	Interval must be a multiple of 1024 us. User space puts the broadcast
+ *	TWT element in the Beacon frames; the driver or mac80211 keeps its
+ *	Target Wake Time fields current. The schedule ends when the AP link
+ *	stops, for example at %NL80211_CMD_STOP_AP, at the removal of the link,
+ *	when the interface goes down, or at a suspend without WoWLAN. The reply
+ *	holds %NL80211_BROADCAST_TWT_ATTR_START_TSF in
  *	%NL80211_ATTR_BROADCAST_TWT_PARAMS. User space writes the Target Wake
  *	Time field of a restricted TWT schedule, see
  *	%NL80211_EXT_FEATURE_AP_RESTRICTED_TWT. Where a hardware restart moved
@@ -1681,8 +1684,19 @@
  *	%NL80211_EXT_FEATURE_AP_BCAST_TWT.
  * @NL80211_CMD_DEL_BROADCAST_TWT: Delete the broadcast TWT schedule whose
  *	Broadcast TWT ID %NL80211_ATTR_BROADCAST_TWT_PARAMS gives from the AP
- *	link given by %NL80211_ATTR_MLO_LINK_ID. The members of the schedule
- *	lose their membership.
+ *	link given by %NL80211_ATTR_MLO_LINK_ID. The schedule ends with a
+ *	countdown: the Beacon frames show its parameter set with Reject TWT and
+ *	a Broadcast TWT Persistence that goes down by one at each TBTT, from
+ *	the persistence of the schedule to 0. The members keep their membership
+ *	and a join request gets Reject TWT. After the Beacon frame with 0, this
+ *	command is sent as a notification on the "mlme" multicast group, with
+ *	the Broadcast TWT ID and, for an AP MLD, %NL80211_ATTR_MLO_LINK_ID; user
+ *	space then removes the parameter set from the Beacon frames. The
+ *	schedule and its memberships end with the first Beacon frame without
+ *	the parameter set. The command fails with -EALREADY for a schedule in
+ *	its countdown. A stop of the link ends the schedule at once, with no
+ *	notification; a hardware restart ends a schedule in its countdown, with
+ *	the notification.
  *
  * @NL80211_CMD_BROADCAST_TWT_MEMBERS: Notification that the first station
  *	joined a broadcast TWT schedule of an AP link, or that the last member
@@ -3573,6 +3587,24 @@ enum nl80211_commands {
  *	%NL80211_ATTR_MLO_LINKS in %NL80211_CMD_ASSOCIATE, see
  *	%NL80211_EXT_FEATURE_MLO_STA_LINK_ADDR.
  *
+ * @NL80211_ATTR_BTWT_ID31_SOURCES: The sources of the restricted TWT
+ *	parameter sets with the Broadcast TWT ID 31 in the beacon tail, each of
+ *	which announces a restricted TWT schedule of another AP. A nested array
+ *	of at most 28 entries, the restricted TWT parameter sets that one TWT
+ *	element holds; each entry has the %NL80211_ATTR_IFINDEX of the AP of the
+ *	schedule, its %NL80211_ATTR_MLO_LINK_ID for an AP MLD, the Broadcast TWT
+ *	ID of the schedule as %NL80211_BROADCAST_TWT_ATTR_ID in
+ *	%NL80211_ATTR_BROADCAST_TWT_PARAMS, and the offset in the beacon tail of
+ *	the Broadcast TWT Persistence octet of the set as the one entry of
+ *	%NL80211_ATTR_CNTDWN_OFFS_BEACON. While the schedule is in the countdown
+ *	of %NL80211_CMD_DEL_BROADCAST_TWT, the driver writes into that octet the
+ *	count of the TBTTs of the link that remain before the schedule ends, at
+ *	most the persistence of the schedule; user space writes Reject TWT into
+ *	the set. Valid in each beacon of %NL80211_CMD_START_AP,
+ *	%NL80211_CMD_SET_BEACON, %NL80211_CMD_CHANNEL_SWITCH and
+ *	%NL80211_CMD_COLOR_CHANGE_REQUEST, see
+ *	%NL80211_EXT_FEATURE_BTWT_ID31_COUNTDOWN.
+ *
  * @NL80211_ATTR_MLO_ACTIVE_LINKS: Bitmap of the active links of a non-AP
  *	MLD (u16), in %NL80211_CMD_LINKS_CHANGED.
  * @NL80211_ATTR_MLO_DORMANT_LINKS: Bitmap of the dormant links of a non-AP
@@ -4208,6 +4240,8 @@ enum nl80211_attrs {
 	NL80211_ATTR_BROADCAST_TWT_PARAMS,
 
 	NL80211_ATTR_MLO_LINK_ADDR,
+
+	NL80211_ATTR_BTWT_ID31_SOURCES,
 
 	NL80211_ATTR_MLO_ACTIVE_LINKS,
 	NL80211_ATTR_MLO_DORMANT_LINKS,
@@ -7751,6 +7785,10 @@ enum nl80211_feature_flags {
  *	to 25 of %NL80211_BROADCAST_TWT_ATTR_START_TSF into it, the start of
  *	the first service period. User space puts the restricted TWT parameter
  *	sets into a TWT element that holds no other parameter set.
+ * @NL80211_EXT_FEATURE_BTWT_ID31_COUNTDOWN: The driver counts down the
+ *	Broadcast TWT Persistence of the restricted TWT parameter sets with the
+ *	Broadcast TWT ID 31 that announce a schedule of another AP in its
+ *	countdown, see %NL80211_ATTR_BTWT_ID31_SOURCES.
  *
  * @NUM_NL80211_EXT_FEATURES: number of extended features.
  * @MAX_NL80211_EXT_FEATURES: highest extended feature index.
@@ -7850,6 +7888,7 @@ enum nl80211_ext_feature_index {
 	NL80211_EXT_FEATURE_MBSSID_ADV_TTLM,
 	NL80211_EXT_FEATURE_MLO_STA_LINK_ADDR,
 	NL80211_EXT_FEATURE_AP_RESTRICTED_TWT,
+	NL80211_EXT_FEATURE_BTWT_ID31_COUNTDOWN,
 
 	/* add new features before the definition below */
 	NUM_NL80211_EXT_FEATURES,
@@ -9813,9 +9852,10 @@ enum nl80211_nan_peer_map_attrs {
  *	%NL80211_BROADCAST_TWT_ATTR_TRIGGER. 4 makes the schedule a restricted
  *	TWT schedule, with a Broadcast TWT ID of 1 to 30, which needs
  *	%NL80211_EXT_FEATURE_AP_RESTRICTED_TWT.
- * @NL80211_BROADCAST_TWT_ATTR_PERSISTENCE: (u8) Broadcast TWT Persistence;
- *	only 255, a schedule that lasts until it is deleted, is supported, and
- *	255 if absent
+ * @NL80211_BROADCAST_TWT_ATTR_PERSISTENCE: (u8) Broadcast TWT Persistence,
+ *	0 to 254, 3 if absent: the value of the Beacon frames while the
+ *	schedule lasts, and the start of the countdown of
+ *	%NL80211_CMD_DEL_BROADCAST_TWT. 255, a schedule with no end, is refused.
  * @NL80211_BROADCAST_TWT_ATTR_DL_TID_BITMAP: (u8) TIDs of a restricted TWT
  *	schedule that a member can set up as latency sensitive traffic in the
  *	downlink, at least one; all TIDs if absent. Refused for a schedule that

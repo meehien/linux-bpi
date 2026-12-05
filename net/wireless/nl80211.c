@@ -677,7 +677,7 @@ nl80211_broadcast_twt_policy[NL80211_BROADCAST_TWT_ATTR_MAX + 1] = {
 	[NL80211_BROADCAST_TWT_ATTR_FLOW_TYPE] = { .type = NLA_FLAG },
 	[NL80211_BROADCAST_TWT_ATTR_RECOMMENDATION] =
 		NLA_POLICY_MAX(NLA_U8, IEEE80211_TWT_BCAST_RECOMM_RTWT),
-	[NL80211_BROADCAST_TWT_ATTR_PERSISTENCE] = NLA_POLICY_MIN(NLA_U8, 255),
+	[NL80211_BROADCAST_TWT_ATTR_PERSISTENCE] = NLA_POLICY_MAX(NLA_U8, 254),
 	[NL80211_BROADCAST_TWT_ATTR_DL_TID_BITMAP] = NLA_POLICY_MIN(NLA_U8, 1),
 	[NL80211_BROADCAST_TWT_ATTR_UL_TID_BITMAP] = NLA_POLICY_MIN(NLA_U8, 1),
 	[NL80211_BROADCAST_TWT_ATTR_START_TSF] = { .type = NLA_REJECT },
@@ -1174,6 +1174,8 @@ static const struct nla_policy nl80211_policy[NUM_NL80211_ATTR] = {
 	[NL80211_ATTR_BROADCAST_TWT_PARAMS] =
 		NLA_POLICY_NESTED(nl80211_broadcast_twt_policy),
 	[NL80211_ATTR_MLO_LINK_ADDR] = NLA_POLICY_EXACT_LEN(ETH_ALEN),
+	[NL80211_ATTR_BTWT_ID31_SOURCES] =
+		NLA_POLICY_NESTED_ARRAY(nl80211_policy),
 	[NL80211_ATTR_MLO_ACTIVE_LINKS] = { .type = NLA_U16 },
 	[NL80211_ATTR_MLO_DORMANT_LINKS] = { .type = NLA_U16 },
 };
@@ -6686,6 +6688,87 @@ inval:
 	return ERR_PTR(-EINVAL);
 }
 
+static int nl80211_parse_counter_offsets(struct cfg80211_registered_device *rdev,
+					 const u8 *data, size_t datalen,
+					 int first_count, struct nlattr *attr,
+					 const u16 **offsets, unsigned int *n_offsets);
+
+static struct cfg80211_btwt_id31_sources *
+nl80211_parse_btwt_id31_sources(struct cfg80211_registered_device *rdev,
+				struct nlattr *attrs,
+				const struct cfg80211_beacon_data *bcn,
+				struct netlink_ext_ack *extack)
+{
+	struct nlattr *btwt[NL80211_BROADCAST_TWT_ATTR_MAX + 1];
+	struct cfg80211_btwt_id31_sources *srcs;
+	struct nlattr **tb __free(kfree) = NULL;
+	struct nlattr *entry;
+	int rem, n = 0, i;
+
+	if (!wiphy_ext_feature_isset(&rdev->wiphy,
+				     NL80211_EXT_FEATURE_BTWT_ID31_COUNTDOWN))
+		return ERR_PTR(-EOPNOTSUPP);
+
+	nla_for_each_nested(entry, attrs, rem)
+		n++;
+
+	if (!n || n > CFG80211_BTWT_ID31_MAX_SOURCES)
+		return ERR_PTR(-EINVAL);
+
+	tb = kcalloc(NL80211_ATTR_MAX + 1, sizeof(*tb), GFP_KERNEL);
+	if (!tb)
+		return ERR_PTR(-ENOMEM);
+
+	srcs = kzalloc_flex(*srcs, entry, n);
+	if (!srcs)
+		return ERR_PTR(-ENOMEM);
+	srcs->cnt = n;
+
+	n = 0;
+	nla_for_each_nested(entry, attrs, rem) {
+		unsigned int n_offs;
+		const u16 *offs;
+		u8 link_id;
+
+		if (nla_parse_nested(tb, NL80211_ATTR_MAX, entry, NULL,
+				     extack) ||
+		    !tb[NL80211_ATTR_IFINDEX] ||
+		    !tb[NL80211_ATTR_BROADCAST_TWT_PARAMS] ||
+		    nla_parse_nested(btwt, NL80211_BROADCAST_TWT_ATTR_MAX,
+				     tb[NL80211_ATTR_BROADCAST_TWT_PARAMS],
+				     nl80211_broadcast_twt_policy, extack) ||
+		    !btwt[NL80211_BROADCAST_TWT_ATTR_ID] ||
+		    nl80211_parse_counter_offsets(rdev, bcn->tail,
+						  bcn->tail_len, -1,
+						  tb[NL80211_ATTR_CNTDWN_OFFS_BEACON],
+						  &offs, &n_offs) ||
+		    n_offs != 1)
+			goto inval;
+
+		for (i = 0; i < n; i++)
+			if (srcs->entry[i].offset == offs[0])
+				goto inval;
+
+		link_id = nla_get_u8_default(tb[NL80211_ATTR_MLO_LINK_ID], 0);
+		if (link_id >= IEEE80211_MLD_MAX_NUM_LINKS)
+			goto inval;
+
+		srcs->entry[n].ifindex = nla_get_u32(tb[NL80211_ATTR_IFINDEX]);
+		srcs->entry[n].link_id = link_id;
+		srcs->entry[n].id =
+			nla_get_u8(btwt[NL80211_BROADCAST_TWT_ATTR_ID]);
+		srcs->entry[n].offset = offs[0];
+		n++;
+	}
+
+	return srcs;
+
+inval:
+	NL_SET_BAD_ATTR(extack, entry);
+	kfree(srcs);
+	return ERR_PTR(-EINVAL);
+}
+
 static struct cfg80211_rnr_elems *
 nl80211_parse_rnr_elems(struct wiphy *wiphy, struct nlattr *attrs,
 			struct netlink_ext_ack *extack)
@@ -7052,6 +7135,18 @@ static int nl80211_parse_beacon(struct cfg80211_registered_device *rdev,
 			return PTR_ERR(crit);
 
 		bcn->mbssid_crit_update = crit;
+	}
+
+	if (attrs[NL80211_ATTR_BTWT_ID31_SOURCES]) {
+		struct cfg80211_btwt_id31_sources *srcs;
+
+		srcs = nl80211_parse_btwt_id31_sources(rdev,
+						       attrs[NL80211_ATTR_BTWT_ID31_SOURCES],
+						       bcn, extack);
+		if (IS_ERR(srcs))
+			return PTR_ERR(srcs);
+
+		bcn->btwt_id31_sources = srcs;
 	}
 
 	err = nl80211_calculate_ap_operation(attrs, bcn, extack);
@@ -7724,6 +7819,7 @@ out:
 	kfree(params->acl);
 	kfree(params->beacon.mbssid_ies);
 	kfree(params->beacon.mbssid_crit_update);
+	kfree(params->beacon.btwt_id31_sources);
 	if (params->mbssid_config.tx_wdev &&
 	    params->mbssid_config.tx_wdev->netdev &&
 	    params->mbssid_config.tx_wdev->netdev != dev)
@@ -7814,6 +7910,7 @@ static int nl80211_set_beacon(struct sk_buff *skb, struct genl_info *info)
 out:
 	kfree(params->beacon.mbssid_ies);
 	kfree(params->beacon.mbssid_crit_update);
+	kfree(params->beacon.btwt_id31_sources);
 	kfree(params->beacon.rnr_ies);
 	kfree(params);
 	return err;
@@ -12659,6 +12756,8 @@ free:
 	kfree(params.beacon_csa.mbssid_ies);
 	kfree(params.beacon_after.mbssid_crit_update);
 	kfree(params.beacon_csa.mbssid_crit_update);
+	kfree(params.beacon_after.btwt_id31_sources);
+	kfree(params.beacon_csa.btwt_id31_sources);
 	kfree(params.beacon_after.rnr_ies);
 	kfree(params.beacon_csa.rnr_ies);
 	kfree(csa_attrs);
@@ -19765,6 +19864,8 @@ out:
 	kfree(params.beacon_color_change.mbssid_ies);
 	kfree(params.beacon_next.mbssid_crit_update);
 	kfree(params.beacon_color_change.mbssid_crit_update);
+	kfree(params.beacon_next.btwt_id31_sources);
+	kfree(params.beacon_color_change.btwt_id31_sources);
 	kfree(params.beacon_next.rnr_ies);
 	kfree(params.beacon_color_change.rnr_ies);
 	kfree(tb);
@@ -20268,7 +20369,7 @@ static int nl80211_add_broadcast_twt(struct sk_buff *skb,
 				   0);
 	settings.persistence =
 		nla_get_u8_default(tb[NL80211_BROADCAST_TWT_ATTR_PERSISTENCE],
-				   255);
+				   3);
 
 	err = nl80211_restricted_twt_parse(info, tb, &settings);
 	if (err)
@@ -25033,6 +25134,17 @@ void cfg80211_btwt_members(struct net_device *dev, unsigned int link_id,
 				&members, NULL);
 }
 EXPORT_SYMBOL(cfg80211_btwt_members);
+
+void cfg80211_btwt_ended(struct net_device *dev, unsigned int link_id, u8 id)
+{
+	lockdep_assert_wiphy(dev->ieee80211_ptr->wiphy);
+
+	trace_cfg80211_btwt_ended(dev, link_id, id);
+
+	nl80211_send_btwt_event(dev, link_id, NL80211_CMD_DEL_BROADCAST_TWT,
+				id, NULL, NULL);
+}
+EXPORT_SYMBOL(cfg80211_btwt_ended);
 
 void cfg80211_links_changed(struct net_device *dev, u16 active_links,
 			    u16 dormant_links)
