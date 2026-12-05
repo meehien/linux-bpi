@@ -20495,6 +20495,20 @@ static int nl80211_assoc_ml_reconf(struct sk_buff *skb, struct genl_info *info)
 		req.ext_mld_capa_ops =
 			nla_get_u16(info->attrs[NL80211_ATTR_EXT_MLD_CAPA_AND_OPS]);
 
+	if (info->attrs[NL80211_ATTR_IE]) {
+		req.ie = nla_data(info->attrs[NL80211_ATTR_IE]);
+		req.ie_len = nla_len(info->attrs[NL80211_ATTR_IE]);
+	}
+
+	req.link_id = nl80211_link_id_or_invalid(info->attrs);
+	if (req.link_id >= 0 &&
+	    !(wdev->valid_links & ~req.rem_links & BIT(req.link_id))) {
+		GENL_SET_ERR_MSG(info,
+				 "the request must go on a link that stays valid");
+		err = -EINVAL;
+		goto out;
+	}
+
 	err = cfg80211_assoc_ml_reconf(rdev, dev, &req);
 
 out:

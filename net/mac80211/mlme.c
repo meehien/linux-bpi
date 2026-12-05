@@ -11484,7 +11484,8 @@ disconnect:
 static struct sk_buff *
 ieee80211_build_ml_reconf_req(struct ieee80211_sub_if_data *sdata,
 			      struct ieee80211_mgd_assoc_data *add_links_data,
-			      u16 removed_links, __le16 ext_mld_capa_ops)
+			      u16 removed_links, __le16 ext_mld_capa_ops,
+			      const u8 *extra_elems, size_t extra_elems_len)
 {
 	struct ieee80211_local *local = sdata->local;
 	struct ieee80211_mgmt *mgmt;
@@ -11567,6 +11568,8 @@ ieee80211_build_ml_reconf_req(struct ieee80211_sub_if_data *sdata,
 		size += ieee80211_link_common_elems_size(sdata, iftype, cbss,
 							 elems_len);
 	}
+
+	size += extra_elems_len;
 
 	skb = alloc_skb(size, GFP_KERNEL);
 	if (!skb)
@@ -11705,6 +11708,9 @@ ieee80211_build_ml_reconf_req(struct ieee80211_sub_if_data *sdata,
 
 	ieee80211_fragment_element(skb, ml_elem_len, WLAN_EID_FRAGMENT);
 
+	if (extra_elems)
+		skb_put_data(skb, extra_elems, extra_elems_len);
+
 	info = IEEE80211_SKB_CB(skb);
 	info->flags |= IEEE80211_TX_CTL_REQ_TX_STATUS;
 
@@ -11732,6 +11738,10 @@ int ieee80211_mgd_assoc_ml_reconf(struct ieee80211_sub_if_data *sdata,
 	if (sdata->u.mgd.reconf.added_links ||
 	    sdata->u.mgd.reconf.removed_links)
 		return -EBUSY;
+
+	if (req->link_id >= 0 &&
+	    !(sdata->vif.active_links & ~req->rem_links & BIT(req->link_id)))
+		return -EINVAL;
 
 	added_links = 0;
 	for (link_id = 0; link_id < IEEE80211_MLD_MAX_NUM_LINKS; link_id++) {
@@ -11892,7 +11902,8 @@ int ieee80211_mgd_assoc_ml_reconf(struct ieee80211_sub_if_data *sdata,
 	 */
 	skb = ieee80211_build_ml_reconf_req(sdata, data, req->rem_links,
 					    cpu_to_le16(req->ext_mld_capa_ops |
-							driver_ext_mld_capa_ops));
+							driver_ext_mld_capa_ops),
+					    req->ie, req->ie_len);
 	if (!skb) {
 		err = -ENOMEM;
 		goto err_free;
@@ -11920,7 +11931,7 @@ int ieee80211_mgd_assoc_ml_reconf(struct ieee80211_sub_if_data *sdata,
 	sdata_info(sdata, "mlo: reconf: adding=0x%x, removed=0x%x\n",
 		   added_links, req->rem_links);
 
-	ieee80211_tx_skb(sdata, skb);
+	ieee80211_tx_skb_tid(sdata, skb, NULL, 7, req->link_id);
 
 	sdata->u.mgd.reconf.added_links = added_links;
 	sdata->u.mgd.reconf.add_links_data = data;

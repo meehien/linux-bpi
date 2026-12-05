@@ -3558,11 +3558,19 @@ struct cfg80211_assoc_link {
  * @rem_links: bitmap of links to remove
  * @ext_mld_capa_ops: extended MLD capabilities and operations set by
  *	userspace for the ML reconfiguration action frame
+ * @ie: elements to add after the Reconfiguration Multi-Link element of
+ *	the ML reconfiguration action frame, or %NULL
+ * @ie_len: length of @ie in octets
+ * @link_id: the link to send the ML reconfiguration action frame on, or -1
+ *	to let the driver pick it
  */
 struct cfg80211_ml_reconf_req {
 	struct cfg80211_assoc_link add_links[IEEE80211_MLD_MAX_NUM_LINKS];
 	u16 rem_links;
 	u16 ext_mld_capa_ops;
+	const u8 *ie;
+	size_t ie_len;
+	int link_id;
 };
 
 /**
