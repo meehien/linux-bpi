@@ -1422,6 +1422,12 @@
  *      case of AP-initiated link recommendation requests, received via
  *      a BTM (BSS Transition Management) request or a link reconfig notify
  *      frame, where the driver handles the link recommendation offload.
+ *      In the request, %NL80211_ATTR_IE optionally holds elements that the
+ *      Link Reconfiguration Request frame carries after its Reconfiguration
+ *      Multi-Link element, for example an OCI element, and
+ *      %NL80211_ATTR_MLO_LINK_ID optionally names the link to send the frame
+ *      on. That link must be an active link that the request does not
+ *      remove. Without it the driver picks the link.
  *
  * @NL80211_CMD_EPCS_CFG: EPCS configuration for a station. Used by userland to
  *	control EPCS configuration. Used to notify userland on the current state
