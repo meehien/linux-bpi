@@ -311,6 +311,7 @@ struct beacon_data {
 	/* the critical updates of the profiles in mbssid_ies */
 	struct ieee80211_mbssid_crit_update *mbssid_crit_update;
 	u8 n_mbssid_crit_update;
+	struct cfg80211_btwt_id31_sources *btwt_id31;
 	struct rcu_head rcu_head;
 };
 
@@ -1199,10 +1200,40 @@ ieee80211_mbssid_link(struct ieee80211_link_data *link, u8 bssid_index);
 
 #define IEEE80211_ADV_TTLM_DURATION_SET	BIT(31)
 
+/*
+ * The Reject TWT countdown of deleted broadcast TWT schedules: @term is the
+ * TBTT at which the schedule of each ID in @ending terminates, @tmpl_tbtt
+ * the TBTT of the Beacon template that the countdown uploaded last. A change
+ * publishes a new list, so that a Beacon frame takes all of it from one list.
+ */
+struct ieee80211_btwt_cntdwn {
+	u32 ending;
+	u64 tmpl_tbtt;
+	u64 term[32];
+};
+
 struct ieee80211_btwt_list {
 	struct rcu_head rcu_head;
+	struct ieee80211_btwt_cntdwn cntdwn;
 	u8 n;
 	struct ieee80211_btwt_sched sched[] __counted_by(n);
+};
+
+/*
+ * The TBTT of the Beacon template for the restricted TWT parameter sets of ID
+ * 31 that announce the countdown of a schedule of another AP link, and for
+ * each such schedule the TSF of its link subtracted from the TSF of this link.
+ */
+struct ieee80211_btwt_id31 {
+	struct rcu_head rcu_head;
+	u64 tmpl_tbtt;
+	u8 n;
+	struct {
+		int ifindex;
+		u8 link_id;
+		u8 id;
+		s64 tsf_off;
+	} src[] __counted_by(n);
 };
 
 struct ieee80211_link_data_ap {
@@ -1231,6 +1262,15 @@ struct ieee80211_link_data_ap {
 	struct ieee80211_btwt_list __rcu *btwt;
 	/* ieee80211_beacon_tbtt_set() */
 	atomic64_t beacon_tbtt;
+
+	/* IDs whose end cfg80211_btwt_ended() reported */
+	u32 btwt_ended;
+	/* TBTT of the first Beacon frame without the set of an ending ID */
+	u64 btwt_del[32];
+	/* TSF at the end of the upload of the countdown template */
+	u64 btwt_tmpl_end;
+
+	struct ieee80211_btwt_id31 __rcu *btwt_id31;
 };
 
 struct ieee80211_link_data {
@@ -1273,6 +1313,8 @@ struct ieee80211_link_data {
 
 	bool radar_required;
 	struct wiphy_hrtimer_work dfs_cac_timer_work;
+
+	struct wiphy_hrtimer_work btwt_work;
 
 	union {
 		struct ieee80211_link_data_managed mgd;
@@ -2592,6 +2634,16 @@ void ieee80211_btwt_adv_ttlm_work(struct wiphy *wiphy, struct wiphy_work *work);
 const struct element *ieee80211_btwt_find_elem(const u8 *ies, size_t len);
 void ieee80211_btwt_update_elems(u8 *ies, size_t len,
 				 struct ieee80211_btwt_list *list, u64 tsf);
+void ieee80211_btwt_cntdwn_elems(u8 *ies, size_t len,
+				 struct ieee80211_btwt_list *list,
+				 u64 beacon_int, u64 tbtt);
+void ieee80211_btwt_beacon_assigned(struct ieee80211_link_data *link,
+				    struct beacon_data *beacon);
+void ieee80211_btwt_id31_assign(struct ieee80211_link_data *link,
+				struct beacon_data *beacon);
+void ieee80211_btwt_id31_write(struct ieee80211_link_data *link,
+			       struct beacon_data *beacon, u8 *tail);
+void ieee80211_btwt_work(struct wiphy *wiphy, struct wiphy_work *work);
 void ieee80211_s1g_cap_to_sta_s1g_cap(struct ieee80211_sub_if_data *sdata,
 				      const struct ieee80211_s1g_cap *s1g_cap_ie,
 				      struct link_sta_info *link_sta);

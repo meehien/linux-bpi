@@ -6327,6 +6327,18 @@ static void ieee80211_beacon_btwt(struct ieee80211_link_data *link,
 	if (list && tbtt)
 		ieee80211_btwt_update_elems(mgmt->u.beacon.variable,
 					    skb->len - hdr_len, list, tbtt);
+
+	if (!list || !list->cntdwn.ending)
+		return;
+
+	/* a template goes out at the TBTT that the countdown chose for it */
+	if (!tbtt)
+		tbtt = list->cntdwn.tmpl_tbtt;
+	if (tbtt)
+		ieee80211_btwt_cntdwn_elems(mgmt->u.beacon.variable,
+					    skb->len - hdr_len, list,
+					    (u64)link->conf->beacon_int * 1024,
+					    tbtt);
 }
 
 static struct sk_buff *
@@ -6407,6 +6419,9 @@ __ieee80211_beacon_get_ap(struct ieee80211_hw *hw,
 
 	ieee80211_beacon_adv_ttlm(link, skb);
 	ieee80211_beacon_btwt(link, skb, offs);
+	if (beacon->btwt_id31)
+		ieee80211_btwt_id31_write(link, beacon, skb_tail_pointer(skb) -
+						       beacon->tail_len);
 
 	if (ieee80211_beacon_protect(skb, local, sdata, link) < 0) {
 		dev_kfree_skb(skb);

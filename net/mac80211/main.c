@@ -1630,6 +1630,13 @@ int ieee80211_register_hw(struct ieee80211_hw *hw)
 		wiphy_ext_feature_set(local->hw.wiphy,
 				      NL80211_EXT_FEATURE_EPPKE);
 
+	/* mac80211 writes the ID 31 sets of the restricted TWT schedules */
+	if (wiphy_ext_feature_isset(local->hw.wiphy,
+				    NL80211_EXT_FEATURE_AP_RESTRICTED_TWT) &&
+	    local->ops->add_btwt)
+		wiphy_ext_feature_set(local->hw.wiphy,
+				      NL80211_EXT_FEATURE_BTWT_ID31_COUNTDOWN);
+
 	result = wiphy_register(local->hw.wiphy);
 	if (result < 0)
 		goto fail_wiphy_register;

@@ -3333,6 +3333,12 @@ enum ieee80211_hw_flags {
  * 	The power level at idx 0 shall be the maximum positive power level.
  *
  * @max_txpwr_levels_idx: the maximum valid idx of 'tx_power_levels' list.
+ *
+ * @beacon_lead: time in us before a TBTT by which a new Beacon template
+ *	must reach the device to go out at that TBTT, or 0 if not known. A
+ *	driver that adds broadcast TWT schedules and does not call
+ *	ieee80211_beacon_tbtt_set() sets it: mac80211 times the templates of
+ *	the countdown of %NL80211_CMD_DEL_BROADCAST_TWT by it.
  */
 struct ieee80211_hw {
 	struct ieee80211_conf conf;
@@ -3371,6 +3377,7 @@ struct ieee80211_hw {
 	u32 max_mtu;
 	const s8 *tx_power_levels;
 	u8 max_txpwr_levels_idx;
+	u32 beacon_lead;
 };
 
 static inline bool _ieee80211_hw_check(struct ieee80211_hw *hw,
@@ -6346,7 +6353,9 @@ void ieee80211_adv_ttlm_duration_set(struct ieee80211_vif *vif,
  * A driver that gets each Beacon frame from mac80211 at its TBTT calls this
  * before ieee80211_beacon_get(). mac80211 then writes the Target Wake Time
  * field of each broadcast TWT parameter set of a schedule of the link, see
- * %NL80211_CMD_ADD_BROADCAST_TWT, before it protects the Beacon frame.
+ * %NL80211_CMD_ADD_BROADCAST_TWT, and the Broadcast TWT Persistence of a
+ * schedule in the countdown of %NL80211_CMD_DEL_BROADCAST_TWT, before it
+ * protects the Beacon frame.
  */
 void ieee80211_beacon_tbtt_set(struct ieee80211_vif *vif,
 			       unsigned int link_id, u64 tbtt);

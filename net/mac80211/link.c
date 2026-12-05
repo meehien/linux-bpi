@@ -174,6 +174,7 @@ void ieee80211_link_init(struct ieee80211_sub_if_data *sdata,
 			ieee80211_crit_update_done_work);
 	wiphy_hrtimer_work_init(&link->dfs_cac_timer_work,
 				ieee80211_dfs_cac_timer_work);
+	wiphy_hrtimer_work_init(&link->btwt_work, ieee80211_btwt_work);
 
 	if (!deflink) {
 		switch (sdata->vif.type) {
@@ -211,6 +212,8 @@ void ieee80211_link_stop(struct ieee80211_link_data *link)
 			  &link->csa.finalize_work);
 	wiphy_work_cancel(link->sdata->local->hw.wiphy,
 			  &link->crit_update_done_work);
+	wiphy_hrtimer_work_cancel(link->sdata->local->hw.wiphy,
+				  &link->btwt_work);
 
 	if (link->sdata->wdev.links[link->link_id].cac_started) {
 		wiphy_hrtimer_work_cancel(link->sdata->local->hw.wiphy,

@@ -1632,8 +1632,10 @@ ieee80211_assign_beacon(struct ieee80211_sub_if_data *sdata,
 	u64 _changed = BSS_CHANGED_BEACON;
 	struct ieee80211_bss_conf *link_conf = link->conf;
 	struct cfg80211_mbssid_crit_update *crit = NULL;
+	struct cfg80211_btwt_id31_sources *id31;
 	s64 crit_update;
 	int crit_off = 0;
+	int id31_off = 0;
 
 	old = sdata_dereference(link->u.ap.beacon, sdata);
 
@@ -1675,6 +1677,14 @@ ieee80211_assign_beacon(struct ieee80211_sub_if_data *sdata,
 		}
 	}
 
+	/* the offsets belong to the tail */
+	id31 = params->tail || !old ? params->btwt_id31_sources :
+				      old->btwt_id31;
+	if (id31) {
+		id31_off = ALIGN(size, __alignof__(*id31));
+		size = id31_off + struct_size(id31, entry, id31->cnt);
+	}
+
 	new = kzalloc(size, GFP_KERNEL);
 	if (!new)
 		return -ENOMEM;
@@ -1713,6 +1723,12 @@ ieee80211_assign_beacon(struct ieee80211_sub_if_data *sdata,
 	if (crit) {
 		new->mbssid_crit_update = (void *)new + crit_off;
 		new->n_mbssid_crit_update = crit->cnt;
+	}
+
+	if (id31) {
+		new->btwt_id31 = (void *)new + id31_off;
+		memcpy(new->btwt_id31, id31,
+		       struct_size(id31, entry, id31->cnt));
 	}
 
 	if (csa) {
@@ -1767,6 +1783,8 @@ ieee80211_assign_beacon(struct ieee80211_sub_if_data *sdata,
 		_changed |= BSS_CHANGED_FTM_RESPONDER;
 	}
 
+	ieee80211_btwt_id31_assign(link, new);
+
 	crit_update = atomic64_read(&link->u.ap.crit_update);
 	rcu_read_lock();
 	if (!link_conf->nontransmitted) {
@@ -1791,6 +1809,8 @@ ieee80211_assign_beacon(struct ieee80211_sub_if_data *sdata,
 		ieee80211_mbssid_crit_update_set(link, new);
 	}
 	rcu_read_unlock();
+
+	ieee80211_btwt_beacon_assigned(link, new);
 
 	if (old)
 		kfree_rcu(old, rcu_head);
@@ -4617,9 +4637,14 @@ static void ieee80211_end_cac(struct wiphy *wiphy,
 static struct cfg80211_beacon_data *
 cfg80211_beacon_dup(struct cfg80211_beacon_data *beacon)
 {
+	struct cfg80211_btwt_id31_sources *id31 = beacon->btwt_id31_sources;
 	struct cfg80211_beacon_data *new_beacon;
+	size_t id31_len = 0;
 	u8 *pos;
 	int len;
+
+	if (id31)
+		id31_len = struct_size(id31, entry, id31->cnt);
 
 	len = beacon->head_len + beacon->tail_len + beacon->beacon_ies_len +
 	      beacon->proberesp_ies_len + beacon->assocresp_ies_len +
@@ -4630,7 +4655,7 @@ cfg80211_beacon_dup(struct cfg80211_beacon_data *beacon)
 						       beacon->rnr_ies,
 						       beacon->mbssid_ies->cnt);
 
-	new_beacon = kzalloc(sizeof(*new_beacon) + len, GFP_KERNEL);
+	new_beacon = kzalloc(sizeof(*new_beacon) + id31_len + len, GFP_KERNEL);
 	if (!new_beacon)
 		return NULL;
 
@@ -4671,6 +4696,11 @@ cfg80211_beacon_dup(struct cfg80211_beacon_data *beacon)
 	}
 
 	pos = (u8 *)(new_beacon + 1);
+	if (id31) {
+		new_beacon->btwt_id31_sources = (void *)pos;
+		memcpy(pos, id31, id31_len);
+		pos += id31_len;
+	}
 	if (beacon->head_len) {
 		new_beacon->head_len = beacon->head_len;
 		new_beacon->head = pos;

@@ -276,7 +276,7 @@ static void ieee80211_btwt_member_del(struct sta_info *sta,
 }
 
 static void ieee80211_btwt_members_del(struct ieee80211_link_data *link,
-				       u8 id)
+				       u8 id, bool drv)
 {
 	struct ieee80211_sub_if_data *sdata = link->sdata;
 	struct sta_info *sta;
@@ -288,9 +288,28 @@ static void ieee80211_btwt_members_del(struct ieee80211_link_data *link,
 			continue;
 
 		link_sta = sdata_dereference(sta->link[link->link_id], sdata);
-		if (link_sta)
+		if (!link_sta)
+			continue;
+
+		if (drv)
 			__ieee80211_btwt_member_del(sta, link_sta, id);
+		else
+			link_sta->btwt_member &= ~BIT(id);
 	}
+}
+
+static u32 ieee80211_btwt_ending_ids(struct ieee80211_link_data *link)
+{
+	struct ieee80211_btwt_list *list;
+
+	list = sdata_dereference(link->u.ap.btwt, link->sdata);
+
+	return list ? list->cntdwn.ending : 0;
+}
+
+static bool ieee80211_btwt_ending(struct ieee80211_link_data *link, u8 id)
+{
+	return ieee80211_btwt_ending_ids(link) & BIT(id);
 }
 
 static void ieee80211_btwt_implicit_join(struct ieee80211_link_data *link,
@@ -305,7 +324,7 @@ static void ieee80211_btwt_implicit_join(struct ieee80211_link_data *link,
 		return;
 
 	list = sdata_dereference(link->u.ap.btwt, link->sdata);
-	if (ieee80211_btwt_find(list, 0))
+	if (ieee80211_btwt_find(list, 0) && !ieee80211_btwt_ending(link, 0))
 		ieee80211_btwt_member_add(sta, link_sta, 0, 0, 0);
 }
 
@@ -431,6 +450,32 @@ static void ieee80211_btwt_set(struct ieee80211_link_data *link,
 		kfree_rcu(old, rcu_head);
 }
 
+static int ieee80211_btwt_remove(struct ieee80211_link_data *link, u8 id,
+				 bool drv);
+static bool ieee80211_btwt_beacon_has_set(struct ieee80211_link_data *link,
+					  struct beacon_data *beacon, u8 id);
+
+/*
+ * The end of a schedule waits for a Beacon without its set to go out. Once
+ * the end is reported and user space removed the set, an add of the ID ends
+ * the old schedule at once, before the driver gets the new one.
+ */
+static int ieee80211_btwt_end_for_add(struct ieee80211_link_data *link, u8 id)
+{
+	struct ieee80211_sub_if_data *sdata = link->sdata;
+
+	if (!ieee80211_btwt_ending(link, id))
+		return -EEXIST;
+
+	if (!(link->u.ap.btwt_ended & BIT(id)) ||
+	    ieee80211_btwt_beacon_has_set(link,
+					  sdata_dereference(link->u.ap.beacon,
+							    sdata), id))
+		return -EBUSY;
+
+	return ieee80211_btwt_remove(link, id, true);
+}
+
 int ieee80211_btwt_add(struct ieee80211_link_data *link,
 		       const struct cfg80211_broadcast_twt_settings *settings,
 		       u64 *start_tsf)
@@ -449,8 +494,13 @@ int ieee80211_btwt_add(struct ieee80211_link_data *link,
 		return -EOPNOTSUPP;
 
 	old = sdata_dereference(link->u.ap.btwt, sdata);
-	if (ieee80211_btwt_find(old, settings->id))
-		return -EEXIST;
+	if (ieee80211_btwt_find(old, settings->id)) {
+		ret = ieee80211_btwt_end_for_add(link, settings->id);
+		if (ret)
+			return ret;
+
+		old = sdata_dereference(link->u.ap.btwt, sdata);
+	}
 
 	if (old)
 		n = old->n;
@@ -468,6 +518,8 @@ int ieee80211_btwt_add(struct ieee80211_link_data *link,
 	ieee80211_btwt_start_tsf(link, &sched);
 
 	new->n = n + 1;
+	if (old)
+		new->cntdwn = old->cntdwn;
 	if (n)
 		memcpy(new->sched, old->sched, n * sizeof(*new->sched));
 	new->sched[n] = sched;
@@ -486,14 +538,39 @@ int ieee80211_btwt_add(struct ieee80211_link_data *link,
 	return 0;
 }
 
-int ieee80211_btwt_del(struct ieee80211_link_data *link, u8 id)
+/*
+ * The Broadcast TWT Persistence of a schedule in its countdown counts the
+ * TBTTs before the TBTT at which it terminates (802.11-2024 26.8.3.2).
+ */
+static u8 ieee80211_btwt_cntdwn_value(const struct ieee80211_btwt_sched *sched,
+				      u64 term, u64 beacon_int, u64 tbtt)
+{
+	u64 left;
+
+	if (term <= tbtt + beacon_int)
+		return 0;
+
+	left = div64_u64(term - tbtt, beacon_int) - 1;
+
+	return min_t(u64, left, sched->params.persistence);
+}
+
+static void ieee80211_btwt_cntdwn_clear(struct ieee80211_link_data *link,
+					u8 id)
+{
+	struct ieee80211_link_data_ap *ap = &link->u.ap;
+
+	ap->btwt_ended &= ~BIT(id);
+	ap->btwt_del[id] = 0;
+}
+
+static int ieee80211_btwt_remove(struct ieee80211_link_data *link, u8 id,
+				 bool drv)
 {
 	struct ieee80211_sub_if_data *sdata = link->sdata;
 	struct ieee80211_btwt_list *old, *new = NULL;
 	struct ieee80211_btwt_sched *sched;
 	int i, n = 0;
-
-	lockdep_assert_wiphy(sdata->local->hw.wiphy);
 
 	old = sdata_dereference(link->u.ap.btwt, sdata);
 	sched = ieee80211_btwt_find(old, id);
@@ -505,17 +582,579 @@ int ieee80211_btwt_del(struct ieee80211_link_data *link, u8 id)
 		if (!new)
 			return -ENOMEM;
 
+		new->cntdwn = old->cntdwn;
+		new->cntdwn.ending &= ~BIT(id);
 		new->n = old->n - 1;
 		for (i = 0; i < old->n; i++)
 			if (&old->sched[i] != sched)
 				new->sched[n++] = old->sched[i];
 	}
 
-	ieee80211_btwt_members_del(link, id);
-	drv_del_btwt(sdata->local, sdata, link->conf, id);
+	ieee80211_btwt_members_del(link, id, drv);
+	if (drv)
+		drv_del_btwt(sdata->local, sdata, link->conf, id);
+	ieee80211_btwt_cntdwn_clear(link, id);
 	ieee80211_btwt_set(link, new);
 
 	return 0;
+}
+
+static u64 ieee80211_btwt_beacon_int(struct ieee80211_link_data *link)
+{
+	return (u64)link->conf->beacon_int * 1024;
+}
+
+/* a TBTT is a multiple of the beacon interval in the TSF of the link */
+static u64 ieee80211_btwt_next_tbtt(u64 tsf, u64 beacon_int)
+{
+	return (div64_u64(tsf, beacon_int) + 1) * beacon_int;
+}
+
+static bool ieee80211_btwt_beacon_pulled(struct ieee80211_link_data *link)
+{
+	return atomic64_read(&link->u.ap.beacon_tbtt);
+}
+
+#define IEEE80211_BTWT_LEAD_DEFAULT	20000
+
+static u64 ieee80211_btwt_lead(struct ieee80211_link_data *link)
+{
+	u32 lead = link->sdata->local->hw.beacon_lead;
+
+	if (ieee80211_btwt_beacon_pulled(link))
+		return 0;
+
+	return lead ?: IEEE80211_BTWT_LEAD_DEFAULT;
+}
+
+/* one template per beacon interval, sent this long after the TBTT */
+#define IEEE80211_BTWT_WORK_DELAY	4000
+
+static void ieee80211_btwt_work_arm(struct ieee80211_link_data *link, u64 tsf)
+{
+	u64 next = ieee80211_btwt_next_tbtt(tsf,
+					    ieee80211_btwt_beacon_int(link));
+
+	wiphy_hrtimer_work_queue(link->sdata->local->hw.wiphy,
+				 &link->btwt_work,
+				 us_to_ktime(next - tsf +
+					     IEEE80211_BTWT_WORK_DELAY));
+}
+
+static struct ieee80211_btwt_list *
+ieee80211_btwt_dup(struct ieee80211_link_data *link)
+{
+	struct ieee80211_btwt_list *list;
+
+	list = sdata_dereference(link->u.ap.btwt, link->sdata);
+
+	return kmemdup(list, struct_size(list, sched, list->n), GFP_KERNEL);
+}
+
+/*
+ * Upload a Beacon template for the next TBTT that it can reach. Each
+ * schedule in its countdown shows one less than in the template before,
+ * the Broadcast TWT Persistence of the schedule in its first template. A
+ * template that came after its deadline or a TBTT without a template of its
+ * own keeps the value, so that no TBTT shows a value more than one below the
+ * TBTT before (802.11-2024 26.8.3.2); the end moves out by one interval.
+ */
+static int ieee80211_btwt_cntdwn_step(struct ieee80211_link_data *link,
+				      u32 start, u64 tsf)
+{
+	struct ieee80211_local *local = link->sdata->local;
+	struct ieee80211_link_data_ap *ap = &link->u.ap;
+	u64 bi = ieee80211_btwt_beacon_int(link);
+	u64 lead = ieee80211_btwt_lead(link);
+	struct ieee80211_btwt_cntdwn *cntdwn;
+	struct ieee80211_btwt_list *list;
+	unsigned long ids;
+	u64 tbtt, last_tbtt;
+	bool late;
+	u8 id;
+
+	list = ieee80211_btwt_dup(link);
+	if (!list)
+		return -ENOMEM;
+
+	cntdwn = &list->cntdwn;
+	last_tbtt = cntdwn->tmpl_tbtt;
+	tbtt = ieee80211_btwt_next_tbtt(tsf + lead, bi);
+	late = ap->btwt_tmpl_end + lead >= last_tbtt;
+	ids = (cntdwn->ending & ~ap->btwt_ended) | start;
+
+	for_each_set_bit(id, &ids, 32) {
+		struct ieee80211_btwt_sched *sched;
+		u8 val;
+
+		sched = ieee80211_btwt_find(list, id);
+		if (WARN_ON(!sched))
+			continue;
+
+		if (start & BIT(id)) {
+			val = sched->params.persistence;
+		} else {
+			val = ieee80211_btwt_cntdwn_value(sched,
+							  cntdwn->term[id],
+							  bi, last_tbtt);
+			if (val && tbtt > last_tbtt && !late)
+				val--;
+		}
+
+		cntdwn->term[id] = tbtt + (val + 1) * bi;
+	}
+
+	cntdwn->tmpl_tbtt = tbtt;
+	cntdwn->ending |= start;
+	ieee80211_btwt_set(link, list);
+	ieee80211_link_info_change_notify(link->sdata, link, BSS_CHANGED_BEACON);
+	ap->btwt_tmpl_end = drv_get_link_tsf(local, link);
+
+	return 0;
+}
+
+static void ieee80211_btwt_end(struct ieee80211_link_data *link, u8 id)
+{
+	struct ieee80211_link_data_ap *ap = &link->u.ap;
+
+	if (ap->btwt_ended & BIT(id))
+		return;
+
+	ap->btwt_ended |= BIT(id);
+	cfg80211_btwt_ended(link->sdata->dev, link->link_id, id);
+}
+
+/*
+ * A restricted set of ID 31 announces a schedule of another AP of the
+ * co-hosted BSSID set, and keeps the countdown of that schedule in the TBTTs
+ * of its own link (802.11be-2024 35.8.3.1). The other link is looked up at
+ * each use, so that no pointer to another interface is kept.
+ */
+static struct ieee80211_link_data *
+ieee80211_btwt_id31_link(struct ieee80211_local *local, int ifindex,
+			 u8 link_id)
+{
+	struct mutex *mtx = &local->hw.wiphy->mtx;
+	struct ieee80211_sub_if_data *sdata;
+
+	list_for_each_entry_rcu(sdata, &local->interfaces, list,
+				lockdep_is_held(mtx)) {
+		if (sdata->vif.type != NL80211_IFTYPE_AP || !sdata->dev ||
+		    sdata->dev->ifindex != ifindex)
+			continue;
+
+		return rcu_dereference_check(sdata->link[link_id],
+					     lockdep_is_held(mtx));
+	}
+
+	return NULL;
+}
+
+static const s64 *
+ieee80211_btwt_id31_off(const struct ieee80211_btwt_id31 *id31, int ifindex,
+			u8 link_id, u8 id)
+{
+	int i;
+
+	for (i = 0; i < id31->n; i++)
+		if (id31->src[i].ifindex == ifindex &&
+		    id31->src[i].link_id == link_id &&
+		    id31->src[i].id == id)
+			return &id31->src[i].tsf_off;
+
+	return NULL;
+}
+
+static bool
+ieee80211_btwt_id31_seen(const struct cfg80211_btwt_id31_sources *srcs,
+			 unsigned int i)
+{
+	unsigned int j;
+
+	for (j = 0; j < i; j++)
+		if (srcs->entry[j].ifindex == srcs->entry[i].ifindex &&
+		    srcs->entry[j].link_id == srcs->entry[i].link_id &&
+		    srcs->entry[j].id == srcs->entry[i].id)
+			return true;
+
+	return false;
+}
+
+/*
+ * The TSF of the other link is read first, so that the difference is at least
+ * the true one and a copy never shows an end before the end of the schedule.
+ * A smaller difference of a later read in the same countdown does not replace
+ * a larger one, so that the jitter of the reads cannot make a copy drop by two.
+ */
+static bool ieee80211_btwt_id31_tsf_off(struct ieee80211_link_data *link,
+					struct ieee80211_link_data *src,
+					const s64 *prev, s64 *off)
+{
+	struct ieee80211_local *local = link->sdata->local;
+	u64 src_tsf, tsf;
+
+	src_tsf = drv_get_link_tsf(local, src);
+	if (src_tsf == -1ULL)
+		return false;
+
+	tsf = drv_get_link_tsf(local, link);
+	if (tsf == -1ULL)
+		return false;
+
+	*off = tsf - src_tsf;
+	if (prev && *prev > *off)
+		*off = *prev;
+
+	return true;
+}
+
+/*
+ * The schedule ID of src whose countdown starts gets a new difference, so that
+ * a difference of its setup or of an earlier countdown cannot move its end.
+ */
+static int __ieee80211_btwt_id31_update(struct ieee80211_link_data *link,
+					struct beacon_data *beacon, u64 tsf,
+					struct ieee80211_link_data *start,
+					u8 start_id)
+{
+	struct cfg80211_btwt_id31_sources *srcs = beacon ? beacon->btwt_id31 :
+							   NULL;
+	struct ieee80211_local *local = link->sdata->local;
+	struct ieee80211_btwt_id31 *id31 = NULL, *old;
+	u64 bi = ieee80211_btwt_beacon_int(link);
+	u64 lead = ieee80211_btwt_lead(link);
+	unsigned int i, n = 0;
+
+	old = sdata_dereference(link->u.ap.btwt_id31, link->sdata);
+	if (srcs) {
+		id31 = kzalloc_flex(*id31, src, srcs->cnt);
+		if (!id31)
+			return -ENOMEM;
+		id31->n = srcs->cnt;
+
+		for (i = 0; i < srcs->cnt; i++) {
+			int ifindex = srcs->entry[i].ifindex;
+			u8 link_id = srcs->entry[i].link_id;
+			u8 id = srcs->entry[i].id;
+			struct ieee80211_link_data *src;
+			const s64 *prev = NULL;
+
+			if (ieee80211_btwt_id31_seen(srcs, i))
+				continue;
+
+			src = ieee80211_btwt_id31_link(local, ifindex, link_id);
+			if (!src)
+				continue;
+
+			if (old && (src != start || id != start_id))
+				prev = ieee80211_btwt_id31_off(old, ifindex,
+							       link_id, id);
+			if (!ieee80211_btwt_id31_tsf_off(link, src, prev,
+							 &id31->src[n].tsf_off))
+				continue;
+
+			id31->src[n].ifindex = ifindex;
+			id31->src[n].link_id = link_id;
+			id31->src[n].id = id;
+			n++;
+		}
+		id31->n = n;
+
+		if (!ieee80211_btwt_beacon_pulled(link))
+			id31->tmpl_tbtt = ieee80211_btwt_next_tbtt(tsf + lead,
+								   bi);
+	}
+
+	rcu_assign_pointer(link->u.ap.btwt_id31, id31);
+	if (old)
+		kfree_rcu(old, rcu_head);
+
+	return 0;
+}
+
+static int ieee80211_btwt_id31_update(struct ieee80211_link_data *link,
+				      struct beacon_data *beacon, u64 tsf)
+{
+	return __ieee80211_btwt_id31_update(link, beacon, tsf, NULL, 0);
+}
+
+static bool ieee80211_btwt_id31_ending(struct ieee80211_link_data *link,
+				       struct beacon_data *beacon)
+{
+	struct ieee80211_local *local = link->sdata->local;
+	struct cfg80211_btwt_id31_sources *srcs;
+	unsigned int i;
+
+	srcs = beacon ? beacon->btwt_id31 : NULL;
+	for (i = 0; srcs && i < srcs->cnt; i++) {
+		struct ieee80211_link_data *src;
+
+		src = ieee80211_btwt_id31_link(local, srcs->entry[i].ifindex,
+					       srcs->entry[i].link_id);
+		if (src && ieee80211_btwt_ending(src, srcs->entry[i].id))
+			return true;
+	}
+
+	return false;
+}
+
+void ieee80211_btwt_id31_assign(struct ieee80211_link_data *link,
+				struct beacon_data *beacon)
+{
+	u64 tsf = -1ULL;
+
+	if (beacon->btwt_id31)
+		tsf = drv_get_link_tsf(link->sdata->local, link);
+
+	if (tsf == -1ULL) {
+		ieee80211_btwt_id31_update(link, NULL, 0);
+		return;
+	}
+
+	if (ieee80211_btwt_id31_update(link, beacon, tsf))
+		return;
+
+	if (!ieee80211_btwt_beacon_pulled(link) &&
+	    ieee80211_btwt_id31_ending(link, beacon))
+		ieee80211_btwt_work_arm(link, tsf);
+}
+
+static bool ieee80211_btwt_id31_names(struct beacon_data *beacon,
+				      struct ieee80211_link_data *src, u8 id)
+{
+	struct cfg80211_btwt_id31_sources *srcs;
+	unsigned int i;
+
+	srcs = beacon ? beacon->btwt_id31 : NULL;
+	for (i = 0; srcs && i < srcs->cnt; i++)
+		if (srcs->entry[i].ifindex == src->sdata->dev->ifindex &&
+		    srcs->entry[i].link_id == src->link_id &&
+		    srcs->entry[i].id == id)
+			return true;
+
+	return false;
+}
+
+/* the start of a countdown takes each link whose beacon announces it */
+static void ieee80211_btwt_id31_start(struct ieee80211_link_data *src, u8 id)
+{
+	struct ieee80211_local *local = src->sdata->local;
+	struct ieee80211_sub_if_data *sdata;
+	struct ieee80211_link_data *link;
+
+	list_for_each_entry(sdata, &local->interfaces, list) {
+		if (sdata->vif.type != NL80211_IFTYPE_AP)
+			continue;
+
+		for_each_link_data(sdata, link) {
+			struct beacon_data *beacon;
+			u64 tsf;
+
+			beacon = sdata_dereference(link->u.ap.beacon, sdata);
+			if (!ieee80211_btwt_id31_names(beacon, src, id))
+				continue;
+
+			tsf = drv_get_link_tsf(local, link);
+			if (tsf == -1ULL ||
+			    __ieee80211_btwt_id31_update(link, beacon, tsf, src,
+							 id))
+				continue;
+
+			if (!ieee80211_btwt_beacon_pulled(link))
+				ieee80211_btwt_work_arm(link, tsf);
+		}
+	}
+}
+
+/*
+ * The end of the schedule need not be at a TBTT of this link: count the TBTTs
+ * of this link before it, so that the copy ends at the first TBTT at or after
+ * it.
+ */
+static u8 ieee80211_btwt_id31_value(const struct ieee80211_btwt_sched *sched,
+				    u64 term, u64 beacon_int, u64 tbtt)
+{
+	u64 left;
+
+	if (term <= tbtt + beacon_int)
+		return 0;
+
+	left = DIV64_U64_ROUND_UP(term - tbtt, beacon_int) - 1;
+
+	return min_t(u64, left, sched->params.persistence);
+}
+
+void ieee80211_btwt_id31_write(struct ieee80211_link_data *link,
+			       struct beacon_data *beacon, u8 *tail)
+{
+	struct cfg80211_btwt_id31_sources *srcs = beacon->btwt_id31;
+	struct ieee80211_local *local = link->sdata->local;
+	u64 bi = ieee80211_btwt_beacon_int(link);
+	struct ieee80211_btwt_id31 *id31;
+	unsigned int i;
+	u64 tbtt;
+
+	id31 = rcu_dereference(link->u.ap.btwt_id31);
+	if (!srcs || !id31)
+		return;
+
+	/* a template goes out at the TBTT that the work chose for it */
+	tbtt = atomic64_read(&link->u.ap.beacon_tbtt) ?: id31->tmpl_tbtt;
+	if (!tbtt)
+		return;
+
+	for (i = 0; i < srcs->cnt; i++) {
+		struct ieee80211_btwt_sched *sched;
+		struct ieee80211_btwt_list *list;
+		struct ieee80211_link_data *src;
+		u8 id = srcs->entry[i].id;
+		const s64 *off;
+		u64 term;
+
+		off = ieee80211_btwt_id31_off(id31, srcs->entry[i].ifindex,
+					      srcs->entry[i].link_id, id);
+		src = ieee80211_btwt_id31_link(local, srcs->entry[i].ifindex,
+					       srcs->entry[i].link_id);
+		if (!off || !src)
+			continue;
+
+		list = rcu_dereference(src->u.ap.btwt);
+		sched = ieee80211_btwt_find(list, id);
+		if (!sched || !(list->cntdwn.ending & BIT(id)))
+			continue;
+
+		/* the end of the schedule in the TSF of this link */
+		term = list->cntdwn.term[id] + *off;
+		tail[srcs->entry[i].offset] =
+			ieee80211_btwt_id31_value(sched, term, bi, tbtt);
+	}
+}
+
+int ieee80211_btwt_del(struct ieee80211_link_data *link, u8 id)
+{
+	struct ieee80211_sub_if_data *sdata = link->sdata;
+	struct ieee80211_link_data_ap *ap = &link->u.ap;
+	struct ieee80211_btwt_sched *sched;
+	struct ieee80211_btwt_list *list;
+	u64 tsf, bi;
+	int ret;
+
+	lockdep_assert_wiphy(sdata->local->hw.wiphy);
+
+	sched = ieee80211_btwt_find(sdata_dereference(ap->btwt, sdata), id);
+	if (!sched)
+		return -ENOENT;
+
+	if (ieee80211_btwt_ending(link, id))
+		return -EALREADY;
+
+	tsf = drv_get_link_tsf(sdata->local, link);
+	if (tsf == -1ULL || !link->conf->enable_beacon) {
+		ieee80211_btwt_end(link, id);
+		return ieee80211_btwt_remove(link, id, true);
+	}
+
+	if (ieee80211_btwt_beacon_pulled(link)) {
+		list = ieee80211_btwt_dup(link);
+		if (!list)
+			return -ENOMEM;
+
+		bi = ieee80211_btwt_beacon_int(link);
+		list->cntdwn.term[id] = ieee80211_btwt_next_tbtt(tsf, bi) +
+					(sched->params.persistence + 1) * bi;
+		list->cntdwn.ending |= BIT(id);
+		ieee80211_btwt_set(link, list);
+	} else {
+		ret = ieee80211_btwt_cntdwn_step(link, BIT(id), tsf);
+		if (ret)
+			return ret;
+	}
+
+	ieee80211_btwt_beacon_assigned(link, sdata_dereference(ap->beacon,
+							       sdata));
+	ieee80211_btwt_work_arm(link, tsf);
+	ieee80211_btwt_id31_start(link, id);
+
+	return 0;
+}
+
+void ieee80211_btwt_work(struct wiphy *wiphy, struct wiphy_work *work)
+{
+	struct ieee80211_link_data *link =
+		container_of(work, struct ieee80211_link_data, btwt_work.work);
+	struct ieee80211_link_data_ap *ap = &link->u.ap;
+	u64 tsf, bi, rem, tbtt, tmpl_tbtt, last_tbtt = 0;
+	bool pulled, late, step = false;
+	struct ieee80211_btwt_list *list;
+	struct beacon_data *beacon;
+	bool id31, notify = false;
+	unsigned long ids;
+	u8 id;
+
+	pulled = ieee80211_btwt_beacon_pulled(link);
+	beacon = sdata_dereference(ap->beacon, link->sdata);
+	ids = ieee80211_btwt_ending_ids(link);
+	id31 = !pulled && ieee80211_btwt_id31_ending(link, beacon);
+	if (!ids && !id31)
+		return;
+
+	tsf = drv_get_link_tsf(link->sdata->local, link);
+	if (tsf == -1ULL)
+		return;
+
+	bi = ieee80211_btwt_beacon_int(link);
+	div64_u64_rem(tsf, bi, &rem);
+	tbtt = tsf - rem;
+	if (pulled)
+		last_tbtt = atomic64_read(&ap->beacon_tbtt);
+	list = sdata_dereference(ap->btwt, link->sdata);
+	tmpl_tbtt = list ? list->cntdwn.tmpl_tbtt : 0;
+	late = ap->btwt_tmpl_end + ieee80211_btwt_lead(link) >= tmpl_tbtt;
+
+	for_each_set_bit(id, &ids, 32) {
+		bool shown;
+		u64 term;
+
+		if (ap->btwt_del[id] && tbtt >= ap->btwt_del[id]) {
+			ieee80211_btwt_end(link, id);
+			ieee80211_btwt_remove(link, id, true);
+			continue;
+		}
+
+		if (ap->btwt_ended & BIT(id))
+			continue;
+
+		/* a removal above published a new list */
+		list = sdata_dereference(ap->btwt, link->sdata);
+		term = list->cntdwn.term[id];
+
+		/* the Beacon frame with the Broadcast TWT Persistence 0 */
+		if (pulled)
+			shown = last_tbtt + bi >= term;
+		else
+			shown = !late && tmpl_tbtt <= tbtt &&
+				tmpl_tbtt + bi >= term;
+
+		if (shown)
+			ieee80211_btwt_end(link, id);
+		else
+			step = true;
+	}
+
+	/* one template carries the sets of ID 31 and the own countdown */
+	if (id31)
+		notify = !ieee80211_btwt_id31_update(link, beacon, tsf);
+
+	/* a failed step is a TBTT without a template of its own */
+	if (step && !pulled && !ieee80211_btwt_cntdwn_step(link, 0, tsf))
+		notify = false;
+
+	if (notify)
+		ieee80211_link_info_change_notify(link->sdata, link,
+						  BSS_CHANGED_BEACON);
+
+	if (ieee80211_btwt_ending_ids(link) || id31)
+		ieee80211_btwt_work_arm(link, tsf);
 }
 
 void ieee80211_btwt_flush(struct ieee80211_link_data *link)
@@ -524,14 +1163,19 @@ void ieee80211_btwt_flush(struct ieee80211_link_data *link)
 	struct ieee80211_btwt_list *list;
 	int i;
 
+	wiphy_hrtimer_work_cancel(sdata->local->hw.wiphy, &link->btwt_work);
+	ieee80211_btwt_id31_update(link, NULL, 0);
+
 	list = sdata_dereference(link->u.ap.btwt, sdata);
 	if (!list)
 		return;
 
 	for (i = 0; i < list->n; i++) {
-		ieee80211_btwt_members_del(link, list->sched[i].params.id);
+		ieee80211_btwt_members_del(link, list->sched[i].params.id,
+					   true);
 		drv_del_btwt(sdata->local, sdata, link->conf,
 			     list->sched[i].params.id);
+		ieee80211_btwt_cntdwn_clear(link, list->sched[i].params.id);
 	}
 
 	ieee80211_btwt_set(link, NULL);
@@ -541,7 +1185,17 @@ void ieee80211_btwt_reconfig(struct ieee80211_link_data *link)
 {
 	struct ieee80211_sub_if_data *sdata = link->sdata;
 	struct ieee80211_btwt_list *list;
+	unsigned long ids;
 	int i;
+	u8 id;
+
+	/* the TSF can start again, so the countdown has no end TBTT */
+	ieee80211_btwt_id31_update(link, NULL, 0);
+	ids = ieee80211_btwt_ending_ids(link);
+	for_each_set_bit(id, &ids, 32) {
+		ieee80211_btwt_end(link, id);
+		ieee80211_btwt_remove(link, id, false);
+	}
 
 	list = sdata_dereference(link->u.ap.btwt, sdata);
 	if (!list)
@@ -691,8 +1345,11 @@ const struct element *ieee80211_btwt_find_elem(const u8 *ies, size_t len)
 	return NULL;
 }
 
-void ieee80211_btwt_update_elems(u8 *ies, size_t len,
-				 struct ieee80211_btwt_list *list, u64 tsf)
+static void
+ieee80211_btwt_for_each_set(u8 *ies, size_t len,
+			    void (*fn)(struct ieee80211_twt_bcast_params *p,
+				       void *data),
+			    void *data)
 {
 	const struct element *elem;
 
@@ -705,20 +1362,151 @@ void ieee80211_btwt_update_elems(u8 *ies, size_t len,
 
 		while (pos < end) {
 			struct ieee80211_twt_bcast_params *p = (void *)pos;
-			struct ieee80211_btwt_sched *sched;
-			u16 twt;
 
 			pos += ieee80211_btwt_set_len(p);
-			sched = ieee80211_btwt_set_sched(list, p);
-			/* user space writes the fixed field of an R-TWT schedule */
-			if (!sched || ieee80211_btwt_restricted(sched))
-				continue;
-
-			/* a Beacon frame goes out at its TBTT */
-			twt = ieee80211_btwt_target_wake_time(sched, tsf, true);
-			p->twt = cpu_to_le16(twt);
+			fn(p, data);
 		}
 	}
+}
+
+struct ieee80211_btwt_update {
+	struct ieee80211_btwt_list *list;
+	u64 beacon_int;
+	u64 tbtt;
+};
+
+static void ieee80211_btwt_update_set(struct ieee80211_twt_bcast_params *p,
+				      void *data)
+{
+	struct ieee80211_btwt_update *u = data;
+	struct ieee80211_btwt_sched *sched;
+
+	sched = ieee80211_btwt_set_sched(u->list, p);
+	/* user space writes the fixed field of an R-TWT schedule */
+	if (!sched || ieee80211_btwt_restricted(sched))
+		return;
+
+	/* a Beacon frame goes out at its TBTT */
+	p->twt = cpu_to_le16(ieee80211_btwt_target_wake_time(sched, u->tbtt,
+							     true));
+}
+
+void ieee80211_btwt_update_elems(u8 *ies, size_t len,
+				 struct ieee80211_btwt_list *list, u64 tsf)
+{
+	struct ieee80211_btwt_update u = {
+		.list = list,
+		.tbtt = tsf,
+	};
+
+	ieee80211_btwt_for_each_set(ies, len, ieee80211_btwt_update_set, &u);
+}
+
+static void ieee80211_btwt_cntdwn_set(struct ieee80211_twt_bcast_params *p,
+				      void *data)
+{
+	struct ieee80211_btwt_update *u = data;
+	struct ieee80211_btwt_sched *sched;
+	u8 id = ieee80211_btwt_set_id(p);
+	u8 persistence;
+
+	sched = ieee80211_btwt_set_sched(u->list, p);
+	if (!sched || !(u->list->cntdwn.ending & BIT(id)))
+		return;
+
+	persistence = ieee80211_btwt_cntdwn_value(sched,
+						  u->list->cntdwn.term[id],
+						  u->beacon_int, u->tbtt);
+
+	p->req_type &= ~cpu_to_le16(IEEE80211_TWT_REQTYPE_SETUP_CMD);
+	p->req_type |= le16_encode_bits(TWT_SETUP_CMD_REJECT,
+					IEEE80211_TWT_REQTYPE_SETUP_CMD);
+	p->bcast_info &= ~cpu_to_le16(IEEE80211_TWT_BCAST_INFO_PERSISTENCE);
+	p->bcast_info |= le16_encode_bits(persistence,
+					  IEEE80211_TWT_BCAST_INFO_PERSISTENCE);
+}
+
+void ieee80211_btwt_cntdwn_elems(u8 *ies, size_t len,
+				 struct ieee80211_btwt_list *list,
+				 u64 beacon_int, u64 tbtt)
+{
+	struct ieee80211_btwt_update u = {
+		.list = list,
+		.beacon_int = beacon_int,
+		.tbtt = tbtt,
+	};
+
+	ieee80211_btwt_for_each_set(ies, len, ieee80211_btwt_cntdwn_set, &u);
+}
+
+struct ieee80211_btwt_lookup {
+	struct ieee80211_btwt_list *list;
+	u8 id;
+	bool found;
+};
+
+static void ieee80211_btwt_lookup_set(struct ieee80211_twt_bcast_params *p,
+				      void *data)
+{
+	struct ieee80211_btwt_lookup *l = data;
+	struct ieee80211_btwt_sched *sched;
+
+	sched = ieee80211_btwt_set_sched(l->list, p);
+	if (sched && sched->params.id == l->id)
+		l->found = true;
+}
+
+static bool ieee80211_btwt_beacon_has_set(struct ieee80211_link_data *link,
+					  struct beacon_data *beacon, u8 id)
+{
+	size_t hdr_len = offsetof(struct ieee80211_mgmt, u.beacon.variable);
+	struct ieee80211_btwt_lookup l = {
+		.list = sdata_dereference(link->u.ap.btwt, link->sdata),
+		.id = id,
+	};
+
+	if (!beacon)
+		return false;
+
+	if (beacon->head_len > hdr_len)
+		ieee80211_btwt_for_each_set(beacon->head + hdr_len,
+					    beacon->head_len - hdr_len,
+					    ieee80211_btwt_lookup_set, &l);
+	ieee80211_btwt_for_each_set(beacon->tail, beacon->tail_len,
+				    ieee80211_btwt_lookup_set, &l);
+
+	return l.found;
+}
+
+/*
+ * A schedule in its countdown ends with the first Beacon frame without its
+ * set: the device writes a Target Wake Time of 0 into a set whose schedule
+ * it does not hold any more.
+ */
+void ieee80211_btwt_beacon_assigned(struct ieee80211_link_data *link,
+				    struct beacon_data *beacon)
+{
+	struct ieee80211_link_data_ap *ap = &link->u.ap;
+	unsigned long ids = ieee80211_btwt_ending_ids(link);
+	u64 tsf, tbtt;
+	u8 id;
+
+	for_each_set_bit(id, &ids, 32)
+		if (ap->btwt_del[id] ||
+		    ieee80211_btwt_beacon_has_set(link, beacon, id))
+			__clear_bit(id, &ids);
+
+	if (!ids)
+		return;
+
+	tsf = drv_get_link_tsf(link->sdata->local, link);
+	if (tsf == -1ULL)
+		tsf = 0;
+
+	tbtt = ieee80211_btwt_next_tbtt(tsf + ieee80211_btwt_lead(link),
+					ieee80211_btwt_beacon_int(link));
+	for_each_set_bit(id, &ids, 32)
+		ap->btwt_del[id] = tbtt;
 }
 
 static bool ieee80211_btwt_demand_ok(const struct ieee80211_btwt_sched *sched,
@@ -940,7 +1728,7 @@ static bool ieee80211_btwt_rx_set(struct ieee80211_link_data *link,
 		return false;
 
 	sched = ieee80211_btwt_set_sched(list, p);
-	if (!sched)
+	if (!sched || ieee80211_btwt_ending(link, sched->params.id))
 		return false;
 
 	if (ieee80211_btwt_restricted(sched)) {
