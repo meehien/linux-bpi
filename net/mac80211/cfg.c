@@ -1616,6 +1616,27 @@ ieee80211_mbssid_crit_update_set(struct ieee80211_link_data *link,
 	}
 }
 
+/* The template of a running channel switch takes the count of the one it
+ * replaces. A pull that took the old one counts on the new one and sends the
+ * old content once, with that count.
+ */
+static void ieee80211_csa_beacon_replace(struct ieee80211_link_data *link,
+					 struct beacon_data *old,
+					 struct beacon_data *new)
+{
+	int i;
+
+	spin_lock_bh(&link->u.ap.cntdwn_lock);
+	new->cntdwn_current_counter = old->cntdwn_current_counter;
+	for (i = 0; i < IEEE80211_MAX_CNTDWN_COUNTERS_NUM; i++) {
+		if (new->cntdwn_counter_offsets[i])
+			new->tail[new->cntdwn_counter_offsets[i]] =
+				new->cntdwn_current_counter;
+	}
+	rcu_assign_pointer(link->u.ap.beacon, new);
+	spin_unlock_bh(&link->u.ap.cntdwn_lock);
+}
+
 static int
 ieee80211_assign_beacon(struct ieee80211_sub_if_data *sdata,
 			struct ieee80211_link_data *link,
@@ -1796,7 +1817,10 @@ ieee80211_assign_beacon(struct ieee80211_sub_if_data *sdata,
 			ieee80211_mbssid_crit_update_next(link, new, crit);
 	}
 
-	rcu_assign_pointer(link->u.ap.beacon, new);
+	if (csa && csa->update && old)
+		ieee80211_csa_beacon_replace(link, old, new);
+	else
+		rcu_assign_pointer(link->u.ap.beacon, new);
 	sdata->u.ap.active = true;
 
 	if (!link_conf->nontransmitted) {
@@ -2302,6 +2326,10 @@ error:
 	return err;
 }
 
+static int ieee80211_update_csa_beacons(struct ieee80211_sub_if_data *sdata,
+					struct ieee80211_link_data *link,
+					struct cfg80211_ap_update *params);
+
 static int ieee80211_change_beacon(struct wiphy *wiphy, struct net_device *dev,
 				   struct cfg80211_ap_update *params)
 
@@ -2322,6 +2350,9 @@ static int ieee80211_change_beacon(struct wiphy *wiphy, struct net_device *dev,
 		return -ENOLINK;
 
 	link_conf = link->conf;
+
+	if (params->csa_update)
+		return ieee80211_update_csa_beacons(sdata, link, params);
 
 	/* don't allow changing the beacon while a countdown is in place - offset
 	 * of channel switch counter may change
@@ -2378,15 +2409,20 @@ static int ieee80211_change_beacon(struct wiphy *wiphy, struct net_device *dev,
 	return 0;
 }
 
+static void ieee80211_beacon_data_free(struct cfg80211_beacon_data *beacon)
+{
+	kfree(beacon->mbssid_ies);
+	kfree(beacon->rnr_ies);
+	kfree(beacon->mbssid_crit_update);
+	kfree(beacon);
+}
+
 static void ieee80211_free_next_beacon(struct ieee80211_link_data *link)
 {
 	if (!link->u.ap.next_beacon)
 		return;
 
-	kfree(link->u.ap.next_beacon->mbssid_ies);
-	kfree(link->u.ap.next_beacon->rnr_ies);
-	kfree(link->u.ap.next_beacon->mbssid_crit_update);
-	kfree(link->u.ap.next_beacon);
+	ieee80211_beacon_data_free(link->u.ap.next_beacon);
 	link->u.ap.next_beacon = NULL;
 }
 
@@ -4955,6 +4991,56 @@ void ieee80211_csa_finalize_work(struct wiphy *wiphy, struct wiphy_work *work)
 		return;
 
 	ieee80211_csa_finalize(link);
+}
+
+static int ieee80211_update_csa_beacons(struct ieee80211_sub_if_data *sdata,
+					struct ieee80211_link_data *link,
+					struct cfg80211_ap_update *params)
+{
+	struct ieee80211_csa_settings csa = {
+		.counter_offsets_beacon = params->counter_offsets_beacon,
+		.counter_offsets_presp = params->counter_offsets_presp,
+		.n_counter_offsets_beacon = params->n_counter_offsets_beacon,
+		.n_counter_offsets_presp = params->n_counter_offsets_presp,
+		.update = true,
+	};
+	struct cfg80211_beacon_data *next;
+	struct beacon_data *old;
+	u64 changed = 0;
+	int err;
+
+	if (!link->conf->csa_active || link->conf->color_change_active)
+		return -ESRCH;
+
+	/* a switch with a count of 0 or 1 has no countdown beacon */
+	old = sdata_dereference(link->u.ap.beacon, sdata);
+	if (!old || !old->cntdwn_counter_offsets[0])
+		return -ESRCH;
+
+	err = ieee80211_ap_removal_switch_check(sdata, &params->beacon_csa,
+						&params->beacon);
+	if (err)
+		return err;
+
+	if (params->n_counter_offsets_beacon > IEEE80211_MAX_CNTDWN_COUNTERS_NUM ||
+	    params->n_counter_offsets_presp > IEEE80211_MAX_CNTDWN_COUNTERS_NUM)
+		return -EINVAL;
+
+	next = cfg80211_beacon_dup(&params->beacon);
+	if (!next)
+		return -ENOMEM;
+
+	err = ieee80211_assign_beacon(sdata, link, &params->beacon_csa, &csa,
+				      NULL, &changed);
+	if (err < 0) {
+		ieee80211_beacon_data_free(next);
+		return err;
+	}
+
+	ieee80211_free_next_beacon(link);
+	link->u.ap.next_beacon = next;
+	ieee80211_link_info_change_notify(sdata, link, changed);
+	return 0;
 }
 
 static int ieee80211_set_csa_beacon(struct ieee80211_link_data *link_data,

@@ -287,6 +287,7 @@ struct ieee80211_csa_settings {
 	int n_counter_offsets_presp;
 
 	u8 count;
+	bool update;
 };
 
 struct ieee80211_color_change_settings {
