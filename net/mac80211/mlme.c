@@ -7649,6 +7649,9 @@ destroy_assoc_data:
 	ieee80211_destroy_assoc_data(sdata, assoc_status, &info);
 	return;
 
+	if (info.success && ieee80211_vif_is_mld(&sdata->vif))
+		cfg80211_links_changed(sdata->dev, sdata->vif.active_links,
+				       sdata->vif.dormant_links);
 notify_driver:
 	drv_mgd_complete_tx(sdata->local, sdata, &info);
 }

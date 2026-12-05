@@ -292,6 +292,21 @@ static int ieee80211_check_dup_link_addrs(struct ieee80211_sub_if_data *sdata)
 	return 0;
 }
 
+static void ieee80211_vif_links_notify(struct ieee80211_sub_if_data *sdata,
+				       u16 old_active, u16 old_dormant)
+{
+	if (sdata->vif.type != NL80211_IFTYPE_STATION ||
+	    !sdata->u.mgd.associated)
+		return;
+
+	if (sdata->vif.active_links == old_active &&
+	    sdata->vif.dormant_links == old_dormant)
+		return;
+
+	cfg80211_links_changed(sdata->dev, sdata->vif.active_links,
+			       sdata->vif.dormant_links);
+}
+
 static void ieee80211_set_vif_links_bitmaps(struct ieee80211_sub_if_data *sdata,
 					    u16 valid_links, u16 dormant_links)
 {
@@ -334,6 +349,7 @@ static int ieee80211_vif_update_links(struct ieee80211_sub_if_data *sdata,
 {
 	u16 old_links = sdata->vif.valid_links;
 	u16 old_active = sdata->vif.active_links;
+	u16 old_dormant = sdata->vif.dormant_links;
 	unsigned long add = new_links & ~old_links;
 	unsigned long rem = old_links & ~new_links;
 	unsigned long sta_rem = rem;
@@ -481,6 +497,8 @@ static int ieee80211_vif_update_links(struct ieee80211_sub_if_data *sdata,
 	 */
 	for_each_set_bit(link_id, &sta_rem, IEEE80211_MLD_MAX_NUM_LINKS)
 		sta_info_flush(sdata, link_id);
+
+	ieee80211_vif_links_notify(sdata, old_active, old_dormant);
 
 	/* use deflink/bss_conf again if and only if there are no more links */
 	use_deflink = new_links == 0;
@@ -717,6 +735,8 @@ int ieee80211_set_active_links(struct ieee80211_vif *vif, u16 active_links)
 		/* otherwise switch directly */
 		ret = _ieee80211_set_active_links(sdata, active_links);
 	}
+
+	ieee80211_vif_links_notify(sdata, old_active, sdata->vif.dormant_links);
 
 	return ret;
 }
