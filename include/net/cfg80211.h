@@ -1741,6 +1741,15 @@ struct cfg80211_ap_settings {
  * @s1g_short_beacon: S1G short beacon data
  * @he_obss_pd: OBSS Packet Detection settings, applied if @he_obss_pd.enable
  *	is set
+ * @csa_update: replace the beacons of the channel switch that runs on the
+ *	link: @beacon is the beacon after the switch and @beacon_csa the beacon
+ *	while the switch runs; the other fields are not used
+ * @beacon_csa: beacon data while performing the switch
+ * @counter_offsets_beacon: offsets of the counters within @beacon_csa (tail)
+ * @counter_offsets_presp: offsets of the counters within the probe response
+ *	of @beacon_csa
+ * @n_counter_offsets_beacon: number of counters in @beacon_csa (tail)
+ * @n_counter_offsets_presp: number of counters in the probe response
  */
 struct cfg80211_ap_update {
 	struct cfg80211_beacon_data beacon;
@@ -1748,6 +1757,12 @@ struct cfg80211_ap_update {
 	struct cfg80211_unsol_bcast_probe_resp unsol_bcast_probe_resp;
 	struct cfg80211_s1g_short_beacon s1g_short_beacon;
 	struct ieee80211_he_obss_pd he_obss_pd;
+	bool csa_update;
+	struct cfg80211_beacon_data beacon_csa;
+	const u16 *counter_offsets_beacon;
+	const u16 *counter_offsets_presp;
+	unsigned int n_counter_offsets_beacon;
+	unsigned int n_counter_offsets_presp;
 };
 
 /**

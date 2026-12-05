@@ -467,6 +467,11 @@
  *	attributes. For drivers that generate the beacon and probe responses
  *	internally, the following attributes must be provided: %NL80211_ATTR_IE,
  *	%NL80211_ATTR_IE_PROBE_RESP and %NL80211_ATTR_IE_ASSOC_RESP.
+ *	With %NL80211_ATTR_CSA_IES it replaces the beacons of the channel switch
+ *	that runs on the link, in the attribute layout of
+ *	%NL80211_CMD_CHANNEL_SWITCH: the beacon attributes give the beacon
+ *	after the switch, and %NL80211_ATTR_CSA_IES the beacon while the switch
+ *	runs, see %NL80211_EXT_FEATURE_CSA_BEACON_UPDATE.
  * @NL80211_CMD_START_AP: Start AP operation on an AP interface, parameters
  *	are like for %NL80211_CMD_SET_BEACON, and additionally parameters that
  *	do not change are used, these include %NL80211_ATTR_BEACON_INTERVAL,
@@ -7795,6 +7800,11 @@ enum nl80211_feature_flags {
  *	Broadcast TWT Persistence of the restricted TWT parameter sets with the
  *	Broadcast TWT ID 31 that announce a schedule of another AP in its
  *	countdown, see %NL80211_ATTR_BTWT_ID31_SOURCES.
+ * @NL80211_EXT_FEATURE_CSA_BEACON_UPDATE: The driver accepts
+ *	%NL80211_CMD_SET_BEACON with %NL80211_ATTR_CSA_IES, which replaces the
+ *	beacons of a running channel switch and keeps its count. Where the
+ *	link counts down no channel switch (no switch, a switch with a count
+ *	of 0 or 1, or a color change), the command fails with -ESRCH.
  *
  * @NUM_NL80211_EXT_FEATURES: number of extended features.
  * @MAX_NL80211_EXT_FEATURES: highest extended feature index.
@@ -7895,6 +7905,7 @@ enum nl80211_ext_feature_index {
 	NL80211_EXT_FEATURE_MLO_STA_LINK_ADDR,
 	NL80211_EXT_FEATURE_AP_RESTRICTED_TWT,
 	NL80211_EXT_FEATURE_BTWT_ID31_COUNTDOWN,
+	NL80211_EXT_FEATURE_CSA_BEACON_UPDATE,
 
 	/* add new features before the definition below */
 	NUM_NL80211_EXT_FEATURES,

@@ -7830,6 +7830,93 @@ out:
 	return err;
 }
 
+static int nl80211_parse_counter_offsets(struct cfg80211_registered_device *rdev,
+					 const u8 *data, size_t datalen,
+					 int first_count, struct nlattr *attr,
+					 const u16 **offsets, unsigned int *n_offsets)
+{
+	int i;
+
+	*n_offsets = 0;
+
+	if (!attr)
+		return 0;
+
+	if (!nla_len(attr) || (nla_len(attr) % sizeof(u16)))
+		return -EINVAL;
+
+	*n_offsets = nla_len(attr) / sizeof(u16);
+	if (rdev->wiphy.max_num_csa_counters &&
+	    (*n_offsets > rdev->wiphy.max_num_csa_counters))
+		return -EINVAL;
+
+	*offsets = nla_data(attr);
+
+	/* sanity checks - counters should fit and be the same */
+	for (i = 0; i < *n_offsets; i++) {
+		u16 offset = (*offsets)[i];
+
+		if (offset >= datalen)
+			return -EINVAL;
+
+		if (first_count != -1 && data[offset] != first_count)
+			return -EINVAL;
+	}
+
+	return 0;
+}
+
+/* the beacon while a channel switch runs, in NL80211_ATTR_CSA_IES; a @count
+ * of -1 takes the counters as they are
+ */
+static int nl80211_parse_csa_ies(struct cfg80211_registered_device *rdev,
+				 struct genl_info *info, unsigned int link_id,
+				 struct ieee80211_channel *chan, int count,
+				 struct cfg80211_beacon_data *beacon,
+				 const u16 **offsets_beacon,
+				 unsigned int *n_offsets_beacon,
+				 const u16 **offsets_presp,
+				 unsigned int *n_offsets_presp)
+{
+	struct nlattr **csa_attrs;
+	int err;
+
+	csa_attrs = kzalloc_objs(*csa_attrs, NL80211_ATTR_MAX + 1);
+	if (!csa_attrs)
+		return -ENOMEM;
+
+	err = nla_parse_nested_deprecated(csa_attrs, NL80211_ATTR_MAX,
+					  info->attrs[NL80211_ATTR_CSA_IES],
+					  nl80211_policy, info->extack);
+	if (err)
+		goto free;
+
+	err = nl80211_parse_beacon(rdev, csa_attrs, link_id, beacon, chan,
+				   info->extack);
+	if (err)
+		goto free;
+
+	if (!csa_attrs[NL80211_ATTR_CNTDWN_OFFS_BEACON]) {
+		err = -EINVAL;
+		goto free;
+	}
+
+	err = nl80211_parse_counter_offsets(rdev, beacon->tail,
+					    beacon->tail_len, count,
+					    csa_attrs[NL80211_ATTR_CNTDWN_OFFS_BEACON],
+					    offsets_beacon, n_offsets_beacon);
+	if (err)
+		goto free;
+
+	err = nl80211_parse_counter_offsets(rdev, beacon->probe_resp,
+					    beacon->probe_resp_len, count,
+					    csa_attrs[NL80211_ATTR_CNTDWN_OFFS_PRESP],
+					    offsets_presp, n_offsets_presp);
+free:
+	kfree(csa_attrs);
+	return err;
+}
+
 static int nl80211_set_beacon(struct sk_buff *skb, struct genl_info *info)
 {
 	struct cfg80211_registered_device *rdev = info->user_ptr[0];
@@ -7860,6 +7947,29 @@ static int nl80211_set_beacon(struct sk_buff *skb, struct genl_info *info)
 				   info->extack);
 	if (err)
 		goto out;
+
+	/* the beacons of a running channel switch, as for its start */
+	if (info->attrs[NL80211_ATTR_CSA_IES]) {
+		if (!wiphy_ext_feature_isset(&rdev->wiphy,
+					     NL80211_EXT_FEATURE_CSA_BEACON_UPDATE)) {
+			err = -EOPNOTSUPP;
+			goto out;
+		}
+
+		params->csa_update = true;
+		err = nl80211_parse_csa_ies(rdev, info, link_id,
+					    wdev->links[link_id].ap.chandef.chan,
+					    -1, &params->beacon_csa,
+					    &params->counter_offsets_beacon,
+					    &params->n_counter_offsets_beacon,
+					    &params->counter_offsets_presp,
+					    &params->n_counter_offsets_presp);
+		if (err)
+			goto out;
+
+		err = rdev_change_beacon(rdev, dev, params);
+		goto out;
+	}
 
 	/* recheck beaconing is permitted with possibly changed power type */
 	beacon_check.iftype = wdev->iftype;
@@ -7912,6 +8022,10 @@ out:
 	kfree(params->beacon.mbssid_crit_update);
 	kfree(params->beacon.btwt_id31_sources);
 	kfree(params->beacon.rnr_ies);
+	kfree(params->beacon_csa.mbssid_ies);
+	kfree(params->beacon_csa.mbssid_crit_update);
+	kfree(params->beacon_csa.btwt_id31_sources);
+	kfree(params->beacon_csa.rnr_ies);
 	kfree(params);
 	return err;
 }
@@ -12550,42 +12664,6 @@ static int nl80211_notify_radar_detection(struct sk_buff *skb,
 	return 0;
 }
 
-static int nl80211_parse_counter_offsets(struct cfg80211_registered_device *rdev,
-					 const u8 *data, size_t datalen,
-					 int first_count, struct nlattr *attr,
-					 const u16 **offsets, unsigned int *n_offsets)
-{
-	int i;
-
-	*n_offsets = 0;
-
-	if (!attr)
-		return 0;
-
-	if (!nla_len(attr) || (nla_len(attr) % sizeof(u16)))
-		return -EINVAL;
-
-	*n_offsets = nla_len(attr) / sizeof(u16);
-	if (rdev->wiphy.max_num_csa_counters &&
-	    (*n_offsets > rdev->wiphy.max_num_csa_counters))
-		return -EINVAL;
-
-	*offsets = nla_data(attr);
-
-	/* sanity checks - counters should fit and be the same */
-	for (i = 0; i < *n_offsets; i++) {
-		u16 offset = (*offsets)[i];
-
-		if (offset >= datalen)
-			return -EINVAL;
-
-		if (first_count != -1 && data[offset] != first_count)
-			return -EINVAL;
-	}
-
-	return 0;
-}
-
 static int nl80211_channel_switch(struct sk_buff *skb, struct genl_info *info)
 {
 	struct cfg80211_registered_device *rdev = info->user_ptr[0];
@@ -12593,7 +12671,6 @@ static int nl80211_channel_switch(struct sk_buff *skb, struct genl_info *info)
 	struct net_device *dev = info->user_ptr[1];
 	struct wireless_dev *wdev = dev->ieee80211_ptr;
 	struct cfg80211_csa_settings params;
-	struct nlattr **csa_attrs = NULL;
 	int err;
 	bool need_new_beacon = false;
 	bool need_handle_dfs_flag = true;
@@ -12672,44 +12749,13 @@ static int nl80211_channel_switch(struct sk_buff *skb, struct genl_info *info)
 	if (err)
 		goto free;
 
-	csa_attrs = kzalloc_objs(*csa_attrs, NL80211_ATTR_MAX + 1);
-	if (!csa_attrs) {
-		err = -ENOMEM;
-		goto free;
-	}
-
-	err = nla_parse_nested_deprecated(csa_attrs, NL80211_ATTR_MAX,
-					  info->attrs[NL80211_ATTR_CSA_IES],
-					  nl80211_policy, info->extack);
-	if (err)
-		goto free;
-
-	err = nl80211_parse_beacon(rdev, csa_attrs, link_id, &params.beacon_csa,
-				   wdev->links[link_id].ap.chandef.chan,
-				   info->extack);
-	if (err)
-		goto free;
-
-	if (!csa_attrs[NL80211_ATTR_CNTDWN_OFFS_BEACON]) {
-		err = -EINVAL;
-		goto free;
-	}
-
-	err = nl80211_parse_counter_offsets(rdev, params.beacon_csa.tail,
-					    params.beacon_csa.tail_len,
-					    params.count,
-					    csa_attrs[NL80211_ATTR_CNTDWN_OFFS_BEACON],
-					    &params.counter_offsets_beacon,
-					    &params.n_counter_offsets_beacon);
-	if (err)
-		goto free;
-
-	err = nl80211_parse_counter_offsets(rdev, params.beacon_csa.probe_resp,
-					    params.beacon_csa.probe_resp_len,
-					    params.count,
-					    csa_attrs[NL80211_ATTR_CNTDWN_OFFS_PRESP],
-					    &params.counter_offsets_presp,
-					    &params.n_counter_offsets_presp);
+	err = nl80211_parse_csa_ies(rdev, info, link_id,
+				    wdev->links[link_id].ap.chandef.chan,
+				    params.count, &params.beacon_csa,
+				    &params.counter_offsets_beacon,
+				    &params.n_counter_offsets_beacon,
+				    &params.counter_offsets_presp,
+				    &params.n_counter_offsets_presp);
 	if (err)
 		goto free;
 
@@ -12760,7 +12806,6 @@ free:
 	kfree(params.beacon_csa.btwt_id31_sources);
 	kfree(params.beacon_after.rnr_ies);
 	kfree(params.beacon_csa.rnr_ies);
-	kfree(csa_attrs);
 	return err;
 }
 
