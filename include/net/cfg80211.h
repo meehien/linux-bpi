@@ -11400,6 +11400,19 @@ void cfg80211_btwt_members(struct net_device *dev, unsigned int link_id,
 			   u8 id, u32 members);
 
 /**
+ * cfg80211_links_changed - notify that the links of a non-AP MLD changed
+ * @dev: network device of the station
+ * @active_links: bitmap of the active links
+ * @dormant_links: bitmap of the dormant links
+ *
+ * The driver calls this once after the association with its links, and
+ * at each change of the active or the dormant links during the
+ * association, but not at its end. The wiphy mutex must be held.
+ */
+void cfg80211_links_changed(struct net_device *dev, u16 active_links,
+			    u16 dormant_links);
+
+/**
  * cfg80211_crit_update_done - notify that the Critical Update flag is clear
  * @dev: network device of the AP
  * @link_id: link ID of the AP link, 0 for an AP that is not an AP MLD

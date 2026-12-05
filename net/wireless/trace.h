@@ -4622,6 +4622,25 @@ TRACE_EVENT(cfg80211_btwt_members,
 		  __entry->members)
 );
 
+TRACE_EVENT(cfg80211_links_changed,
+	TP_PROTO(struct net_device *netdev, u16 active_links,
+		 u16 dormant_links),
+	TP_ARGS(netdev, active_links, dormant_links),
+	TP_STRUCT__entry(
+		NETDEV_ENTRY
+		__field(u16, active_links)
+		__field(u16, dormant_links)
+	),
+	TP_fast_assign(
+		NETDEV_ASSIGN;
+		__entry->active_links = active_links;
+		__entry->dormant_links = dormant_links;
+	),
+	TP_printk(NETDEV_PR_FMT ", active: 0x%x, dormant: 0x%x",
+		  NETDEV_PR_ARG, __entry->active_links,
+		  __entry->dormant_links)
+);
+
 TRACE_EVENT(cfg80211_epcs_changed,
 	TP_PROTO(struct wireless_dev *wdev, bool enabled),
 	TP_ARGS(wdev, enabled),

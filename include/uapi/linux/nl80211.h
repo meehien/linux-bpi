@@ -1691,6 +1691,16 @@
  *	MLD. Not sent when the schedule is deleted; at a stop of the link, the
  *	removal of the last member station sends it with 0 members.
  *
+ * @NL80211_CMD_LINKS_CHANGED: Notification that the active or the dormant
+ *	links of a non-AP MLD changed during its association, for example by a
+ *	TID-to-link mapping of the AP MLD or by the driver.
+ *	It is also sent once after a successful MLO association, after the
+ *	association result. One change of the links can come as more than one
+ *	notification.
+ *	%NL80211_ATTR_MLO_ACTIVE_LINKS and %NL80211_ATTR_MLO_DORMANT_LINKS give
+ *	the new links. A link that is not active has no channel, and its
+ *	affiliated STA transmits nothing on it.
+ *
  * @NL80211_CMD_MAX: highest used command number
  * @__NL80211_CMD_AFTER_LAST: internal use
  */
@@ -1993,6 +2003,8 @@ enum nl80211_commands {
 	NL80211_CMD_ADD_BROADCAST_TWT,
 	NL80211_CMD_DEL_BROADCAST_TWT,
 	NL80211_CMD_BROADCAST_TWT_MEMBERS,
+
+	NL80211_CMD_LINKS_CHANGED,
 
 	/* add new commands above here */
 
@@ -3561,6 +3573,12 @@ enum nl80211_commands {
  *	%NL80211_ATTR_MLO_LINKS in %NL80211_CMD_ASSOCIATE, see
  *	%NL80211_EXT_FEATURE_MLO_STA_LINK_ADDR.
  *
+ * @NL80211_ATTR_MLO_ACTIVE_LINKS: Bitmap of the active links of a non-AP
+ *	MLD (u16), in %NL80211_CMD_LINKS_CHANGED.
+ * @NL80211_ATTR_MLO_DORMANT_LINKS: Bitmap of the dormant links of a non-AP
+ *	MLD (u16), which a TID-to-link mapping disables, in
+ *	%NL80211_CMD_LINKS_CHANGED.
+ *
  * @NUM_NL80211_ATTR: total number of nl80211_attrs available
  * @NL80211_ATTR_MAX: highest attribute number currently defined
  * @__NL80211_ATTR_AFTER_LAST: internal use
@@ -4190,6 +4208,9 @@ enum nl80211_attrs {
 	NL80211_ATTR_BROADCAST_TWT_PARAMS,
 
 	NL80211_ATTR_MLO_LINK_ADDR,
+
+	NL80211_ATTR_MLO_ACTIVE_LINKS,
+	NL80211_ATTR_MLO_DORMANT_LINKS,
 
 	/* add attributes here, update the policy in nl80211.c */
 

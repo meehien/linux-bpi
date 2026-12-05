@@ -1174,6 +1174,8 @@ static const struct nla_policy nl80211_policy[NUM_NL80211_ATTR] = {
 	[NL80211_ATTR_BROADCAST_TWT_PARAMS] =
 		NLA_POLICY_NESTED(nl80211_broadcast_twt_policy),
 	[NL80211_ATTR_MLO_LINK_ADDR] = NLA_POLICY_EXACT_LEN(ETH_ALEN),
+	[NL80211_ATTR_MLO_ACTIVE_LINKS] = { .type = NLA_U16 },
+	[NL80211_ATTR_MLO_DORMANT_LINKS] = { .type = NLA_U16 },
 };
 
 /* policy for the key attributes */
@@ -25031,6 +25033,47 @@ void cfg80211_btwt_members(struct net_device *dev, unsigned int link_id,
 				&members, NULL);
 }
 EXPORT_SYMBOL(cfg80211_btwt_members);
+
+void cfg80211_links_changed(struct net_device *dev, u16 active_links,
+			    u16 dormant_links)
+{
+	struct wireless_dev *wdev = dev->ieee80211_ptr;
+	struct wiphy *wiphy = wdev->wiphy;
+	struct cfg80211_registered_device *rdev = wiphy_to_rdev(wiphy);
+	struct sk_buff *msg;
+	void *hdr;
+
+	lockdep_assert_wiphy(wiphy);
+
+	trace_cfg80211_links_changed(dev, active_links, dormant_links);
+
+	if (WARN_ON(wdev->iftype != NL80211_IFTYPE_STATION &&
+		    wdev->iftype != NL80211_IFTYPE_P2P_CLIENT))
+		return;
+
+	msg = nlmsg_new(NLMSG_DEFAULT_SIZE, GFP_KERNEL);
+	if (!msg)
+		return;
+
+	hdr = nl80211hdr_put(msg, 0, 0, 0, NL80211_CMD_LINKS_CHANGED);
+	if (!hdr)
+		goto nla_put_failure;
+
+	if (nla_put_u32(msg, NL80211_ATTR_WIPHY, rdev->wiphy_idx) ||
+	    nla_put_u32(msg, NL80211_ATTR_IFINDEX, dev->ifindex) ||
+	    nla_put_u16(msg, NL80211_ATTR_MLO_ACTIVE_LINKS, active_links) ||
+	    nla_put_u16(msg, NL80211_ATTR_MLO_DORMANT_LINKS, dormant_links))
+		goto nla_put_failure;
+
+	genlmsg_end(msg, hdr);
+	genlmsg_multicast_netns(&nl80211_fam, wiphy_net(wiphy), msg, 0,
+				NL80211_MCGRP_MLME, GFP_KERNEL);
+	return;
+
+ nla_put_failure:
+	nlmsg_free(msg);
+}
+EXPORT_SYMBOL(cfg80211_links_changed);
 
 void cfg80211_next_nan_dw_notif(struct wireless_dev *wdev,
 				struct ieee80211_channel *chan, gfp_t gfp)
