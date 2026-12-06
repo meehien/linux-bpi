@@ -3854,7 +3854,7 @@ static int ieee80211_set_txq_params(struct wiphy *wiphy,
 	 */
 	p.uapsd = false;
 
-	ieee80211_regulatory_limit_wmm_params(sdata, &p, params->ac);
+	ieee80211_regulatory_limit_wmm_params(link, &p, params->ac);
 
 	link->tx_conf[params->ac] = p;
 	if (drv_conf_tx(local, link, params->ac, &p)) {

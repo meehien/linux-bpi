@@ -1322,6 +1322,7 @@ struct ieee80211_link_data {
 		struct ieee80211_link_data_ap ap;
 	} u;
 
+	/* without the regulatory limits, see ieee80211_link_conf_tx() */
 	struct ieee80211_tx_queue_params tx_conf[IEEE80211_NUM_ACS];
 
 	struct ieee80211_bss_conf *conf;
@@ -2711,9 +2712,11 @@ enum ieee80211_conn_bw_limit
 ieee80211_min_bw_limit_from_chandef(struct cfg80211_chan_def *chandef);
 int ieee80211_frame_duration(enum nl80211_band band, size_t len,
 			     int rate, int erp, int short_preamble);
-void ieee80211_regulatory_limit_wmm_params(struct ieee80211_sub_if_data *sdata,
+void ieee80211_regulatory_limit_wmm_params(struct ieee80211_link_data *link,
 					   struct ieee80211_tx_queue_params *qparam,
 					   int ac);
+int ieee80211_link_conf_tx(struct ieee80211_link_data *link, u16 ac,
+			   int params_ac);
 void ieee80211_clear_tpe(struct ieee80211_parsed_tpe *tpe);
 void ieee80211_set_wmm_default(struct ieee80211_link_data *link,
 			       bool bss_notify, bool enable_qos);

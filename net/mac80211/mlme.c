@@ -4071,8 +4071,7 @@ __ieee80211_sta_handle_tspec_ac_params(struct ieee80211_sub_if_data *sdata)
 		switch (tx_tspec->action) {
 		case TX_TSPEC_ACTION_STOP_DOWNGRADE:
 			/* take the original parameters */
-			if (drv_conf_tx(local, &sdata->deflink, ac,
-					&sdata->deflink.tx_conf[ac]))
+			if (ieee80211_link_conf_tx(&sdata->deflink, ac, ac))
 				link_err(&sdata->deflink,
 					 "failed to set TX queue parameters for queue %d\n",
 					 ac);
@@ -4101,8 +4100,8 @@ __ieee80211_sta_handle_tspec_ac_params(struct ieee80211_sub_if_data *sdata)
 			 */
 			if (non_acm_ac >= IEEE80211_NUM_ACS)
 				non_acm_ac = IEEE80211_AC_BK;
-			if (drv_conf_tx(local, &sdata->deflink, ac,
-					&sdata->deflink.tx_conf[non_acm_ac]))
+			if (ieee80211_link_conf_tx(&sdata->deflink, ac,
+						   non_acm_ac))
 				link_err(&sdata->deflink,
 					 "failed to set TX queue parameters for queue %d\n",
 					 ac);
@@ -4142,7 +4141,6 @@ static void ieee80211_sta_handle_tspec_ac_params_wk(struct wiphy *wiphy,
 void ieee80211_mgd_set_link_qos_params(struct ieee80211_link_data *link)
 {
 	struct ieee80211_sub_if_data *sdata = link->sdata;
-	struct ieee80211_local *local = sdata->local;
 	struct ieee80211_if_managed *ifmgd = &sdata->u.mgd;
 	struct ieee80211_tx_queue_params *params = link->tx_conf;
 	u8 ac;
@@ -4155,7 +4153,7 @@ void ieee80211_mgd_set_link_qos_params(struct ieee80211_link_data *link)
 			 params[ac].txop, params[ac].uapsd,
 			 ifmgd->tx_tspec[ac].downgraded);
 		if (!ifmgd->tx_tspec[ac].downgraded &&
-		    drv_conf_tx(local, link, ac, &params[ac]))
+		    ieee80211_link_conf_tx(link, ac, ac))
 			link_err(link,
 				 "failed to set TX queue parameters for AC %d\n",
 				 ac);
@@ -4259,7 +4257,6 @@ ieee80211_sta_ac_params(struct ieee80211_link_data *link,
 				  params[ac].cw_min, params[ac].cw_max, aci);
 			return false;
 		}
-		ieee80211_regulatory_limit_wmm_params(sdata, &params[ac], ac);
 	}
 
 	/* WMM specification requires all 4 ACIs. */

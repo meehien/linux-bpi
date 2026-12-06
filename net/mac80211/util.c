@@ -985,10 +985,11 @@ void ieee80211_queue_delayed_work(struct ieee80211_hw *hw,
 }
 EXPORT_SYMBOL(ieee80211_queue_delayed_work);
 
-void ieee80211_regulatory_limit_wmm_params(struct ieee80211_sub_if_data *sdata,
+void ieee80211_regulatory_limit_wmm_params(struct ieee80211_link_data *link,
 					   struct ieee80211_tx_queue_params
 					   *qparam, int ac)
 {
+	struct ieee80211_sub_if_data *sdata = link->sdata;
 	struct ieee80211_chanctx_conf *chanctx_conf;
 	const struct ieee80211_reg_rule *rrule;
 	const struct ieee80211_wmm_ac *wmm_ac;
@@ -999,7 +1000,7 @@ void ieee80211_regulatory_limit_wmm_params(struct ieee80211_sub_if_data *sdata,
 		return;
 
 	rcu_read_lock();
-	chanctx_conf = rcu_dereference(sdata->vif.bss_conf.chanctx_conf);
+	chanctx_conf = rcu_dereference(link->conf->chanctx_conf);
 	if (chanctx_conf)
 		center_freq = chanctx_conf->def.chan->center_freq;
 
@@ -1024,6 +1025,15 @@ void ieee80211_regulatory_limit_wmm_params(struct ieee80211_sub_if_data *sdata,
 	qparam->aifs = max_t(u8, qparam->aifs, wmm_ac->aifsn);
 	qparam->txop = min_t(u16, qparam->txop, wmm_ac->cot / 32);
 	rcu_read_unlock();
+}
+
+int ieee80211_link_conf_tx(struct ieee80211_link_data *link, u16 ac,
+			   int params_ac)
+{
+	struct ieee80211_tx_queue_params params = link->tx_conf[params_ac];
+
+	ieee80211_regulatory_limit_wmm_params(link, &params, params_ac);
+	return drv_conf_tx(link->sdata->local, link, ac, &params);
 }
 
 void ieee80211_set_wmm_default(struct ieee80211_link_data *link,
@@ -1120,12 +1130,11 @@ void ieee80211_set_wmm_default(struct ieee80211_link_data *link,
 				break;
 			}
 		}
-		ieee80211_regulatory_limit_wmm_params(sdata, &qparam, ac);
 
 		qparam.uapsd = false;
 
 		link->tx_conf[ac] = qparam;
-		drv_conf_tx(local, link, ac, &qparam);
+		ieee80211_link_conf_tx(link, ac, ac);
 	}
 
 	if (sdata->vif.type != NL80211_IFTYPE_MONITOR &&
@@ -2153,8 +2162,7 @@ int ieee80211_reconfig(struct ieee80211_local *local)
 			fallthrough;
 		case NL80211_IFTYPE_AP: /* AP stations are handled later */
 			for (i = 0; i < IEEE80211_NUM_ACS; i++)
-				drv_conf_tx(local, &sdata->deflink, i,
-					    &sdata->deflink.tx_conf[i]);
+				ieee80211_link_conf_tx(&sdata->deflink, i, i);
 			break;
 		}
 
