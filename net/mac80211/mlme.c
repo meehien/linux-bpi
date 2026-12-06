@@ -9906,7 +9906,8 @@ static int ieee80211_prep_connection(struct ieee80211_sub_if_data *sdata,
 		have_sta = sta_info_get(sdata, ap_mld_addr);
 
 	if (mlo && !have_sta &&
-	    WARN_ON(sdata->vif.valid_links || sdata->vif.active_links))
+	    WARN_ON((sdata->vif.valid_links | sdata->vif.active_links) &
+		    ~(assoc ? new_links : 0)))
 		return -EINVAL;
 
 	err = ieee80211_vif_set_links(sdata, new_links, 0);
