@@ -1746,12 +1746,33 @@ mt7530_port_fdb_del(struct dsa_switch *ds, int port,
 		    struct dsa_db db)
 {
 	struct mt7530_priv *priv = ds->priv;
-	int ret;
-	u8 port_mask = BIT(port);
+	u8 port_mask = 0;
+	int ret = 0;
+	u32 val;
 
 	mutex_lock(&priv->reg_mutex);
-	mt7530_fdb_write(priv, vid, port_mask, addr, -1, STATIC_EMP);
-	ret = mt7530_fdb_cmd(priv, MT7530_FDB_WRITE, NULL);
+
+	/* The table is keyed by MAC and VID only: the entry may belong to
+	 * another port (a static entry on a user port while the host address
+	 * of the same MAC is released on the CPU port), so only drop this
+	 * port from it.
+	 */
+	mt7530_fdb_write(priv, vid, 0, addr, 0, STATIC_EMP);
+	if (!mt7530_fdb_cmd(priv, MT7530_FDB_READ, NULL)) {
+		regmap_read(priv->regmap, MT7530_ATRD, &val);
+		port_mask = FIELD_GET(PORT_MAP_MASK, val);
+	}
+
+	if (port_mask & BIT(port)) {
+		port_mask &= ~BIT(port);
+		if (port_mask)
+			mt7530_fdb_write(priv, vid, port_mask, addr, -1,
+					 STATIC_ENT);
+		else
+			mt7530_fdb_write(priv, vid, 0, addr, -1, STATIC_EMP);
+		ret = mt7530_fdb_cmd(priv, MT7530_FDB_WRITE, NULL);
+	}
+
 	mutex_unlock(&priv->reg_mutex);
 
 	return ret;
