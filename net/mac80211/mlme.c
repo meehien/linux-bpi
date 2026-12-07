@@ -8101,6 +8101,20 @@ void ieee80211_mgd_sta_authorized(struct sta_info *sta)
 				 &sdata->u.mgd.ttlm_work, 0);
 }
 
+static bool
+ieee80211_adv_ttlm_known(struct ieee80211_sub_if_data *sdata,
+			 const struct ieee80211_adv_ttlm_info *ttlm_info)
+{
+	const struct ieee80211_adv_ttlm_info *cur = &sdata->u.mgd.ttlm_info;
+
+	if (cur->switch_time)
+		return cur->switch_time == ttlm_info->switch_time &&
+		       cur->duration == ttlm_info->duration &&
+		       cur->map == ttlm_info->map;
+
+	return cur->active && cur->map == ttlm_info->map;
+}
+
 static bool ieee80211_process_adv_ttlm(struct ieee80211_sub_if_data *sdata,
 				       struct ieee802_11_elems *elems,
 				       u64 beacon_ts)
@@ -8170,6 +8184,13 @@ static bool ieee80211_process_adv_ttlm(struct ieee80211_sub_if_data *sdata,
 			u16 beacon_ts_tu, st_tu, delay;
 			u64 delay_usec;
 			u64 mask;
+
+			/*
+			 * The AP MLD announces the mapping up to the switch
+			 * time, also after the work applied it.
+			 */
+			if (ieee80211_adv_ttlm_known(sdata, &ttlm_info))
+				return true;
 
 			/* The t2l map switch time is indicated with a partial
 			 * TSF value (bits 10 to 25), get the partial beacon TS
