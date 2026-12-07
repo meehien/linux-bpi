@@ -176,8 +176,8 @@ ieee80211_rx_eml_op_mode_notif(struct ieee80211_sub_if_data *sdata,
 	if ((control & IEEE80211_EML_CTRL_EMLSR_MODE) ||
 	    (control & IEEE80211_EML_CTRL_EMLMR_MODE)) {
 		eml_params.link_bitmap = get_unaligned_le16(ptr);
-		if ((eml_params.link_bitmap & sdata->vif.active_links) !=
-		    eml_params.link_bitmap)
+		if (!sta->sta.mlo || !eml_params.link_bitmap ||
+		    eml_params.link_bitmap & ~sta->sta.valid_links)
 			return;
 	}
 
