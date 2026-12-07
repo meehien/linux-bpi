@@ -184,6 +184,10 @@ ieee80211_rx_eml_op_mode_notif(struct ieee80211_sub_if_data *sdata,
 	if (drv_set_eml_op_mode(sdata, &sta->sta, &eml_params))
 		return;
 
+	sta->eml = eml_params;
+	sta->eml.control &= IEEE80211_EML_CTRL_EMLSR_MODE |
+			    IEEE80211_EML_CTRL_EMLMR_MODE;
+
 	ieee80211_send_eml_op_mode_notif(sdata, mgmt, opt_len);
 }
 

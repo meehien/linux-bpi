@@ -821,6 +821,8 @@ struct ieee80211_flow_entry {
  *	would be assigned to link[link_id] where link_id is the id assigned
  *	by the AP.
  * @rem_link_stats: accumulated removed link stats
+ * @eml: EMLSR or EMLMR mode and links that the driver accepted for the
+ *	station; no mode bit and no link where the mode is off
  */
 struct sta_info {
 	/* General information, mostly static */
@@ -901,6 +903,8 @@ struct sta_info {
 	struct link_sta_info deflink;
 	struct link_sta_info __rcu *link[IEEE80211_MLD_MAX_NUM_LINKS];
 	struct ieee80211_sta_removed_link_stats rem_link_stats;
+
+	struct ieee80211_eml_params eml;
 
 	/* keep last! */
 	struct ieee80211_sta sta;

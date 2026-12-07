@@ -2059,7 +2059,7 @@ enum ieee80211_offload_flags {
  * the underlay driver.
  *
  * @link_id: the link ID where the Operating mode notification frame has been
- *	received.
+ *	received, or a remaining link of the station at a link removal.
  * @control: EML control field defined in P802.11be section 9.4.1.76.
  * @link_bitmap: eMLSR/eMLMR enabled links defined in P802.11be
  *	section 9.4.1.76.
@@ -4917,7 +4917,9 @@ struct ieee80211_flow_stats {
  *      &enum nl80211_iftype.
  * @set_eml_op_mode: Configure eMLSR/eMLMR operation mode in the underlay
  *	driver according to the parameter received in the EML Operating mode
- *	notification frame.
+ *	notification frame. It is also called before an eMLSR/eMLMR link of
+ *	the station is removed, with that link left out of the link bitmap,
+ *	or with the mode off where no link is left.
  */
 struct ieee80211_ops {
 	void (*tx)(struct ieee80211_hw *hw,

@@ -3641,6 +3641,23 @@ static void ieee80211_link_sta_epcs_disable(struct sta_info *sta,
 		drv_sta_set_epcs(sta->local, sta->sdata, link_sta->pub, NULL);
 }
 
+static void ieee80211_sta_eml_remove_link(struct sta_info *sta,
+					  unsigned int link_id)
+{
+	unsigned long links = sta->sta.valid_links & ~BIT(link_id);
+	struct ieee80211_eml_params *eml = &sta->eml;
+
+	if (!(eml->link_bitmap & BIT(link_id)))
+		return;
+
+	eml->link_bitmap &= ~BIT(link_id);
+	if (!eml->link_bitmap)
+		memset(eml, 0, sizeof(*eml));
+
+	eml->link_id = __ffs(links);
+	drv_set_eml_op_mode(sta->sdata, &sta->sta, eml);
+}
+
 void ieee80211_sta_remove_link(struct sta_info *sta, unsigned int link_id)
 {
 	struct ieee80211_sub_if_data *sdata = sta->sdata;
@@ -3655,6 +3672,7 @@ void ieee80211_sta_remove_link(struct sta_info *sta, unsigned int link_id)
 		ieee80211_link_sta_epcs_disable(sta, link_sta);
 
 	ieee80211_btwt_sta_remove(sta, link_id);
+	ieee80211_sta_eml_remove_link(sta, link_id);
 
 	drv = sta_link_drv_stats_get(sta, link_id);
 
