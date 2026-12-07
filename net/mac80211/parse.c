@@ -1113,6 +1113,7 @@ ieee802_11_parse_elems_full(struct ieee80211_elems_parse_params *params)
 		sub.len = nontx_len;
 		sub.type = params->type;
 		sub.link_id = params->link_id;
+		sub.filter = params->filter;
 
 		/* indicate to consumer whether or not profile was found */
 		if (params->bss->transmitted_bss && !nontx_len)
@@ -1154,7 +1155,9 @@ ieee802_11_parse_elems_full(struct ieee80211_elems_parse_params *params)
 	if (sub.len) {
 		elems_parse->inside_multilink = inside_multilink;
 		elems_parse->skip_vendor = false;
-		_ieee802_11_parse_elems_full(&sub, elems_parse, NULL);
+		sub.crc = elems->crc;
+		elems->crc = _ieee802_11_parse_elems_full(&sub, elems_parse,
+							  NULL);
 	}
 
 	elems->ml_reconf = ieee80211_mle_defrag(elems_parse,
