@@ -4648,6 +4648,29 @@ TRACE_EVENT(cfg80211_btwt_ended,
 		  NETDEV_PR_ARG, __entry->link_id, __entry->id)
 );
 
+TRACE_EVENT(cfg80211_btwt_created,
+	TP_PROTO(struct net_device *netdev, unsigned int link_id, u8 id,
+		 u64 start_tsf, u32 members),
+	TP_ARGS(netdev, link_id, id, start_tsf, members),
+	TP_STRUCT__entry(
+		NETDEV_ENTRY
+		__field(unsigned int, link_id)
+		__field(u8, id)
+		__field(u64, start_tsf)
+		__field(u32, members)
+	),
+	TP_fast_assign(
+		NETDEV_ASSIGN;
+		__entry->link_id = link_id;
+		__entry->id = id;
+		__entry->start_tsf = start_tsf;
+		__entry->members = members;
+	),
+	TP_printk(NETDEV_PR_FMT ", link: %u, id: %u, start_tsf: %llu, members: %u",
+		  NETDEV_PR_ARG, __entry->link_id, __entry->id,
+		  __entry->start_tsf, __entry->members)
+);
+
 TRACE_EVENT(cfg80211_links_changed,
 	TP_PROTO(struct net_device *netdev, u16 active_links,
 		 u16 dormant_links),

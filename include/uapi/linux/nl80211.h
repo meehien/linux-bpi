@@ -1716,7 +1716,9 @@
  *	left it. %NL80211_ATTR_BROADCAST_TWT_PARAMS holds the Broadcast TWT
  *	ID and the member count, %NL80211_ATTR_MLO_LINK_ID the link of an AP
  *	MLD. Not sent when the schedule is deleted; at a stop of the link, the
- *	removal of the last member station sends it with 0 members.
+ *	removal of the last member station sends it with 0 members. For a
+ *	schedule that %NL80211_CMD_BROADCAST_TWT_CREATED reports, that
+ *	notification holds the first member count.
  *
  * @NL80211_CMD_LINKS_CHANGED: Notification that the active or the dormant
  *	links of a non-AP MLD changed during its association, for example by a
@@ -1727,6 +1729,27 @@
  *	%NL80211_ATTR_MLO_ACTIVE_LINKS and %NL80211_ATTR_MLO_DORMANT_LINKS give
  *	the new links. A link that is not active has no channel, and its
  *	affiliated STA transmits nothing on it.
+ *
+ * @NL80211_CMD_BROADCAST_TWT_CREATED: Notification that an AP link created a
+ *	broadcast TWT schedule for the Demand TWT of a station, see
+ *	%NL80211_ATTR_BROADCAST_TWT_DEMAND, or a restricted TWT schedule, see
+ *	%NL80211_ATTR_RESTRICTED_TWT_DEMAND. Sent on the "mlme" multicast group
+ *	with %NL80211_ATTR_MLO_LINK_ID for an AP MLD, and with the parameters
+ *	of the schedule, %NL80211_BROADCAST_TWT_ATTR_START_TSF and
+ *	%NL80211_BROADCAST_TWT_ATTR_MEMBERS in
+ *	%NL80211_ATTR_BROADCAST_TWT_PARAMS. For a restricted TWT schedule, the
+ *	parameters hold %NL80211_BROADCAST_TWT_ATTR_RECOMMENDATION 4 and each
+ *	nonzero TID bitmap, %NL80211_BROADCAST_TWT_ATTR_DL_TID_BITMAP and
+ *	%NL80211_BROADCAST_TWT_ATTR_UL_TID_BITMAP. User space puts the
+ *	parameter set into the Beacon frames, as for
+ *	%NL80211_CMD_ADD_BROADCAST_TWT, and can delete the schedule with
+ *	%NL80211_CMD_DEL_BROADCAST_TWT. When %NL80211_CMD_BROADCAST_TWT_MEMBERS
+ *	reports 0 members, the schedule starts the countdown of
+ *	%NL80211_CMD_DEL_BROADCAST_TWT, and user space shows its parameter set
+ *	with Reject TWT; where a stop of the link removed the last member, the
+ *	notification of its end follows at once. The member count is the first
+ *	count of the schedule: no %NL80211_CMD_BROADCAST_TWT_MEMBERS comes
+ *	before this notification.
  *
  * @NL80211_CMD_MAX: highest used command number
  * @__NL80211_CMD_AFTER_LAST: internal use
@@ -2032,6 +2055,8 @@ enum nl80211_commands {
 	NL80211_CMD_BROADCAST_TWT_MEMBERS,
 
 	NL80211_CMD_LINKS_CHANGED,
+
+	NL80211_CMD_BROADCAST_TWT_CREATED,
 
 	/* add new commands above here */
 
@@ -3624,6 +3649,29 @@ enum nl80211_commands {
  *	MLD (u16), which a TID-to-link mapping disables, in
  *	%NL80211_CMD_LINKS_CHANGED.
  *
+ * @NL80211_ATTR_BROADCAST_TWT_DEMAND: Flag attribute in
+ *	%NL80211_CMD_START_AP: for a Demand TWT of a station whose parameters
+ *	no broadcast TWT schedule of the requested Broadcast TWT ID has, the AP
+ *	link creates a schedule with those parameters and makes the station
+ *	its member, see %NL80211_CMD_BROADCAST_TWT_CREATED. The schedule takes
+ *	the requested ID where the link has no schedule of that ID, else the
+ *	lowest free ID above 0. Without the flag, a request creates no
+ *	schedule. Needs %NL80211_EXT_FEATURE_AP_BCAST_TWT.
+ *
+ * @NL80211_ATTR_RESTRICTED_TWT_DEMAND: u8 attribute, 0 or 1, in
+ *	%NL80211_CMD_START_AP and %NL80211_CMD_SET_BEACON: with 1, a Demand TWT
+ *	of a station with Restricted TWT Support for a restricted TWT schedule
+ *	that the schedule of the requested Broadcast TWT ID does not serve
+ *	creates a restricted TWT schedule with the parameters and the TIDs of
+ *	the request, as %NL80211_ATTR_BROADCAST_TWT_DEMAND does for a broadcast
+ *	TWT schedule. The schedule takes an ID of 1 to 30, and only where the
+ *	TID-to-link mapping of the station maps each requested TID to the
+ *	link. Absent in %NL80211_CMD_SET_BEACON, the value stays; absent in
+ *	%NL80211_CMD_START_AP, it is 0. User space sets 0 where its Beacon
+ *	frames have no room for another restricted TWT schedule. Needs
+ *	%NL80211_EXT_FEATURE_AP_BCAST_TWT and
+ *	%NL80211_EXT_FEATURE_AP_RESTRICTED_TWT.
+ *
  * @NUM_NL80211_ATTR: total number of nl80211_attrs available
  * @NL80211_ATTR_MAX: highest attribute number currently defined
  * @__NL80211_ATTR_AFTER_LAST: internal use
@@ -4258,6 +4306,9 @@ enum nl80211_attrs {
 
 	NL80211_ATTR_MLO_ACTIVE_LINKS,
 	NL80211_ATTR_MLO_DORMANT_LINKS,
+
+	NL80211_ATTR_BROADCAST_TWT_DEMAND,
+	NL80211_ATTR_RESTRICTED_TWT_DEMAND,
 
 	/* add attributes here, update the policy in nl80211.c */
 
@@ -9894,7 +9945,8 @@ enum nl80211_nan_peer_map_attrs {
  * @NL80211_BROADCAST_TWT_ATTR_PAD: attribute used for padding for 64-bit
  *	alignment
  * @NL80211_BROADCAST_TWT_ATTR_MEMBERS: (u32) number of members of the
- *	schedule, in %NL80211_CMD_BROADCAST_TWT_MEMBERS
+ *	schedule, in %NL80211_CMD_BROADCAST_TWT_MEMBERS and
+ *	%NL80211_CMD_BROADCAST_TWT_CREATED
  * @__NL80211_BROADCAST_TWT_ATTR_LAST: Internal
  * @NL80211_BROADCAST_TWT_ATTR_MAX: Highest broadcast TWT attribute
  */

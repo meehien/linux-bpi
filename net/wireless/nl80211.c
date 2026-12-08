@@ -1178,6 +1178,8 @@ static const struct nla_policy nl80211_policy[NUM_NL80211_ATTR] = {
 		NLA_POLICY_NESTED_ARRAY(nl80211_policy),
 	[NL80211_ATTR_MLO_ACTIVE_LINKS] = { .type = NLA_U16 },
 	[NL80211_ATTR_MLO_DORMANT_LINKS] = { .type = NLA_U16 },
+	[NL80211_ATTR_BROADCAST_TWT_DEMAND] = { .type = NLA_FLAG },
+	[NL80211_ATTR_RESTRICTED_TWT_DEMAND] = NLA_POLICY_MAX(NLA_U8, 1),
 };
 
 /* policy for the key attributes */
@@ -7519,6 +7521,25 @@ static int nl80211_check_npca(struct cfg80211_registered_device *rdev,
 	return -EINVAL;
 }
 
+static int nl80211_parse_rtwt_demand(struct cfg80211_registered_device *rdev,
+				     struct genl_info *info, int *rtwt_demand)
+{
+	struct nlattr *attr = info->attrs[NL80211_ATTR_RESTRICTED_TWT_DEMAND];
+
+	if (!attr)
+		return 0;
+
+	*rtwt_demand = nla_get_u8(attr);
+	if (*rtwt_demand &&
+	    (!wiphy_ext_feature_isset(&rdev->wiphy,
+				      NL80211_EXT_FEATURE_AP_BCAST_TWT) ||
+	     !wiphy_ext_feature_isset(&rdev->wiphy,
+				      NL80211_EXT_FEATURE_AP_RESTRICTED_TWT)))
+		return -EOPNOTSUPP;
+
+	return 0;
+}
+
 static int nl80211_start_ap(struct sk_buff *skb, struct genl_info *info)
 {
 	struct cfg80211_registered_device *rdev = info->user_ptr[0];
@@ -7527,6 +7548,7 @@ static int nl80211_start_ap(struct sk_buff *skb, struct genl_info *info)
 	struct net_device *dev = info->user_ptr[1];
 	struct wireless_dev *wdev = dev->ieee80211_ptr;
 	struct cfg80211_ap_settings *params;
+	int rtwt_demand = 0;
 	int err;
 
 	if (dev->ieee80211_ptr->iftype != NL80211_IFTYPE_AP &&
@@ -7726,6 +7748,20 @@ static int nl80211_start_ap(struct sk_buff *skb, struct genl_info *info)
 
 	params->twt_responder =
 		    nla_get_flag(info->attrs[NL80211_ATTR_TWT_RESPONDER]);
+
+	params->btwt_demand =
+		nla_get_flag(info->attrs[NL80211_ATTR_BROADCAST_TWT_DEMAND]);
+	if (params->btwt_demand &&
+	    !wiphy_ext_feature_isset(&rdev->wiphy,
+				     NL80211_EXT_FEATURE_AP_BCAST_TWT)) {
+		err = -EOPNOTSUPP;
+		goto out;
+	}
+
+	err = nl80211_parse_rtwt_demand(rdev, info, &rtwt_demand);
+	if (err)
+		goto out;
+	params->rtwt_demand = rtwt_demand;
 
 	if (info->attrs[NL80211_ATTR_HE_OBSS_PD]) {
 		err = nl80211_parse_he_obss_pd(
@@ -7945,6 +7981,11 @@ static int nl80211_set_beacon(struct sk_buff *skb, struct genl_info *info)
 	err = nl80211_parse_beacon(rdev, info->attrs, link_id, &params->beacon,
 				   wdev->links[link_id].ap.chandef.chan,
 				   info->extack);
+	if (err)
+		goto out;
+
+	params->rtwt_demand = -1;
+	err = nl80211_parse_rtwt_demand(rdev, info, &params->rtwt_demand);
 	if (err)
 		goto out;
 
@@ -20417,7 +20458,7 @@ static int nl80211_add_broadcast_twt(struct sk_buff *skb,
 				   0);
 	settings.persistence =
 		nla_get_u8_default(tb[NL80211_BROADCAST_TWT_ATTR_PERSISTENCE],
-				   3);
+				   CFG80211_BTWT_PERSISTENCE_DEFAULT);
 
 	err = nl80211_restricted_twt_parse(info, tb, &settings);
 	if (err)
@@ -25127,8 +25168,36 @@ void cfg80211_epcs_changed(struct net_device *netdev, bool enabled)
 }
 EXPORT_SYMBOL(cfg80211_epcs_changed);
 
+static int
+nl80211_put_btwt_settings(struct sk_buff *msg,
+			  const struct cfg80211_broadcast_twt_settings *s)
+{
+	if (nla_put_u8(msg, NL80211_BROADCAST_TWT_ATTR_MIN_WAKE_DUR,
+		       s->min_wake_dur) ||
+	    nla_put_u16(msg, NL80211_BROADCAST_TWT_ATTR_MANTISSA, s->mantissa) ||
+	    nla_put_u8(msg, NL80211_BROADCAST_TWT_ATTR_EXPONENT, s->exp) ||
+	    (s->trigger &&
+	     nla_put_flag(msg, NL80211_BROADCAST_TWT_ATTR_TRIGGER)) ||
+	    (s->unannounced &&
+	     nla_put_flag(msg, NL80211_BROADCAST_TWT_ATTR_FLOW_TYPE)) ||
+	    nla_put_u8(msg, NL80211_BROADCAST_TWT_ATTR_RECOMMENDATION,
+		       s->recommendation) ||
+	    nla_put_u8(msg, NL80211_BROADCAST_TWT_ATTR_PERSISTENCE,
+		       s->persistence) ||
+	    (s->dl_tids &&
+	     nla_put_u8(msg, NL80211_BROADCAST_TWT_ATTR_DL_TID_BITMAP,
+			s->dl_tids)) ||
+	    (s->ul_tids &&
+	     nla_put_u8(msg, NL80211_BROADCAST_TWT_ATTR_UL_TID_BITMAP,
+			s->ul_tids)))
+		return -ENOBUFS;
+
+	return 0;
+}
+
 static void nl80211_send_btwt_event(struct net_device *dev,
 				    unsigned int link_id, u8 cmd, u8 id,
+				    const struct cfg80211_broadcast_twt_settings *settings,
 				    const u32 *members, const u64 *start_tsf)
 {
 	struct wireless_dev *wdev = dev->ieee80211_ptr;
@@ -25155,6 +25224,7 @@ static void nl80211_send_btwt_event(struct net_device *dev,
 	params = nla_nest_start(msg, NL80211_ATTR_BROADCAST_TWT_PARAMS);
 	if (!params ||
 	    nla_put_u8(msg, NL80211_BROADCAST_TWT_ATTR_ID, id) ||
+	    (settings && nl80211_put_btwt_settings(msg, settings)) ||
 	    (members &&
 	     nla_put_u32(msg, NL80211_BROADCAST_TWT_ATTR_MEMBERS, *members)) ||
 	    (start_tsf &&
@@ -25180,7 +25250,7 @@ void cfg80211_btwt_started(struct net_device *dev, unsigned int link_id,
 	trace_cfg80211_btwt_started(dev, link_id, id, start_tsf);
 
 	nl80211_send_btwt_event(dev, link_id, NL80211_CMD_ADD_BROADCAST_TWT,
-				id, NULL, &start_tsf);
+				id, NULL, NULL, &start_tsf);
 }
 EXPORT_SYMBOL(cfg80211_btwt_started);
 
@@ -25192,7 +25262,7 @@ void cfg80211_btwt_members(struct net_device *dev, unsigned int link_id,
 	trace_cfg80211_btwt_members(dev, link_id, id, members);
 
 	nl80211_send_btwt_event(dev, link_id,
-				NL80211_CMD_BROADCAST_TWT_MEMBERS, id,
+				NL80211_CMD_BROADCAST_TWT_MEMBERS, id, NULL,
 				&members, NULL);
 }
 EXPORT_SYMBOL(cfg80211_btwt_members);
@@ -25204,9 +25274,24 @@ void cfg80211_btwt_ended(struct net_device *dev, unsigned int link_id, u8 id)
 	trace_cfg80211_btwt_ended(dev, link_id, id);
 
 	nl80211_send_btwt_event(dev, link_id, NL80211_CMD_DEL_BROADCAST_TWT,
-				id, NULL, NULL);
+				id, NULL, NULL, NULL);
 }
 EXPORT_SYMBOL(cfg80211_btwt_ended);
+
+void cfg80211_btwt_created(struct net_device *dev, unsigned int link_id,
+			   const struct cfg80211_broadcast_twt_settings *settings,
+			   u64 start_tsf, u32 members)
+{
+	lockdep_assert_wiphy(dev->ieee80211_ptr->wiphy);
+
+	trace_cfg80211_btwt_created(dev, link_id, settings->id, start_tsf,
+				    members);
+
+	nl80211_send_btwt_event(dev, link_id,
+				NL80211_CMD_BROADCAST_TWT_CREATED, settings->id,
+				settings, &members, &start_tsf);
+}
+EXPORT_SYMBOL(cfg80211_btwt_created);
 
 void cfg80211_links_changed(struct net_device *dev, u16 active_links,
 			    u16 dormant_links)

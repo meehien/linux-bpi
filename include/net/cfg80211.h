@@ -1688,6 +1688,10 @@ struct cfg80211_s1g_short_beacon {
  * @he_cap: HE capabilities (or %NULL if HE isn't enabled)
  * @eht_cap: EHT capabilities (or %NULL if EHT isn't enabled)
  * @twt_responder: Enable Target Wait Time
+ * @btwt_demand: create a broadcast TWT schedule for the Demand TWT of a
+ *	station, see %NL80211_ATTR_BROADCAST_TWT_DEMAND
+ * @rtwt_demand: create a restricted TWT schedule for the Demand TWT of a
+ *	station, see %NL80211_ATTR_RESTRICTED_TWT_DEMAND
  * @flags: flags, as defined in &enum nl80211_ap_settings_flags
  * @he_obss_pd: OBSS Packet Detection settings
  * @fils_discovery: FILS discovery transmission parameters
@@ -1720,6 +1724,8 @@ struct cfg80211_ap_settings {
 	const struct ieee80211_he_cap_elem *he_cap;
 	const struct ieee80211_eht_cap_elem *eht_cap;
 	bool twt_responder;
+	bool btwt_demand;
+	bool rtwt_demand;
 	u32 flags;
 	struct ieee80211_he_obss_pd he_obss_pd;
 	struct cfg80211_fils_discovery fils_discovery;
@@ -1750,6 +1756,9 @@ struct cfg80211_ap_settings {
  *	of @beacon_csa
  * @n_counter_offsets_beacon: number of counters in @beacon_csa (tail)
  * @n_counter_offsets_presp: number of counters in the probe response
+ * @rtwt_demand: create a restricted TWT schedule for the Demand TWT of a
+ *	station (1) or not (0), see %NL80211_ATTR_RESTRICTED_TWT_DEMAND; -1
+ *	keeps the current value
  */
 struct cfg80211_ap_update {
 	struct cfg80211_beacon_data beacon;
@@ -1763,6 +1772,7 @@ struct cfg80211_ap_update {
 	const u16 *counter_offsets_presp;
 	unsigned int n_counter_offsets_beacon;
 	unsigned int n_counter_offsets_presp;
+	int rtwt_demand;
 };
 
 /**
@@ -2004,6 +2014,8 @@ struct cfg80211_adv_ttlm_event {
 	u16 switch_tsf;
 	u64 tbtt_boottime;
 };
+
+#define CFG80211_BTWT_PERSISTENCE_DEFAULT	3
 
 /**
  * struct cfg80211_broadcast_twt_settings - broadcast TWT schedule of an AP
@@ -11469,6 +11481,24 @@ void cfg80211_btwt_members(struct net_device *dev, unsigned int link_id,
  * in its countdown. It must be called with the wiphy mutex held.
  */
 void cfg80211_btwt_ended(struct net_device *dev, unsigned int link_id, u8 id);
+
+/**
+ * cfg80211_btwt_created - notify a broadcast TWT schedule that the AP link
+ *	created for the Demand TWT of a station
+ * @dev: network device of the AP
+ * @link_id: link ID of the AP link, 0 for an AP that is not an AP MLD
+ * @settings: parameters of the schedule
+ * @start_tsf: TSF of the start of the first service period
+ * @members: number of stations that are members of the schedule
+ *
+ * The driver calls this after it added the schedule, see
+ * %NL80211_ATTR_BROADCAST_TWT_DEMAND. @members is the first member count of
+ * the schedule: the driver does not call cfg80211_btwt_members() for these
+ * members. It must be called with the wiphy mutex held.
+ */
+void cfg80211_btwt_created(struct net_device *dev, unsigned int link_id,
+			   const struct cfg80211_broadcast_twt_settings *settings,
+			   u64 start_tsf, u32 members);
 
 /**
  * cfg80211_links_changed - notify that the links of a non-AP MLD changed
