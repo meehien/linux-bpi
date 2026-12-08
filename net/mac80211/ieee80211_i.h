@@ -679,6 +679,8 @@ struct ieee80211_if_managed {
 	/* dialog token enumerator for neg TTLM request */
 	u8 dialog_token_alloc;
 	struct wiphy_delayed_work neg_ttlm_timeout_work;
+	struct ieee80211_neg_ttlm neg_ttlm_req;
+	u8 neg_ttlm_req_token;
 
 	/* Locally initiated multi-link reconfiguration */
 	struct {

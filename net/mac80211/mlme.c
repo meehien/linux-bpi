@@ -4872,6 +4872,7 @@ static void ieee80211_set_disassoc(struct ieee80211_sub_if_data *sdata,
 	wiphy_hrtimer_work_cancel(sdata->local->hw.wiphy, &ifmgd->ttlm_work);
 
 	memset(&sdata->vif.neg_ttlm, 0, sizeof(sdata->vif.neg_ttlm));
+	memset(&ifmgd->neg_ttlm_req, 0, sizeof(ifmgd->neg_ttlm_req));
 	wiphy_delayed_work_cancel(sdata->local->hw.wiphy,
 				  &ifmgd->neg_ttlm_timeout_work);
 
@@ -8766,10 +8767,11 @@ free:
 	kfree(elems);
 }
 
-static void ieee80211_apply_neg_ttlm(struct ieee80211_sub_if_data *sdata,
-				     struct ieee80211_neg_ttlm neg_ttlm)
+static int ieee80211_apply_neg_ttlm(struct ieee80211_sub_if_data *sdata,
+				    struct ieee80211_neg_ttlm neg_ttlm)
 {
 	u16 new_active_links, new_dormant_links, new_suspended_links, map = 0;
+	int ret;
 	u8 i;
 
 	for (i = 0; i < IEEE80211_TTLM_NUM_TIDS; i++)
@@ -8785,12 +8787,14 @@ static void ieee80211_apply_neg_ttlm(struct ieee80211_sub_if_data *sdata,
 	new_suspended_links =
 		(~map & sdata->vif.valid_links) & ~sdata->vif.dormant_links;
 	new_dormant_links = sdata->vif.dormant_links | new_suspended_links;
-	if (ieee80211_ttlm_set_links(sdata, new_active_links,
-				     new_dormant_links, new_suspended_links))
-		return;
+	ret = ieee80211_ttlm_set_links(sdata, new_active_links,
+				       new_dormant_links, new_suspended_links);
+	if (ret)
+		return ret;
 
 	sdata->vif.neg_ttlm = neg_ttlm;
 	sdata->vif.neg_ttlm.valid = true;
+	return 0;
 }
 
 static void ieee80211_neg_ttlm_timeout_work(struct wiphy *wiphy,
@@ -8800,10 +8804,7 @@ static void ieee80211_neg_ttlm_timeout_work(struct wiphy *wiphy,
 		container_of(work, struct ieee80211_sub_if_data,
 			     u.mgd.neg_ttlm_timeout_work.work);
 
-	sdata_info(sdata,
-		   "No negotiated TTLM response from AP, disconnecting.\n");
-
-	__ieee80211_disconnect(sdata);
+	sdata_info(sdata, "No negotiated TTLM response from AP\n");
 }
 
 static void
@@ -8883,9 +8884,25 @@ ieee80211_send_neg_ttlm_req(struct ieee80211_sub_if_data *sdata,
 	ieee80211_tx_skb(sdata, skb);
 }
 
+static bool ieee80211_neg_ttlm_usable(struct ieee80211_sub_if_data *sdata,
+				      struct ieee80211_neg_ttlm *neg_ttlm)
+{
+	u8 i;
+
+	for (i = 0; i < IEEE80211_TTLM_NUM_TIDS; i++) {
+		if ((neg_ttlm->downlink[i] | neg_ttlm->uplink[i]) &
+		    ~sdata->vif.valid_links)
+			return false;
+	}
+
+	return drv_can_neg_ttlm(sdata->local, sdata, neg_ttlm) ==
+	       NEG_TTLM_RES_ACCEPT;
+}
+
 int ieee80211_req_neg_ttlm(struct ieee80211_sub_if_data *sdata,
 			   struct cfg80211_ttlm_params *params)
 {
+	struct ieee80211_if_managed *ifmgd = &sdata->u.mgd;
 	struct ieee80211_neg_ttlm neg_ttlm = {};
 	u8 i;
 
@@ -8895,25 +8912,22 @@ int ieee80211_req_neg_ttlm(struct ieee80211_sub_if_data *sdata,
 		return -EINVAL;
 
 	for (i = 0; i < IEEE80211_TTLM_NUM_TIDS; i++) {
-		if ((params->dlink[i] & ~sdata->vif.valid_links) ||
-		    (params->ulink[i] & ~sdata->vif.valid_links))
-			return -EINVAL;
-
 		neg_ttlm.downlink[i] = params->dlink[i];
 		neg_ttlm.uplink[i] = params->ulink[i];
 	}
 
-	if (drv_can_neg_ttlm(sdata->local, sdata, &neg_ttlm) !=
-	    NEG_TTLM_RES_ACCEPT)
+	if (!ieee80211_neg_ttlm_usable(sdata, &neg_ttlm))
 		return -EINVAL;
 
-	ieee80211_apply_neg_ttlm(sdata, neg_ttlm);
-	ieee80211_send_neg_ttlm_req(sdata, &sdata->vif.neg_ttlm,
-				    ieee80211_mgd_next_dialog_token(sdata));
+	neg_ttlm.valid = true;
+	ifmgd->neg_ttlm_req = neg_ttlm;
+	ifmgd->neg_ttlm_req_token = ieee80211_mgd_next_dialog_token(sdata);
+	ieee80211_send_neg_ttlm_req(sdata, &ifmgd->neg_ttlm_req,
+				    ifmgd->neg_ttlm_req_token);
 	wiphy_delayed_work_cancel(sdata->local->hw.wiphy,
-				  &sdata->u.mgd.neg_ttlm_timeout_work);
+				  &ifmgd->neg_ttlm_timeout_work);
 	wiphy_delayed_work_queue(sdata->local->hw.wiphy,
-				 &sdata->u.mgd.neg_ttlm_timeout_work,
+				 &ifmgd->neg_ttlm_timeout_work,
 				 IEEE80211_NEG_TTLM_REQ_TIMEOUT);
 	return 0;
 }
@@ -9118,23 +9132,32 @@ static void ieee80211_process_neg_ttlm_res(struct ieee80211_sub_if_data *sdata,
 					   struct ieee80211_mgmt *mgmt,
 					   size_t len)
 {
-	if (!ieee80211_vif_is_mld(&sdata->vif) ||
-	    mgmt->u.action.ttlm_res.dialog_token != sdata->u.mgd.dialog_token_alloc)
+	struct ieee80211_if_managed *ifmgd = &sdata->u.mgd;
+	struct ieee80211_neg_ttlm neg_ttlm = ifmgd->neg_ttlm_req;
+	u16 status;
+
+	if (!ieee80211_vif_is_mld(&sdata->vif) || !neg_ttlm.valid ||
+	    mgmt->u.action.ttlm_res.dialog_token != ifmgd->neg_ttlm_req_token)
 		return;
 
 	wiphy_delayed_work_cancel(sdata->local->hw.wiphy,
-				  &sdata->u.mgd.neg_ttlm_timeout_work);
+				  &ifmgd->neg_ttlm_timeout_work);
+	memset(&ifmgd->neg_ttlm_req, 0, sizeof(ifmgd->neg_ttlm_req));
 
-	/* MLD station sends a TID to link mapping request, mainly to handle
-	 * BTM (BSS transition management) request, in which case it needs to
-	 * restrict the active links set.
-	 * In this case it's not expected that the MLD AP will reject the
-	 * negotiated TTLM request.
-	 * This can be better implemented in the future, to handle request
-	 * rejections.
-	 */
-	if (le16_to_cpu(mgmt->u.action.ttlm_res.status_code) != WLAN_STATUS_SUCCESS)
-		__ieee80211_disconnect(sdata);
+	status = le16_to_cpu(mgmt->u.action.ttlm_res.status_code);
+	if (status != WLAN_STATUS_SUCCESS) {
+		sdata_info(sdata, "AP refused the negotiated TTLM (status %u)\n",
+			   status);
+		return;
+	}
+
+	/* the AP MLD now uses the mapping, so end it where it no longer fits */
+	if (!ieee80211_neg_ttlm_usable(sdata, &neg_ttlm) ||
+	    ieee80211_apply_neg_ttlm(sdata, neg_ttlm)) {
+		sdata_info(sdata,
+			   "Negotiated TTLM no longer applies, tearing down\n");
+		ieee80211_send_teardown_neg_ttlm(&sdata->vif);
+	}
 }
 
 static void ieee80211_process_ttlm_teardown(struct ieee80211_sub_if_data *sdata)
