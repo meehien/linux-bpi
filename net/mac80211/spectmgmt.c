@@ -75,10 +75,12 @@ validate_chandef_by_ht_vht_oper(struct ieee80211_sub_if_data *sdata,
 				u32 vht_cap_info,
 				struct cfg80211_chan_def *chandef)
 {
+	struct cfg80211_chan_def csa_chandef = *chandef;
 	u32 control_freq, center_freq1, center_freq2;
 	enum nl80211_chan_width chan_width;
 	struct ieee80211_ht_operation ht_oper;
 	struct ieee80211_vht_operation vht_oper;
+	int vht_width;
 
 	if (conn->mode < IEEE80211_CONN_MODE_HT ||
 	    conn->bw_limit < IEEE80211_CONN_BW_LIMIT_40) {
@@ -135,8 +137,24 @@ validate_chandef_by_ht_vht_oper(struct ieee80211_sub_if_data *sdata,
 				 IEEE80211_HT_OP_MODE_CCFS2_MASK);
 
 	if (!ieee80211_chandef_vht_oper(&sdata->local->hw, vht_cap_info,
-					&vht_oper, &ht_oper, chandef))
+					&vht_oper, &ht_oper, chandef)) {
 		chandef->chan = NULL;
+		return;
+	}
+
+	if (!csa_chandef.punctured)
+		return;
+
+	/* the bitmap counts the subchannels of the announced width */
+	vht_width = cfg80211_chandef_get_width(chandef);
+	*chandef = csa_chandef;
+	if (!cfg80211_chandef_valid(chandef)) {
+		chandef->chan = NULL;
+		return;
+	}
+
+	while (cfg80211_chandef_get_width(chandef) > vht_width)
+		ieee80211_chandef_downgrade(chandef, NULL);
 }
 
 static void
