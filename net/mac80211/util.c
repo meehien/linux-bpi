@@ -3394,6 +3394,7 @@ bool ieee80211_chandef_he_6ghz_oper(struct ieee80211_local *local,
 				ieee80211_channel_to_frequency(he_6ghz_oper->ccfs1,
 							       NL80211_BAND_6GHZ);
 		}
+		he_chandef.punctured = 0;
 	} else {
 		ieee80211_chandef_eht_oper((const void *)eht_oper->optional,
 					   &he_chandef);
