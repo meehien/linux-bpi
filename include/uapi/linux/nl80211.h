@@ -7805,6 +7805,12 @@ enum nl80211_feature_flags {
  *	beacons of a running channel switch and keeps its count. Where the
  *	link counts down no channel switch (no switch, a switch with a count
  *	of 0 or 1, or a color change), the command fails with -ESRCH.
+ * @NL80211_EXT_FEATURE_MBSSID_AP_REMOVAL: With
+ *	%NL80211_EXT_FEATURE_AP_REMOVAL_TIMER_OFFLOAD, the driver counts an AP
+ *	Removal Timer that a Reconfiguration Multi-Link element inside a
+ *	Nontransmitted BSSID Profile of the beacon of the transmitted BSSID
+ *	announces, for each removal that it accepts. A removal that it cannot
+ *	count fails with -EOPNOTSUPP at the beacon update that announces it.
  *
  * @NUM_NL80211_EXT_FEATURES: number of extended features.
  * @MAX_NL80211_EXT_FEATURES: highest extended feature index.
@@ -7906,6 +7912,7 @@ enum nl80211_ext_feature_index {
 	NL80211_EXT_FEATURE_AP_RESTRICTED_TWT,
 	NL80211_EXT_FEATURE_BTWT_ID31_COUNTDOWN,
 	NL80211_EXT_FEATURE_CSA_BEACON_UPDATE,
+	NL80211_EXT_FEATURE_MBSSID_AP_REMOVAL,
 
 	/* add new features before the definition below */
 	NUM_NL80211_EXT_FEATURES,
