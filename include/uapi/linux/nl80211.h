@@ -1410,7 +1410,9 @@
  * @NL80211_CMD_SET_TID_TO_LINK_MAPPING: Set the TID to Link Mapping for a
  *      non-AP MLD station. The %NL80211_ATTR_MLO_TTLM_DLINK and
  *      %NL80211_ATTR_MLO_TTLM_ULINK attributes are used to specify the
- *      TID to Link mapping for downlink/uplink traffic.
+ *      TID to Link mapping for downlink/uplink traffic. Without both
+ *	attributes, the station tears down its negotiated mapping and its
+ *	pending request.
  *	On an AP MLD interface, set the mapping that the AP MLD negotiated
  *	with the associated non-AP MLD whose MLD address %NL80211_ATTR_MAC
  *	holds. Without %NL80211_ATTR_MLO_TTLM_DLINK and
