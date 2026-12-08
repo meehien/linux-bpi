@@ -4121,7 +4121,10 @@ enum ieee80211_reconfig_type {
  * @params: the parameters that user space set
  * @start_tsf: TSF of the start of a service period, a multiple of 1024 us;
  *	the other service periods start a multiple of the TWT Wake Interval
- *	after it. 0 unless the driver sets it in the add_btwt callback; for 0
+ *	after it. For a schedule that mac80211 creates for a Demand TWT, the
+ *	first service period at the requested Target Wake Time, which the
+ *	driver keeps or moves by a multiple of the TWT Wake Interval; else 0
+ *	unless the driver sets it in the add_btwt callback; for 0
  *	mac80211 sets it after the callback to the first multiple of the TWT
  *	Wake Interval at or after the TSF of the link, which is the first
  *	service period of the schedule. When mac80211 adds the schedule again

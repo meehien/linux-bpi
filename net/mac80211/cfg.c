@@ -2243,6 +2243,8 @@ static int ieee80211_start_ap(struct wiphy *wiphy, struct net_device *dev,
 	link_conf->enable_beacon = true;
 	link_conf->allow_p2p_go_ps = sdata->vif.p2p;
 	link_conf->twt_responder = params->twt_responder;
+	WRITE_ONCE(link->u.ap.btwt_demand, params->btwt_demand);
+	WRITE_ONCE(link->u.ap.rtwt_demand, params->rtwt_demand);
 	link_conf->he_obss_pd = params->he_obss_pd;
 	link_conf->he_bss_color = params->beacon.he_bss_color;
 	link_conf->s1g_long_beacon_period = params->s1g_long_beacon_period;
@@ -2365,6 +2367,9 @@ static int ieee80211_change_beacon(struct wiphy *wiphy, struct net_device *dev,
 		return -ENOLINK;
 
 	link_conf = link->conf;
+
+	if (params->rtwt_demand >= 0)
+		WRITE_ONCE(link->u.ap.rtwt_demand, params->rtwt_demand);
 
 	if (params->csa_update)
 		return ieee80211_update_csa_beacons(sdata, link, params);
@@ -2553,6 +2558,8 @@ static int ieee80211_stop_ap(struct wiphy *wiphy, struct net_device *dev,
 	link_conf->fils_discovery.max_interval = 0;
 	link_conf->unsol_bcast_probe_resp_interval = 0;
 
+	WRITE_ONCE(link->u.ap.btwt_demand, false);
+	WRITE_ONCE(link->u.ap.rtwt_demand, false);
 	__sta_info_flush(sdata, true, link_id, NULL);
 	ieee80211_btwt_flush(link);
 
@@ -6811,6 +6818,7 @@ ieee80211_add_btwt(struct wiphy *wiphy, struct net_device *dev,
 	if (!link)
 		return -ENOLINK;
 
+	*start_tsf = 0;
 	return ieee80211_btwt_add(link, settings, start_tsf);
 }
 

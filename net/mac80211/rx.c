@@ -3713,16 +3713,23 @@ ieee80211_rx_h_mgmt_check(struct ieee80211_rx_data *rx)
 	return ieee80211_drop_unencrypted_mgmt(rx);
 }
 
+static bool ieee80211_rx_link_btwt(struct ieee80211_link_data *link)
+{
+	return rcu_access_pointer(link->u.ap.btwt) ||
+	       READ_ONCE(link->u.ap.btwt_demand) ||
+	       READ_ONCE(link->u.ap.rtwt_demand);
+}
+
 /* a frame of a non-AP MLD can be for the affiliated STA of another link */
 static bool ieee80211_rx_btwt(struct ieee80211_rx_data *rx)
 {
 	struct ieee80211_link_data *link;
 
 	if (!rx->sta->sta.mlo)
-		return rcu_access_pointer(rx->link->u.ap.btwt);
+		return ieee80211_rx_link_btwt(rx->link);
 
 	for_each_link_data_rcu(rx->sdata, link)
-		if (rcu_access_pointer(link->u.ap.btwt))
+		if (ieee80211_rx_link_btwt(link))
 			return true;
 
 	return false;

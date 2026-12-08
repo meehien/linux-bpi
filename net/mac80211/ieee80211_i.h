@@ -1272,6 +1272,14 @@ struct ieee80211_link_data_ap {
 	u64 btwt_del[32];
 	/* TSF at the end of the upload of the countdown template */
 	u64 btwt_tmpl_end;
+	/* create a schedule for the Demand TWT of a station */
+	bool btwt_demand;
+	/* create a restricted schedule for the Demand TWT of a station */
+	bool rtwt_demand;
+	/* IDs of the schedules created for a Demand TWT */
+	u32 btwt_demanded;
+	/* a list for each such schedule, so that its end cannot fail */
+	struct ieee80211_btwt_list *btwt_reserve[32];
 
 	struct ieee80211_btwt_id31 __rcu *btwt_id31;
 };
