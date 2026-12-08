@@ -1519,43 +1519,58 @@ ieee80211_assign_sta_prof_cntdwn(struct beacon_data *new,
 	       sizeof(new->sta_prof_cntdwn_offs));
 }
 
-struct ieee80211_mbssid_crit_update_lookup {
+struct ieee80211_mbssid_profile_lookup {
 	u8 bssid_index;
-	bool flag;
+	struct ieee80211_mbssid_profile *profile;
 };
 
 static bool
-ieee80211_mbssid_crit_update_find(struct ieee80211_mbssid_profile *profile,
-				  void *data)
+ieee80211_mbssid_profile_find(struct ieee80211_mbssid_profile *profile,
+			      void *data)
 {
-	struct ieee80211_mbssid_crit_update_lookup *lookup = data;
+	struct ieee80211_mbssid_profile_lookup *lookup = data;
 
 	if (profile->index->bssid_index != lookup->bssid_index)
 		return false;
 
-	lookup->flag = get_unaligned_le16(profile->capab) &
-		       WLAN_CAPABILITY_CRITICAL_UPDATE;
+	*lookup->profile = *profile;
 	return true;
+}
+
+static bool
+ieee80211_beacon_mbssid_profile(const struct beacon_data *beacon,
+				u8 bssid_index,
+				struct ieee80211_mbssid_profile *profile)
+{
+	struct ieee80211_mbssid_profile_lookup lookup = {
+		.bssid_index = bssid_index,
+		.profile = profile,
+	};
+	int i;
+
+	if (!beacon->mbssid_ies)
+		return false;
+
+	for (i = 0; i < beacon->mbssid_ies->cnt; i++) {
+		if (ieee80211_mbssid_profile_iter(beacon->mbssid_ies->elem[i].data,
+						  beacon->mbssid_ies->elem[i].len,
+						  ieee80211_mbssid_profile_find,
+						  &lookup))
+			return true;
+	}
+
+	return false;
 }
 
 static bool
 ieee80211_beacon_mbssid_has_crit_update(const struct beacon_data *beacon,
 					u8 bssid_index)
 {
-	struct ieee80211_mbssid_crit_update_lookup lookup = {
-		.bssid_index = bssid_index,
-	};
-	int i;
+	struct ieee80211_mbssid_profile profile;
 
-	for (i = 0; i < beacon->mbssid_ies->cnt; i++) {
-		if (ieee80211_mbssid_profile_iter(beacon->mbssid_ies->elem[i].data,
-						  beacon->mbssid_ies->elem[i].len,
-						  ieee80211_mbssid_crit_update_find,
-						  &lookup))
-			break;
-	}
-
-	return lookup.flag;
+	return ieee80211_beacon_mbssid_profile(beacon, bssid_index, &profile) &&
+	       (get_unaligned_le16(profile.capab) &
+		WLAN_CAPABILITY_CRITICAL_UPDATE);
 }
 
 static void
@@ -2426,6 +2441,31 @@ static void ieee80211_free_next_beacon(struct ieee80211_link_data *link)
 	link->u.ap.next_beacon = NULL;
 }
 
+static struct ieee80211_link_data *
+ieee80211_crit_update_beacon_link(struct ieee80211_link_data *link);
+
+/* The beacon of the transmitted BSSID no longer carries the profile of this
+ * nontransmitted BSSID, so the rest of the set goes on without it.
+ */
+static bool ieee80211_mbssid_link_left(struct ieee80211_link_data *link)
+{
+	struct ieee80211_mbssid_profile profile;
+	struct ieee80211_link_data *tx_link;
+	struct beacon_data *beacon;
+
+	if (!link->conf->nontransmitted)
+		return false;
+
+	tx_link = ieee80211_crit_update_beacon_link(link);
+	if (!tx_link)
+		return false;
+
+	beacon = sdata_dereference(tx_link->u.ap.beacon, tx_link->sdata);
+	return beacon &&
+	       !ieee80211_beacon_mbssid_profile(beacon, link->conf->bssid_index,
+						&profile);
+}
+
 static int ieee80211_stop_ap(struct wiphy *wiphy, struct net_device *dev,
 			     unsigned int link_id)
 {
@@ -2443,6 +2483,7 @@ static int ieee80211_stop_ap(struct wiphy *wiphy, struct net_device *dev,
 	struct ieee80211_bss_conf *link_conf = link->conf;
 	u64 changes = BSS_CHANGED_BEACON_ENABLED;
 	LIST_HEAD(keys);
+	bool mbssid_left;
 	bool last;
 
 	lockdep_assert_wiphy(local->hw.wiphy);
@@ -2503,6 +2544,7 @@ static int ieee80211_stop_ap(struct wiphy *wiphy, struct net_device *dev,
 	kfree(link_conf->ftmr_params);
 	link_conf->ftmr_params = NULL;
 
+	mbssid_left = ieee80211_mbssid_link_left(link);
 	link_conf->bssid_index = 0;
 	link_conf->nontransmitted = false;
 	link_conf->ema_ap = false;
@@ -2514,7 +2556,8 @@ static int ieee80211_stop_ap(struct wiphy *wiphy, struct net_device *dev,
 	__sta_info_flush(sdata, true, link_id, NULL);
 	ieee80211_btwt_flush(link);
 
-	ieee80211_stop_mbssid_link(sdata, link_conf);
+	if (!mbssid_left)
+		ieee80211_stop_mbssid_link(sdata, link_conf);
 	RCU_INIT_POINTER(link_conf->tx_bss_conf, NULL);
 
 	link_conf->enable_beacon = false;
