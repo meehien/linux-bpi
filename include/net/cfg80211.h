@@ -5778,7 +5778,8 @@ struct mgmt_frame_regs {
  * @del_link_station: Remove a link of a station.
  *
  * @set_hw_timestamp: Enable/disable HW timestamping of TM/FTM frames.
- * @set_ttlm: set the TID to link mapping.
+ * @set_ttlm: set the TID to link mapping. %NULL @params tears down the
+ *	negotiated mapping of a station and its pending request.
  * @set_sta_ttlm: for an AP MLD, set the negotiated TID-to-link mapping of the
  *	associated non-AP MLD with the given MLD address; %NULL @params sets
  *	the default mapping. See %NL80211_CMD_SET_TID_TO_LINK_MAPPING.

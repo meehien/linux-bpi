@@ -3230,17 +3230,26 @@ TRACE_EVENT(rdev_set_ttlm,
 	TP_STRUCT__entry(
 		WIPHY_ENTRY
 		NETDEV_ENTRY
+		__field(bool, teardown)
 		__array(u8, dlink, sizeof(u16) * 8)
 		__array(u8, ulink, sizeof(u16) * 8)
 	),
 	TP_fast_assign(
 		WIPHY_ASSIGN;
 		NETDEV_ASSIGN;
-		memcpy(__entry->dlink, params->dlink, sizeof(params->dlink));
-		memcpy(__entry->ulink, params->ulink, sizeof(params->ulink));
+		__entry->teardown = !params;
+		if (params) {
+			memcpy(__entry->dlink, params->dlink,
+			       sizeof(params->dlink));
+			memcpy(__entry->ulink, params->ulink,
+			       sizeof(params->ulink));
+		} else {
+			memset(__entry->dlink, 0, sizeof(__entry->dlink));
+			memset(__entry->ulink, 0, sizeof(__entry->ulink));
+		}
 	),
-	TP_printk(WIPHY_PR_FMT ", " NETDEV_PR_FMT,
-		  WIPHY_PR_ARG, NETDEV_PR_ARG)
+	TP_printk(WIPHY_PR_FMT ", " NETDEV_PR_FMT ", teardown: %d",
+		  WIPHY_PR_ARG, NETDEV_PR_ARG, __entry->teardown)
 );
 
 TRACE_EVENT(rdev_set_sta_ttlm,

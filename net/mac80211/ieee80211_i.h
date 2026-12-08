@@ -3235,6 +3235,7 @@ ieee80211_eht_cap_ie_to_sta_eht_cap(struct ieee80211_sub_if_data *sdata,
 				    struct link_sta_info *link_sta);
 int ieee80211_req_neg_ttlm(struct ieee80211_sub_if_data *sdata,
 			   struct cfg80211_ttlm_params *params);
+int ieee80211_req_neg_ttlm_teardown(struct ieee80211_sub_if_data *sdata);
 void ieee80211_mgd_sta_authorized(struct sta_info *sta);
 
 void ieee80211_check_wbrf_support(struct ieee80211_local *local);

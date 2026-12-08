@@ -6711,6 +6711,9 @@ ieee80211_set_ttlm(struct wiphy *wiphy, struct net_device *dev,
 
 	lockdep_assert_wiphy(sdata->local->hw.wiphy);
 
+	if (!params)
+		return ieee80211_req_neg_ttlm_teardown(sdata);
+
 	return ieee80211_req_neg_ttlm(sdata, params);
 }
 

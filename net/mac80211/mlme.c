@@ -8932,6 +8932,23 @@ int ieee80211_req_neg_ttlm(struct ieee80211_sub_if_data *sdata,
 	return 0;
 }
 
+int ieee80211_req_neg_ttlm_teardown(struct ieee80211_sub_if_data *sdata)
+{
+	struct ieee80211_if_managed *ifmgd = &sdata->u.mgd;
+
+	if (!ieee80211_vif_is_mld(&sdata->vif))
+		return -EINVAL;
+
+	if (!sdata->vif.neg_ttlm.valid && !ifmgd->neg_ttlm_req.valid)
+		return -ENOENT;
+
+	memset(&ifmgd->neg_ttlm_req, 0, sizeof(ifmgd->neg_ttlm_req));
+	wiphy_delayed_work_cancel(sdata->local->hw.wiphy,
+				  &ifmgd->neg_ttlm_timeout_work);
+	ieee80211_send_teardown_neg_ttlm(&sdata->vif);
+	return 0;
+}
+
 static void
 ieee80211_send_neg_ttlm_res(struct ieee80211_sub_if_data *sdata,
 			    enum ieee80211_neg_ttlm_res ttlm_res,

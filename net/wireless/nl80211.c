@@ -20203,9 +20203,12 @@ nl80211_set_ttlm(struct sk_buff *skb, struct genl_info *info)
 	if (!wdev->connected)
 		return -ENOLINK;
 
-	if (!info->attrs[NL80211_ATTR_MLO_TTLM_DLINK] ||
+	if (!info->attrs[NL80211_ATTR_MLO_TTLM_DLINK] !=
 	    !info->attrs[NL80211_ATTR_MLO_TTLM_ULINK])
 		return -EINVAL;
+
+	if (!info->attrs[NL80211_ATTR_MLO_TTLM_DLINK])
+		return rdev_set_ttlm(rdev, dev, NULL);
 
 	nla_memcpy(params.dlink,
 		   info->attrs[NL80211_ATTR_MLO_TTLM_DLINK],
