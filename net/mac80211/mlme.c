@@ -2908,6 +2908,51 @@ void ieee80211_send_4addr_nullfunc(struct ieee80211_local *local,
 }
 
 /* spectrum management related things */
+ktime_t ieee80211_sta_csa_bound(struct ieee80211_link_data *link)
+{
+	if (!link->conf->csa_active)
+		return 0;
+
+	if (link->u.mgd.csa.max_switch_end)
+		return link->u.mgd.csa.max_switch_end;
+
+	if (!link->u.mgd.csa.max_switch_tu)
+		return 0;
+
+	return ktime_add(link->u.mgd.csa.time,
+			 ieee80211_tu_to_ktime(link->u.mgd.csa.max_switch_tu));
+}
+
+static ktime_t ieee80211_sta_csa_deadline(struct ieee80211_link_data *link)
+{
+	if (ieee80211_link_reservation_waits(link) ||
+	    (ieee80211_vif_is_mld(&link->sdata->vif) &&
+	     link->u.mgd.csa.waiting_bcn))
+		return ieee80211_sta_csa_bound(link);
+
+	return 0;
+}
+
+static void ieee80211_sta_csa_remove_arm(struct ieee80211_sub_if_data *sdata)
+{
+	struct ieee80211_link_data *link;
+	ktime_t now = ktime_get_boottime();
+	ktime_t deadline, next = 0;
+
+	for_each_link_data(sdata, link) {
+		deadline = ieee80211_sta_csa_deadline(link);
+		if (deadline && (!next || ktime_before(deadline, next)))
+			next = deadline;
+	}
+
+	if (!next)
+		return;
+
+	wiphy_hrtimer_work_queue(sdata->local->hw.wiphy,
+				 &sdata->u.mgd.csa_remove_work,
+				 ktime_after(next, now) ? ktime_sub(next, now) : 0);
+}
+
 static bool ieee80211_sta_csa_block_link(struct ieee80211_link_data *link)
 {
 	struct ieee80211_sub_if_data *sdata = link->sdata;
@@ -2920,11 +2965,54 @@ static bool ieee80211_sta_csa_block_link(struct ieee80211_link_data *link)
 
 	for_each_link_data(sdata, other) {
 		if (other != link && !other->conf->csa_active &&
+		    !other->conf->tx_blocked &&
 		    ieee80211_vif_link_active(&sdata->vif, other->link_id))
 			return true;
 	}
 
 	return false;
+}
+
+static void ieee80211_sta_csa_block(struct ieee80211_link_data *link)
+{
+	link->u.mgd.csa.blocked_tx = true;
+
+	if (link->conf->tx_blocked || ieee80211_sta_csa_block_link(link))
+		ieee80211_link_set_tx_blocked(link, true);
+	else
+		ieee80211_vif_block_queues_csa(link->sdata);
+}
+
+/*
+ * The AP left the channel, which other interfaces (the AP of a repeater)
+ * share and which they can leave only with this link.
+ */
+static void ieee80211_sta_csa_wait_chanctx(struct ieee80211_link_data *link)
+{
+	if (!ieee80211_link_reservation_waits(link))
+		return;
+
+	ieee80211_sta_csa_block(link);
+	ieee80211_sta_csa_remove_arm(link->sdata);
+}
+
+static void ieee80211_sta_csa_links_gone(struct ieee80211_sub_if_data *sdata,
+					 u16 links)
+{
+	sdata->u.mgd.csa_removed_links |= links;
+	wiphy_hrtimer_work_queue(sdata->local->hw.wiphy,
+				 &sdata->u.mgd.csa_remove_work, 0);
+}
+
+static void ieee80211_sta_csa_failed(struct ieee80211_link_data *link)
+{
+	struct ieee80211_sub_if_data *sdata = link->sdata;
+
+	if (ieee80211_vif_is_mld(&sdata->vif) && ieee80211_sta_csa_bound(link))
+		ieee80211_sta_csa_links_gone(sdata, BIT(link->link_id));
+	else
+		wiphy_work_queue(sdata->local->hw.wiphy,
+				 &sdata->u.mgd.csa_connection_drop_work);
 }
 
 static void ieee80211_csa_switch_work(struct wiphy *wiphy,
@@ -3005,24 +3093,26 @@ static void ieee80211_csa_switch_work(struct wiphy *wiphy,
 		ret = ieee80211_link_use_reserved_context(link);
 		if (ret) {
 			link_info(link,
-				  "failed to use reserved channel context, disconnecting (err=%d)\n",
+				  "failed to use reserved channel context (err=%d)\n",
 				  ret);
-			wiphy_work_queue(sdata->local->hw.wiphy,
-					 &ifmgd->csa_connection_drop_work);
+			ieee80211_sta_csa_failed(link);
+			return;
 		}
+
+		ieee80211_sta_csa_wait_chanctx(link);
 		return;
 	}
 
 	if (!ieee80211_chanreq_identical(&link->conf->chanreq,
 					 &link->csa.chanreq)) {
 		link_info(link,
-			  "failed to finalize channel switch, disconnecting\n");
-		wiphy_work_queue(sdata->local->hw.wiphy,
-				 &ifmgd->csa_connection_drop_work);
+			  "failed to finalize channel switch\n");
+		ieee80211_sta_csa_failed(link);
 		return;
 	}
 
 	link->u.mgd.csa.waiting_bcn = true;
+	ieee80211_sta_csa_remove_arm(sdata);
 
 	/*
 	 * The next beacon really should always be different, so this should
@@ -3068,21 +3158,19 @@ static void ieee80211_csa_switch_work(struct wiphy *wiphy,
 }
 
 /*
- * Another link that still waits under Channel Switch Mode 1 keeps the
- * interface TX block, or takes the block of its own link where it can.
+ * Another link that still waits under Channel Switch Mode 1, or that goes,
+ * keeps the interface TX block, or takes the block of its own link where it
+ * can.
  */
-static void ieee80211_sta_csa_unblock(struct ieee80211_link_data *link)
+static void ieee80211_sta_csa_unblock_vif(struct ieee80211_sub_if_data *sdata)
 {
-	struct ieee80211_sub_if_data *sdata = link->sdata;
 	struct ieee80211_link_data *other;
 	bool vif_blocked = false;
 
-	link->u.mgd.csa.blocked_tx = false;
-	ieee80211_link_set_tx_blocked(link, false);
-
 	for_each_link_data(sdata, other) {
-		if (!other->conf->csa_active || !other->u.mgd.csa.blocked_tx ||
-		    other->conf->tx_blocked)
+		if (!(sdata->u.mgd.csa_removed_links & BIT(other->link_id)) &&
+		    (!other->conf->csa_active || !other->u.mgd.csa.blocked_tx ||
+		     other->conf->tx_blocked))
 			continue;
 
 		if (ieee80211_sta_csa_block_link(other))
@@ -3091,8 +3179,17 @@ static void ieee80211_sta_csa_unblock(struct ieee80211_link_data *link)
 			vif_blocked = true;
 	}
 
-	if (!vif_blocked)
+	if (vif_blocked)
+		ieee80211_vif_block_queues_csa(sdata);
+	else
 		ieee80211_vif_unblock_queues_csa(sdata);
+}
+
+static void ieee80211_sta_csa_unblock(struct ieee80211_link_data *link)
+{
+	link->u.mgd.csa.blocked_tx = false;
+	ieee80211_link_set_tx_blocked(link, false);
+	ieee80211_sta_csa_unblock_vif(link->sdata);
 }
 
 static void ieee80211_chswitch_post_beacon(struct ieee80211_link_data *link)
@@ -3175,7 +3272,8 @@ void ieee80211_chswitch_done(struct ieee80211_vif *vif, bool success,
 EXPORT_SYMBOL(ieee80211_chswitch_done);
 
 static void
-ieee80211_sta_abort_chanswitch(struct ieee80211_link_data *link)
+ieee80211_sta_abort_chanswitch(struct ieee80211_link_data *link,
+			       bool keep_blocked)
 {
 	struct ieee80211_sub_if_data *sdata = link->sdata;
 	struct ieee80211_local *local = sdata->local;
@@ -3185,11 +3283,12 @@ ieee80211_sta_abort_chanswitch(struct ieee80211_link_data *link)
 	if (!local->ops->abort_channel_switch)
 		return;
 
-	if (rcu_access_pointer(link->conf->chanctx_conf))
+	if (link->reserved_chanctx)
 		ieee80211_link_unreserve_chanctx(link);
 
 	link->conf->csa_active = false;
-	ieee80211_sta_csa_unblock(link);
+	if (!keep_blocked)
+		ieee80211_sta_csa_unblock(link);
 
 	drv_abort_channel_switch(link);
 }
@@ -3205,6 +3304,7 @@ static u8 ieee80211_mgd_ap_mld_id(const struct ieee802_11_elems *elems)
 struct sta_csa_rnr_iter_data {
 	struct ieee80211_link_data *link;
 	struct ieee80211_channel *chan;
+	u8 op_class;
 	u8 mld_id;
 };
 
@@ -3251,6 +3351,7 @@ ieee80211_sta_csa_rnr_iter(void *_data, u8 type,
 
 	center_freq = ieee80211_channel_to_frequency(info->channel, band);
 	data->chan = ieee80211_get_channel(sdata->local->hw.wiphy, center_freq);
+	data->op_class = info->op_class;
 
 	return RNR_ITER_BREAK;
 }
@@ -3303,7 +3404,220 @@ ieee80211_sta_other_link_csa_disappeared(struct ieee80211_link_data *link,
 	 * detect that.
 	 */
 	if (data.chan != link->csa.chanreq.oper.chan)
-		ieee80211_sta_abort_chanswitch(link);
+		ieee80211_sta_abort_chanswitch(link, false);
+}
+
+/* the beacon on the new channel gives the width */
+static void
+ieee80211_sta_csa_rnr_chandef(struct ieee80211_link_data *link,
+			      struct sta_csa_rnr_iter_data *data,
+			      struct cfg80211_chan_def *chandef)
+{
+	struct wiphy *wiphy = link->sdata->local->hw.wiphy;
+
+	if (ieee80211_operating_class_to_chandef(data->op_class, data->chan,
+						 chandef) &&
+	    cfg80211_chandef_get_width(chandef) <=
+	    cfg80211_chandef_get_width(&link->conf->chanreq.oper) &&
+	    cfg80211_chandef_usable(wiphy, chandef, IEEE80211_CHAN_DISABLED))
+		return;
+
+	cfg80211_chandef_create(chandef, data->chan,
+				link->u.mgd.conn.mode >= IEEE80211_CONN_MODE_HT ?
+				NL80211_CHAN_HT20 : NL80211_CHAN_NO_HT);
+}
+
+static int ieee80211_sta_csa_start(struct ieee80211_link_data *link,
+				   struct ieee80211_csa_ie *csa_ie,
+				   struct ieee80211_channel_switch *ch_switch,
+				   struct ieee80211_chanctx *chanctx,
+				   bool software)
+{
+	struct ieee80211_sub_if_data *sdata = link->sdata;
+	struct ieee80211_local *local = sdata->local;
+	u32 csa_time_tu;
+	ktime_t now;
+	int err;
+
+	err = drv_pre_channel_switch(sdata, ch_switch);
+	if (err) {
+		link_info(link, "preparing for channel switch failed (err=%d)\n",
+			  err);
+		return err;
+	}
+
+	link->u.mgd.csa.ap_chandef = csa_ie->chanreq.ap;
+
+	link->csa.chanreq.oper = csa_ie->chanreq.oper;
+	ieee80211_set_chanreq_ap(sdata, &link->csa.chanreq, &link->u.mgd.conn,
+				 &csa_ie->chanreq.ap);
+
+	if (chanctx) {
+		err = ieee80211_link_reserve_chanctx(link, &link->csa.chanreq,
+						     chanctx->mode, false);
+		if (err) {
+			link_info(link,
+				  "failed to reserve channel context for channel switch (err=%d)\n",
+				  err);
+			return err;
+		}
+	}
+
+	link->conf->csa_active = true;
+	if (chanctx)
+		ieee80211_chanctx_finalize_waiting(local,
+						   link->reserved_chanctx);
+
+	link->u.mgd.csa.ignored_same_chan = false;
+	link->u.mgd.beacon_crc_valid = false;
+	link->u.mgd.csa.blocked_tx = csa_ie->mode;
+	link->u.mgd.csa.max_switch_tu = csa_ie->max_switch_time;
+	link->u.mgd.csa.max_switch_end = 0;
+
+	if (csa_ie->mode)
+		ieee80211_sta_csa_block(link);
+
+	cfg80211_ch_switch_started_notify(sdata->dev, &csa_ie->chanreq.oper,
+					  link->link_id, csa_ie->count,
+					  csa_ie->mode);
+
+	/* we may have to handle timeout for deactivated link in software */
+	now = ktime_get_boottime();
+	csa_time_tu = (max_t(int, csa_ie->count, 1) - 1) *
+		      link->conf->beacon_int;
+	link->u.mgd.csa.time = now + ieee80211_tu_to_ktime(csa_time_tu);
+
+	if (!software && local->ops->channel_switch &&
+	    ieee80211_vif_link_active(&sdata->vif, link->link_id)) {
+		/*
+		 * Use driver's channel switch callback, the driver will
+		 * later call ieee80211_chswitch_done(). It may deactivate
+		 * the link as well, we handle that elsewhere and queue
+		 * the csa.switch_work for the calculated time then.
+		 */
+		drv_channel_switch(local, sdata, ch_switch);
+		return 0;
+	}
+
+	/* channel switch handled in software */
+	wiphy_hrtimer_work_queue(local->hw.wiphy,
+				 &link->u.mgd.csa.switch_work,
+				 link->u.mgd.csa.time - now);
+	return 0;
+}
+
+static int ieee80211_sta_csa_retarget(struct ieee80211_link_data *link,
+				      struct ieee80211_csa_ie *csa_ie,
+				      struct ieee80211_channel_switch *ch_switch)
+{
+	const struct cfg80211_chan_def *oper = &csa_ie->chanreq.oper;
+	struct ieee80211_sub_if_data *sdata = link->sdata;
+	struct ieee80211_local *local = sdata->local;
+	struct ieee80211_chanctx_conf *conf;
+	struct ieee80211_chanctx *chanctx;
+
+	/* the first switch cannot be cancelled */
+	if (local->ops->channel_switch && !local->ops->abort_channel_switch)
+		return -EOPNOTSUPP;
+
+	conf = wiphy_dereference(local->hw.wiphy, link->conf->chanctx_conf);
+	if (!conf)
+		return -ENOLINK;
+
+	if (oper->chan->band != link->conf->chanreq.oper.chan->band)
+		return -EINVAL;
+
+	if (!cfg80211_chandef_usable(local->hw.wiphy, oper,
+				     IEEE80211_CHAN_DISABLED))
+		return -EINVAL;
+
+	chanctx = container_of(conf, struct ieee80211_chanctx, conf);
+
+	link_info(link, "AP moves the link again, to %d MHz\n",
+		  oper->chan->center_freq);
+
+	ieee80211_sta_abort_chanswitch(link, true);
+	link->u.mgd.csa.waiting_bcn = false;
+	if (!csa_ie->mode)
+		ieee80211_sta_csa_unblock(link);
+
+	ch_switch->block_tx = csa_ie->mode;
+	ch_switch->chandef = *oper;
+	ch_switch->count = csa_ie->count;
+	ch_switch->delay = csa_ie->max_switch_time;
+
+	/* no beacon of the link has a CSA from which the driver can time it */
+	return ieee80211_sta_csa_start(link, csa_ie, ch_switch, chanctx, true);
+}
+
+/*
+ * An AP MLD reports a link that is not back on its new channel yet in the
+ * per-STA profile (Max Channel Switch Time) and in the RNR (the channel it
+ * switched to, or a later one) of its other links.
+ */
+static void
+ieee80211_sta_csa_wait_other_link(struct ieee80211_link_data *link,
+				  struct ieee802_11_elems *full_elems,
+				  struct ieee802_11_elems *csa_elems,
+				  const struct ieee80211_csa_ie *announced,
+				  struct ieee80211_channel_switch *ch_switch)
+{
+	struct ieee80211_sub_if_data *sdata = link->sdata;
+	struct sta_csa_rnr_iter_data data = {
+		.link = link,
+	};
+	struct ieee80211_csa_ie target = {};
+	ktime_t end = 0;
+	u32 tu;
+
+	/* a new value counts from the frame that carries it, 0 is no bound */
+	if (csa_elems && csa_elems->max_channel_switch_time) {
+		tu = get_unaligned_le24(csa_elems->max_channel_switch_time);
+		if (!tu)
+			link->u.mgd.csa.max_switch_end = 0;
+		else if (tu != link->u.mgd.csa.max_switch_tu)
+			link->u.mgd.csa.max_switch_end =
+				ktime_add(ktime_get_boottime(),
+					  ieee80211_tu_to_ktime(tu));
+		link->u.mgd.csa.max_switch_tu = tu;
+	} else {
+		end = ieee80211_sta_csa_deadline(link);
+	}
+
+	/* while the switch is still announced, the RNR can name the old channel */
+	if (announced) {
+		target = *announced;
+	} else {
+		if (full_elems->ml_basic) {
+			data.mld_id = ieee80211_mgd_ap_mld_id(full_elems);
+			cfg80211_iter_rnr(full_elems->ie_start,
+					  full_elems->total_len,
+					  ieee80211_sta_csa_rnr_iter, &data);
+		}
+		if (!data.chan)
+			goto arm;
+		ieee80211_sta_csa_rnr_chandef(link, &data,
+					      &target.chanreq.oper);
+		target.chanreq.ap = target.chanreq.oper;
+		target.mode = link->u.mgd.csa.blocked_tx;
+	}
+
+	if (target.chanreq.oper.chan != link->conf->chanreq.oper.chan) {
+		target.max_switch_time = link->u.mgd.csa.max_switch_tu;
+		if (!ieee80211_sta_csa_retarget(link, &target, ch_switch)) {
+			if (!announced)
+				link->u.mgd.csa.max_switch_end = end;
+			return;
+		}
+
+		link_info(link, "cannot follow the link to %d MHz, removing it\n",
+			  target.chanreq.oper.chan->center_freq);
+		ieee80211_sta_csa_links_gone(sdata, BIT(link->link_id));
+		return;
+	}
+
+arm:
+	ieee80211_sta_csa_remove_arm(sdata);
 }
 
 enum ieee80211_csa_source {
@@ -3331,8 +3645,6 @@ ieee80211_sta_process_chanswitch(struct ieee80211_link_data *link,
 		.timestamp = timestamp,
 		.device_timestamp = device_timestamp,
 	};
-	u32 csa_time_tu;
-	ktime_t now;
 	int res;
 
 	lockdep_assert_wiphy(local->hw.wiphy);
@@ -3396,7 +3708,7 @@ ieee80211_sta_process_chanswitch(struct ieee80211_link_data *link,
 				 * so we'll get to the check below.
 				 */
 			} else if (res) {
-				ieee80211_sta_abort_chanswitch(link);
+				ieee80211_sta_abort_chanswitch(link, false);
 				return;
 			} else {
 				drv_channel_switch_rx_beacon(sdata, &ch_switch);
@@ -3406,8 +3718,16 @@ ieee80211_sta_process_chanswitch(struct ieee80211_link_data *link,
 		case IEEE80211_CSA_SOURCE_OTHER_LINK:
 			/* active link: we want to see the beacon to continue */
 			if (ieee80211_vif_link_active(&sdata->vif,
-						      link->link_id))
+						      link->link_id)) {
+				if (link->u.mgd.csa.waiting_bcn)
+					ieee80211_sta_csa_wait_other_link(link,
+									  full_elems,
+									  csa_elems,
+									  res ? NULL :
+									  &csa_ie,
+									  &ch_switch);
 				return;
+			}
 
 			/* switch work ran, so just complete the process */
 			if (link->u.mgd.csa.waiting_bcn) {
@@ -3524,65 +3844,9 @@ ieee80211_sta_process_chanswitch(struct ieee80211_link_data *link,
 		goto drop_connection;
 	}
 
-	if (drv_pre_channel_switch(sdata, &ch_switch)) {
-		link_info(link,
-			  "preparing for channel switch failed, disconnecting\n");
-		goto drop_connection;
-	}
-
-	link->u.mgd.csa.ap_chandef = csa_ie.chanreq.ap;
-
-	link->csa.chanreq.oper = csa_ie.chanreq.oper;
-	ieee80211_set_chanreq_ap(sdata, &link->csa.chanreq, &link->u.mgd.conn,
-				 &csa_ie.chanreq.ap);
-
-	if (chanctx) {
-		res = ieee80211_link_reserve_chanctx(link, &link->csa.chanreq,
-						     chanctx->mode, false);
-		if (res) {
-			link_info(link,
-				  "failed to reserve channel context for channel switch, disconnecting (err=%d)\n",
-				  res);
-			goto drop_connection;
-		}
-	}
-
-	link->conf->csa_active = true;
-	link->u.mgd.csa.ignored_same_chan = false;
-	link->u.mgd.beacon_crc_valid = false;
-	link->u.mgd.csa.blocked_tx = csa_ie.mode;
-
-	if (csa_ie.mode && ieee80211_sta_csa_block_link(link))
-		ieee80211_link_set_tx_blocked(link, true);
-	else if (csa_ie.mode)
-		ieee80211_vif_block_queues_csa(sdata);
-
-	cfg80211_ch_switch_started_notify(sdata->dev, &csa_ie.chanreq.oper,
-					  link->link_id, csa_ie.count,
-					  csa_ie.mode);
-
-	/* we may have to handle timeout for deactivated link in software */
-	now = ktime_get_boottime();
-	csa_time_tu = (max_t(int, csa_ie.count, 1) - 1) * link->conf->beacon_int;
-	link->u.mgd.csa.time = now + ieee80211_tu_to_ktime(csa_time_tu);
-
-	if (ieee80211_vif_link_active(&sdata->vif, link->link_id) &&
-	    local->ops->channel_switch) {
-		/*
-		 * Use driver's channel switch callback, the driver will
-		 * later call ieee80211_chswitch_done(). It may deactivate
-		 * the link as well, we handle that elsewhere and queue
-		 * the csa.switch_work for the calculated time then.
-		 */
-		drv_channel_switch(local, sdata, &ch_switch);
+	if (!ieee80211_sta_csa_start(link, &csa_ie, &ch_switch, chanctx, false))
 		return;
-	}
 
-	/* channel switch handled in software */
-	wiphy_hrtimer_work_queue(local->hw.wiphy,
-				 &link->u.mgd.csa.switch_work,
-				 link->u.mgd.csa.time - now);
-	return;
  drop_connection:
 	/*
 	 * This is just so that the disconnect flow will know that
@@ -4739,7 +5003,7 @@ static void ieee80211_set_disassoc(struct ieee80211_sub_if_data *sdata,
 			if (WARN_ON_ONCE(!link))
 				continue;
 
-			if (link->u.mgd.csa.blocked_tx)
+			if (link->u.mgd.csa.blocked_tx || link->conf->tx_blocked)
 				continue;
 
 			tx_link_found = true;
@@ -4927,6 +5191,10 @@ static void ieee80211_set_disassoc(struct ieee80211_sub_if_data *sdata,
 	sdata->u.mgd.removed_links = 0;
 	wiphy_hrtimer_work_cancel(sdata->local->hw.wiphy,
 				  &sdata->u.mgd.ml_reconf_work);
+
+	sdata->u.mgd.csa_removed_links = 0;
+	wiphy_hrtimer_work_cancel(sdata->local->hw.wiphy,
+				  &sdata->u.mgd.csa_remove_work);
 
 	wiphy_work_cancel(sdata->local->hw.wiphy,
 			  &ifmgd->teardown_ttlm_work);
@@ -7993,6 +8261,95 @@ out:
 		__ieee80211_disconnect(sdata);
 }
 
+static void ieee80211_sta_csa_links_remove(struct ieee80211_sub_if_data *sdata,
+					   u16 removed_links)
+{
+	struct cfg80211_ml_reconf_req req = {
+		.rem_links = removed_links,
+		.link_id = -1,
+	};
+	struct ieee80211_link_data *link;
+	int err;
+
+	for_each_link_data(sdata, link) {
+		if (!(removed_links & BIT(link->link_id)))
+			continue;
+
+		/* the link did not hear its AP on the new channel: no TX there */
+		ieee80211_link_set_tx_blocked(link, true);
+		if (link->reserved_chanctx)
+			ieee80211_link_unreserve_chanctx(link);
+		link->conf->csa_active = false;
+		link->u.mgd.csa.blocked_tx = false;
+	}
+
+	sdata->u.mgd.csa_removed_links |= removed_links;
+	ieee80211_sta_csa_unblock_vif(sdata);
+
+	err = ieee80211_mgd_assoc_ml_reconf(sdata, &req);
+	if (!err) {
+		sdata->u.mgd.csa_removed_links &= ~removed_links;
+		ieee80211_sta_csa_unblock_vif(sdata);
+		return;
+	}
+
+	/* another ML reconfiguration ends with its response or a disconnect */
+	if (err == -EBUSY) {
+		wiphy_hrtimer_work_queue(sdata->local->hw.wiphy,
+					 &sdata->u.mgd.csa_remove_work,
+					 ms_to_ktime(jiffies_to_msecs(
+						IEEE80211_ASSOC_TIMEOUT_SHORT)));
+		return;
+	}
+
+	sdata_info(sdata,
+		   "cannot request the removal of links 0x%x (%d), disconnecting\n",
+		   removed_links, err);
+	__ieee80211_disconnect(sdata);
+}
+
+static void ieee80211_csa_remove_work(struct wiphy *wiphy,
+				      struct wiphy_work *work)
+{
+	struct ieee80211_sub_if_data *sdata =
+		container_of(work, struct ieee80211_sub_if_data,
+			     u.mgd.csa_remove_work.work);
+	struct ieee80211_link_data *link;
+	ktime_t now = ktime_get_boottime();
+	u16 removed_links;
+	ktime_t deadline;
+
+	removed_links = sdata->u.mgd.csa_removed_links;
+	sdata->u.mgd.csa_removed_links = 0;
+
+	for_each_link_data(sdata, link) {
+		deadline = ieee80211_sta_csa_deadline(link);
+		if (!deadline || ktime_before(now, deadline))
+			continue;
+
+		if (!ieee80211_vif_is_mld(&sdata->vif)) {
+			link_info(link,
+				  "other interfaces stay on the old channel, disconnecting\n");
+			__ieee80211_disconnect(sdata);
+			return;
+		}
+
+		link_info(link, "%s, removing the link\n",
+			  link->u.mgd.csa.waiting_bcn ?
+			  "no beacon on the new channel" :
+			  "other interfaces stay on the old channel");
+		removed_links |= BIT(link->link_id);
+	}
+
+	if (removed_links & sdata->vif.valid_links)
+		ieee80211_sta_csa_links_remove(sdata, removed_links &
+						      sdata->vif.valid_links);
+	else if (removed_links)
+		ieee80211_sta_csa_unblock_vif(sdata);
+
+	ieee80211_sta_csa_remove_arm(sdata);
+}
+
 static void ieee80211_ml_reconfiguration(struct ieee80211_sub_if_data *sdata,
 					 struct ieee802_11_elems *elems)
 {
@@ -9976,6 +10333,8 @@ void ieee80211_sta_setup_sdata(struct ieee80211_sub_if_data *sdata)
 				ieee80211_tdls_peer_del_work);
 	wiphy_hrtimer_work_init(&ifmgd->ml_reconf_work,
 				ieee80211_ml_reconf_work);
+	wiphy_hrtimer_work_init(&ifmgd->csa_remove_work,
+				ieee80211_csa_remove_work);
 	wiphy_delayed_work_init(&ifmgd->reconf.wk,
 				ieee80211_ml_sta_reconf_timeout);
 	timer_setup(&ifmgd->timer, ieee80211_sta_timer, 0);

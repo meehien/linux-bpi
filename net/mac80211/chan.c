@@ -1868,6 +1868,10 @@ bool ieee80211_link_reservation_held(struct ieee80211_link_data *link)
 
 static bool ieee80211_link_reservation_can_wait(struct ieee80211_link_data *link)
 {
+	/* a station link is ready, and its wait is bounded */
+	if (link->sdata->vif.type == NL80211_IFTYPE_STATION)
+		return link->reserved_ready && ieee80211_sta_csa_bound(link);
+
 	return link->csa.cac && link->conf->csa_active && !link->reserved_ready;
 }
 
@@ -1895,6 +1899,15 @@ static bool ieee80211_chanctx_waits(struct ieee80211_local *local,
 	}
 
 	return waits;
+}
+
+bool ieee80211_link_reservation_waits(struct ieee80211_link_data *link)
+{
+	lockdep_assert_wiphy(link->sdata->local->hw.wiphy);
+
+	return link->reserved_chanctx && link->reserved_ready &&
+	       ieee80211_chanctx_waits(link->sdata->local,
+				       link->reserved_chanctx);
 }
 
 /* a context whose links wait leaves the others free to switch */
@@ -2316,6 +2329,10 @@ void __ieee80211_link_release_channel(struct ieee80211_link_data *link,
 
 		ieee80211_link_unreserve_chanctx(link);
 	}
+
+	if (ctx->replace_state == IEEE80211_CHANCTX_WILL_BE_REPLACED &&
+	    ieee80211_chanctx_waits(local, ctx->replace_ctx))
+		use_reserved_switch = true;
 
 	ieee80211_assign_link_chanctx(link, NULL, false);
 	if (ieee80211_chanctx_refcount(local, ctx) == 0 &&

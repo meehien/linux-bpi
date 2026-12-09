@@ -674,6 +674,9 @@ struct ieee80211_if_managed {
 	struct wiphy_hrtimer_work ml_reconf_work;
 	u16 removed_links;
 
+	struct wiphy_hrtimer_work csa_remove_work;
+	u16 csa_removed_links;
+
 	/* TID-to-link mapping support */
 	struct wiphy_hrtimer_work ttlm_work;
 	struct ieee80211_adv_ttlm_info ttlm_info;
@@ -1111,6 +1114,8 @@ struct ieee80211_link_data_managed {
 		struct cfg80211_chan_def ap_chandef;
 		struct ieee80211_parsed_tpe tpe;
 		ktime_t time;
+		u32 max_switch_tu;
+		ktime_t max_switch_end;
 		bool waiting_bcn;
 		bool ignored_same_chan;
 		bool blocked_tx;
@@ -3113,6 +3118,8 @@ ieee80211_link_reserve_chanctx(struct ieee80211_link_data *link,
 int __must_check
 ieee80211_link_use_reserved_context(struct ieee80211_link_data *link);
 void ieee80211_link_unreserve_chanctx(struct ieee80211_link_data *link);
+bool ieee80211_link_reservation_waits(struct ieee80211_link_data *link);
+ktime_t ieee80211_sta_csa_bound(struct ieee80211_link_data *link);
 
 int __must_check
 ieee80211_link_change_chanreq(struct ieee80211_link_data *link,
