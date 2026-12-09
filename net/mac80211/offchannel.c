@@ -833,13 +833,13 @@ int ieee80211_mgmt_tx(struct wiphy *wiphy, struct wireless_dev *wdev,
 {
 	struct ieee80211_sub_if_data *sdata = IEEE80211_WDEV_TO_SUB_IF(wdev);
 	struct ieee80211_local *local = sdata->local;
-	struct ieee80211_link_data *link = &sdata->deflink;
+	struct ieee80211_link_data *link = &sdata->deflink, *sa_link;
 	struct sk_buff *skb;
 	struct sta_info *sta = NULL;
 	const struct ieee80211_mgmt *mgmt = (void *)params->buf;
 	bool need_offchan = false;
 	bool mlo_sta = false;
-	int link_id = -1;
+	int link_id = -1, sa_link_id = -1;
 	u32 flags;
 	int ret;
 	u8 *data;
@@ -972,6 +972,7 @@ int ieee80211_mgmt_tx(struct wiphy *wiphy, struct wireless_dev *wdev,
 			}
 
 			if (ether_addr_equal(conf->addr, mgmt->sa)) {
+				sa_link_id = i;
 				/* If userspace requested Tx on a specific link
 				 * use the same link id if the link bss is matching
 				 * the requested chan.
@@ -1002,6 +1003,20 @@ int ieee80211_mgmt_tx(struct wiphy *wiphy, struct wireless_dev *wdev,
 		goto out_unlock;
 	}
 
+	if (link_id >= 0)
+		link = wiphy_dereference(local->hw.wiphy, sdata->link[link_id]);
+
+	/* a frame that no link is pinned for goes on the link of its address */
+	sa_link = link;
+	if (link_id < 0 && sa_link_id >= 0)
+		sa_link = wiphy_dereference(local->hw.wiphy,
+					    sdata->link[sa_link_id]);
+
+	if (!need_offchan && sa_link && sa_link->conf->tx_blocked) {
+		ret = -EBUSY;
+		goto out_unlock;
+	}
+
 	skb = dev_alloc_skb(local->hw.extra_tx_headroom + params->len);
 	if (!skb) {
 		ret = -ENOMEM;
@@ -1010,9 +1025,6 @@ int ieee80211_mgmt_tx(struct wiphy *wiphy, struct wireless_dev *wdev,
 	skb_reserve(skb, local->hw.extra_tx_headroom);
 
 	data = skb_put_data(skb, params->buf, params->len);
-
-	if (link_id >= 0)
-		link = wiphy_dereference(local->hw.wiphy, sdata->link[link_id]);
 
 	/* Update CSA counters */
 	if (link && link->conf->csa_active &&

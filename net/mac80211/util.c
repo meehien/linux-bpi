@@ -1893,6 +1893,10 @@ static void ieee80211_reconfig_ap_links(struct ieee80211_local *local,
 		if (rcu_access_pointer(link->u.ap.beacon))
 			drv_start_ap(local, sdata, link->conf);
 
+		if (link->conf->tx_blocked)
+			ieee80211_link_info_change_notify(sdata, link,
+							  BSS_CHANGED_TX_BLOCKED);
+
 		if (!link->conf->enable_beacon)
 			continue;
 
@@ -2236,6 +2240,10 @@ int ieee80211_reconfig(struct ieee80211_local *local)
 				if (rcu_access_pointer(sdata->deflink.u.ap.beacon))
 					drv_start_ap(local, sdata,
 						     sdata->deflink.conf);
+
+				if (sdata->vif.bss_conf.tx_blocked)
+					ieee80211_bss_info_change_notify(sdata,
+						BSS_CHANGED_TX_BLOCKED);
 			}
 			fallthrough;
 		case NL80211_IFTYPE_MESH_POINT:

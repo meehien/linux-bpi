@@ -1814,6 +1814,32 @@ static bool ieee80211_queue_skb(struct ieee80211_local *local,
 	return true;
 }
 
+/* a frame of an MLD peer with no fixed link is for the driver to place */
+static bool ieee80211_tx_link_blocked(struct ieee80211_sub_if_data *sdata,
+				      struct sta_info *sta,
+				      struct ieee80211_tx_info *info)
+{
+	unsigned int link_id = u32_get_bits(info->control.flags,
+					    IEEE80211_TX_CTRL_MLO_LINK);
+	struct ieee80211_link_data *link;
+
+	if (sdata->vif.type == NL80211_IFTYPE_AP_VLAN)
+		sdata = container_of(sdata->bss, struct ieee80211_sub_if_data,
+				     u.ap);
+
+	if (!ieee80211_vif_is_mld(&sdata->vif))
+		return sdata->vif.bss_conf.tx_blocked;
+
+	if (link_id == IEEE80211_LINK_UNSPECIFIED) {
+		if (!sta || sta->sta.mlo)
+			return false;
+		link_id = sta->deflink.link_id;
+	}
+
+	link = rcu_dereference(sdata->link[link_id]);
+	return link && link->conf->tx_blocked;
+}
+
 static bool ieee80211_tx_frags(struct ieee80211_local *local,
 			       struct ieee80211_vif *vif,
 			       struct sta_info *sta,
@@ -1827,6 +1853,12 @@ static bool ieee80211_tx_frags(struct ieee80211_local *local,
 	skb_queue_walk_safe(skbs, skb, tmp) {
 		struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
 		int q = info->hw_queue;
+
+		if (vif && ieee80211_tx_link_blocked(vif_to_sdata(vif), sta, info)) {
+			__skb_unlink(skb, skbs);
+			ieee80211_free_txskb(&local->hw, skb);
+			continue;
+		}
 
 #ifdef CONFIG_MAC80211_VERBOSE_DEBUG
 		if (WARN_ON_ONCE(q >= local->hw.queues)) {
@@ -4089,7 +4121,10 @@ static bool ieee80211_drop_unauth_port(struct ieee80211_tx_data *tx)
 	return true;
 }
 
-/* a stopped link of an AP MLD stays in active_links until the link goes */
+/*
+ * a stopped link of an AP MLD stays in active_links until the link goes, and
+ * a link with blocked TX stays in it as well
+ */
 static bool ieee80211_ap_link_running(struct ieee80211_sub_if_data *sdata,
 				      unsigned int link_id)
 {
@@ -4097,7 +4132,8 @@ static bool ieee80211_ap_link_running(struct ieee80211_sub_if_data *sdata,
 					   struct ieee80211_sub_if_data, u.ap);
 	struct ieee80211_link_data *link = rcu_dereference(ap->link[link_id]);
 
-	return link && rcu_access_pointer(link->u.ap.beacon);
+	return link && rcu_access_pointer(link->u.ap.beacon) &&
+	       !link->conf->tx_blocked;
 }
 
 /* the AP of the link of a group addressed frame can stop after the enqueue */
@@ -4184,9 +4220,15 @@ begin:
 		goto begin;
 	}
 
-	if (txq->sta) {
+	if (txq->sta)
 		tx.sta = container_of(txq->sta, struct sta_info, sta);
 
+	if (unlikely(ieee80211_tx_link_blocked(tx.sdata, tx.sta, info))) {
+		ieee80211_free_txskb(&local->hw, skb);
+		goto begin;
+	}
+
+	if (tx.sta) {
 		if (unlikely(ieee80211_drop_unauth_port(&tx))) {
 			I802_DEBUG_INC(local->tx_handlers_drop_unauth_port);
 			ieee80211_free_txskb(&local->hw, skb);

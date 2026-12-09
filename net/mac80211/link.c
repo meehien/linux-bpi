@@ -199,6 +199,17 @@ void ieee80211_link_init(struct ieee80211_sub_if_data *sdata,
 	rcu_assign_pointer(sdata->link[link_id], link);
 }
 
+void ieee80211_link_set_tx_blocked(struct ieee80211_link_data *link,
+				   bool blocked)
+{
+	if (link->conf->tx_blocked == blocked)
+		return;
+
+	link->conf->tx_blocked = blocked;
+	ieee80211_link_info_change_notify(link->sdata, link,
+					  BSS_CHANGED_TX_BLOCKED);
+}
+
 void ieee80211_link_stop(struct ieee80211_link_data *link)
 {
 	if (link->sdata->vif.type == NL80211_IFTYPE_STATION)

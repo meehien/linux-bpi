@@ -374,6 +374,7 @@ struct ieee80211_vif_chanctx_switch {
  * @BSS_CHANGED_TPE: transmit power envelope changed
  * @BSS_CHANGED_NAN_LOCAL_SCHED: NAN local schedule changed (NAN mode only)
  * @BSS_CHANGED_NPCA: NPCA parameters changed
+ * @BSS_CHANGED_TX_BLOCKED: the @tx_blocked state of the link changed
  */
 enum ieee80211_bss_change {
 	BSS_CHANGED_ASSOC		= 1<<0,
@@ -413,6 +414,7 @@ enum ieee80211_bss_change {
 	BSS_CHANGED_TPE			= BIT_ULL(35),
 	BSS_CHANGED_NAN_LOCAL_SCHED	= BIT_ULL(36),
 	BSS_CHANGED_NPCA		= BIT_ULL(37),
+	BSS_CHANGED_TX_BLOCKED		= BIT_ULL(38),
 
 	/* when adding here, make sure to change ieee80211_reconfig */
 };
@@ -739,6 +741,9 @@ struct ieee80211_bss_npca_params {
  * @epcs_support: does this BSS support EPCS
  * @uhr_support: does this BSS support UHR
  * @csa_active: marks whether a channel switch is going on.
+ * @tx_blocked: the link must not transmit, while the other links of the
+ *	MLD go on. mac80211 drops the frames it sends on the link; a driver
+ *	that picks the link of a frame itself must not pick this one.
  * @mu_mimo_owner: indicates interface owns MU-MIMO capability
  * @chanctx_conf: The channel context this interface is assigned to, or %NULL
  *	when it is not assigned. This pointer is RCU-protected due to the TX
@@ -872,6 +877,7 @@ struct ieee80211_bss_conf {
 	bool uhr_support;
 
 	bool csa_active;
+	bool tx_blocked;
 
 	bool mu_mimo_owner;
 	struct ieee80211_chanctx_conf __rcu *chanctx_conf;
