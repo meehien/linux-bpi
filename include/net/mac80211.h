@@ -4734,7 +4734,15 @@ struct ieee80211_flow_stats {
  *	runs the CAC after its switch, this is at the end of the CAC.
  * @abort_channel_switch: This is an optional callback that is called
  *	when channel switch procedure was aborted, allowing the
- *	driver to go back to a normal configuration.
+ *	driver to go back to a normal configuration. On a station it
+ *	follows an announced switch that the AP cancelled or that cannot
+ *	complete. On an AP, IBSS or mesh interface it follows a switch
+ *	that failed to start after @pre_channel_switch; the interface
+ *	stays on its channel. A switch that ends because the interface
+ *	stops or the link goes away gets no call, and neither does a CAC
+ *	after the switch that ends without the switch: a radar on the
+ *	channel, also one that another radio reports, or a suspend aborts
+ *	the CAC, and the link stays silent until a new switch starts.
  * @channel_switch_rx_beacon: This is an optional callback that is called
  *	when channel switch procedure is in progress and additional beacon with
  *	CSA IE was received, allowing driver to track changes in count.

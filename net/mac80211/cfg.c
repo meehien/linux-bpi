@@ -5450,24 +5450,20 @@ __ieee80211_channel_switch(struct wiphy *wiphy, struct net_device *dev,
 					     chanctx->mode,
 					     params->radar_required);
 	if (err)
-		goto out;
+		goto abort;
 
 	/* if reservation is invalid then this will fail */
 	err = ieee80211_check_combinations(sdata, NULL, 0, 0, -1);
-	if (err) {
-		ieee80211_link_unreserve_chanctx(link_data);
-		goto out;
-	}
+	if (err)
+		goto unreserve;
 
 	/* if there is a color change in progress, abort it */
 	if (link_conf->color_change_active)
 		ieee80211_color_change_abort(link_data);
 
 	err = ieee80211_set_csa_beacon(link_data, params, &changed);
-	if (err) {
-		ieee80211_link_unreserve_chanctx(link_data);
-		goto out;
-	}
+	if (err)
+		goto unreserve;
 
 	if (link_data->csa.cac)
 		ieee80211_csa_cac_abort(link_data);
@@ -5498,6 +5494,12 @@ __ieee80211_channel_switch(struct wiphy *wiphy, struct net_device *dev,
 		ieee80211_csa_finalize(link_data);
 	}
 
+	return 0;
+
+unreserve:
+	ieee80211_link_unreserve_chanctx(link_data);
+abort:
+	drv_abort_channel_switch(link_data);
 out:
 	return err;
 }
