@@ -8639,6 +8639,19 @@ static bool ieee80211_process_adv_ttlm(struct ieee80211_sub_if_data *sdata,
 		if (!ttlm_info.switch_time)
 			ieee80211_adv_ttlm_end_set(&ttlm_info, now);
 
+		/*
+		 * A lone established mapping that differs from the pending one
+		 * means that the AP MLD withdrew the pending one.
+		 */
+		if (!ttlm_info.switch_time && elems->ttlm_num == 1 &&
+		    cur->active && cur->switch_time &&
+		    cur->map != ttlm_info.map) {
+			ttlm_info.active = true;
+			*cur = ttlm_info;
+			ieee80211_adv_ttlm_end_queue(sdata);
+			return true;
+		}
+
 		/* the duration may only become shorter */
 		if (!ttlm_info.switch_time && cur->active &&
 		    !cur->switch_time && cur->map == ttlm_info.map &&
