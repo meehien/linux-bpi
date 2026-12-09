@@ -1220,6 +1220,7 @@ void cfg80211_cac_event(struct net_device *netdev,
 		fallthrough;
 	case NL80211_RADAR_CAC_ABORTED:
 		wdev->links[link_id].cac_started = false;
+		wdev->links[link_id].cac_after_csa = false;
 		cfg80211_set_cac_state(wiphy, chandef, false);
 		break;
 	case NL80211_RADAR_CAC_STARTED:
@@ -1234,6 +1235,33 @@ void cfg80211_cac_event(struct net_device *netdev,
 	nl80211_radar_notify(rdev, chandef, event, netdev, gfp);
 }
 EXPORT_SYMBOL(cfg80211_cac_event);
+
+unsigned int cfg80211_cac_start_after_csa(struct net_device *netdev,
+					  const struct cfg80211_chan_def *chandef,
+					  unsigned int link_id)
+{
+	struct wireless_dev *wdev = netdev->ieee80211_ptr;
+	unsigned int cac_time_ms;
+
+	lockdep_assert_wiphy(wdev->wiphy);
+
+	cac_time_ms = cfg80211_chandef_dfs_cac_time(wdev->wiphy, chandef);
+	if (!cac_time_ms)
+		cac_time_ms = IEEE80211_DFS_MIN_CAC_TIME_MS;
+
+	if (wdev->links[link_id].ap.chandef.chan)
+		cfg80211_update_last_available(wdev->wiphy,
+					       &wdev->links[link_id].ap.chandef);
+	wdev->links[link_id].ap.chandef = *chandef;
+	wdev->links[link_id].cac_start_time = jiffies;
+	wdev->links[link_id].cac_time_ms = cac_time_ms;
+	wdev->links[link_id].cac_after_csa = true;
+	cfg80211_cac_event(netdev, chandef, NL80211_RADAR_CAC_STARTED,
+			   GFP_KERNEL, link_id);
+
+	return cac_time_ms;
+}
+EXPORT_SYMBOL(cfg80211_cac_start_after_csa);
 
 static void
 __cfg80211_background_cac_event(struct cfg80211_registered_device *rdev,
@@ -1365,13 +1393,20 @@ void cfg80211_stop_radar_detection(struct wireless_dev *wdev)
 
 	for_each_valid_link(wdev, link_id) {
 		struct cfg80211_chan_def chandef;
+		bool after_csa;
 
 		if (!wdev->links[link_id].cac_started)
 			continue;
 
 		chandef = *wdev_chandef(wdev, link_id);
+		after_csa = wdev->links[link_id].cac_after_csa;
 		rdev_end_cac(rdev, wdev->netdev, link_id);
+		/* the driver reported this end with cfg80211_cac_event() */
+		if (after_csa && !wdev->links[link_id].cac_started)
+			continue;
+
 		wdev->links[link_id].cac_started = false;
+		wdev->links[link_id].cac_after_csa = false;
 		cfg80211_set_cac_state(wiphy, &chandef, false);
 		nl80211_radar_notify(rdev, &chandef, NL80211_RADAR_CAC_ABORTED,
 				     wdev->netdev, GFP_KERNEL);

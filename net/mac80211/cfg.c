@@ -2509,6 +2509,12 @@ static int ieee80211_stop_ap(struct wiphy *wiphy, struct net_device *dev,
 	/* abort any running channel switch or color change */
 	link_conf->csa_active = false;
 	link_conf->color_change_active = false;
+	link->csa.cac = false;
+	wiphy_delayed_work_cancel(wiphy, &link->csa.finalize_work);
+	if (link_conf->tx_blocked) {
+		link_conf->tx_blocked = false;
+		changes |= BSS_CHANGED_TX_BLOCKED;
+	}
 	ieee80211_vif_unblock_queues_csa(sdata);
 
 	ieee80211_free_next_beacon(link);
@@ -4699,8 +4705,9 @@ static int ieee80211_start_radar_detection(struct wiphy *wiphy,
 static void ieee80211_end_cac(struct wiphy *wiphy,
 			      struct net_device *dev, unsigned int link_id)
 {
-	struct ieee80211_sub_if_data *sdata = IEEE80211_DEV_TO_SUB_IF(dev);
-	struct ieee80211_local *local = sdata->local;
+	struct ieee80211_sub_if_data *dev_sdata = IEEE80211_DEV_TO_SUB_IF(dev);
+	struct ieee80211_local *local = dev_sdata->local;
+	struct ieee80211_sub_if_data *sdata;
 	struct ieee80211_link_data *link_data;
 
 	lockdep_assert_wiphy(local->hw.wiphy);
@@ -4709,6 +4716,21 @@ static void ieee80211_end_cac(struct wiphy *wiphy,
 		link_data = sdata_dereference(sdata->link[link_id], sdata);
 		if (!link_data)
 			continue;
+
+		if (link_data->csa.cac) {
+			/* each BSS runs its own CAC after a channel switch */
+			if (sdata != dev_sdata ||
+			    !sdata->wdev.links[link_id].cac_started)
+				continue;
+
+			/* the CAC of another radio can make the channel available */
+			ieee80211_csa_cac_abort(link_data);
+			if (cfg80211_reg_can_beacon_relax(wiphy,
+							  &link_data->conf->chanreq.oper,
+							  sdata->vif.type))
+				ieee80211_csa_cac_done(link_data);
+			continue;
+		}
 
 		wiphy_hrtimer_work_cancel(wiphy,
 					  &link_data->dfs_cac_timer_work);
@@ -4886,12 +4908,13 @@ void ieee80211_csa_finish(struct ieee80211_vif *vif, unsigned int link_id)
 			    rcu_access_pointer(iter->conf->tx_bss_conf) != tx_bss_conf)
 				continue;
 
-			wiphy_work_queue(iter->sdata->local->hw.wiphy,
-					 &iter->csa.finalize_work);
+			wiphy_delayed_work_queue(iter->sdata->local->hw.wiphy,
+						 &iter->csa.finalize_work, 0);
 		}
 	}
 
-	wiphy_work_queue(local->hw.wiphy, &link_data->csa.finalize_work);
+	wiphy_delayed_work_queue(local->hw.wiphy,
+				 &link_data->csa.finalize_work, 0);
 
 	rcu_read_unlock();
 }
@@ -4947,12 +4970,64 @@ static int ieee80211_set_after_csa_beacon(struct ieee80211_link_data *link_data,
 	return 0;
 }
 
+static bool ieee80211_csa_cac_needed(struct ieee80211_link_data *link_data,
+				     struct cfg80211_chan_def *chandef,
+				     bool radar_required)
+{
+	struct ieee80211_sub_if_data *sdata = link_data->sdata;
+	struct wiphy *wiphy = sdata->local->hw.wiphy;
+
+	if (sdata->vif.type != NL80211_IFTYPE_AP ||
+	    !radar_required ||
+	    !wiphy_ext_feature_isset(wiphy,
+				     NL80211_EXT_FEATURE_DFS_CAC_AFTER_CSA))
+		return false;
+
+	return !cfg80211_reg_can_beacon_relax(wiphy, chandef, sdata->vif.type);
+}
+
+static int ieee80211_csa_complete(struct ieee80211_link_data *link_data)
+{
+	int err;
+
+	err = drv_post_channel_switch(link_data);
+	if (err)
+		return err;
+
+	cfg80211_ch_switch_notify(link_data->sdata->dev,
+				  &link_data->csa.chanreq.oper,
+				  link_data->link_id);
+
+	return 0;
+}
+
+static void ieee80211_csa_stop_link(struct ieee80211_link_data *link_data)
+{
+	struct ieee80211_sub_if_data *sdata = link_data->sdata;
+	int link_id = -1;
+
+	sdata_info(sdata, "failed to finalize CSA on link %d, disconnecting\n",
+		   link_data->link_id);
+	if (sdata->vif.type == NL80211_IFTYPE_AP ||
+	    sdata->vif.type == NL80211_IFTYPE_P2P_GO)
+		/*
+		 * link_id is expected only for AP/P2P_GO type
+		 * currently
+		 */
+		link_id = link_data->link_id;
+
+	cfg80211_stop_link(sdata->local->hw.wiphy, &sdata->wdev,
+			   link_id, GFP_KERNEL);
+}
+
 static int __ieee80211_csa_finalize(struct ieee80211_link_data *link_data)
 {
 	struct ieee80211_sub_if_data *sdata = link_data->sdata;
 	struct ieee80211_local *local = sdata->local;
 	struct ieee80211_bss_conf *link_conf = link_data->conf;
+	unsigned int cac_time_ms;
 	u64 changed = 0;
+	bool cac;
 	int err;
 
 	lockdep_assert_wiphy(local->hw.wiphy);
@@ -4973,6 +5048,18 @@ static int __ieee80211_csa_finalize(struct ieee80211_link_data *link_data)
 		if (link_data->reserved_ready)
 			return 0;
 
+		/* the beacon must not go on the new channel before its CAC */
+		if (ieee80211_csa_cac_needed(link_data,
+					     &link_data->csa.chanreq.oper,
+					     link_data->reserved_radar_required)) {
+			link_conf->enable_beacon = false;
+			link_conf->tx_blocked = true;
+			link_data->csa.cac = true;
+			ieee80211_link_info_change_notify(sdata, link_data,
+							  BSS_CHANGED_BEACON_ENABLED |
+							  BSS_CHANGED_TX_BLOCKED);
+		}
+
 		return ieee80211_link_use_reserved_context(link_data);
 	}
 
@@ -4986,6 +5073,15 @@ static int __ieee80211_csa_finalize(struct ieee80211_link_data *link_data)
 	if (err)
 		return err;
 
+	cac = ieee80211_csa_cac_needed(link_data, &link_conf->chanreq.oper,
+				       link_data->radar_required);
+	if (cac || link_data->csa.cac) {
+		link_conf->enable_beacon = !cac;
+		link_conf->tx_blocked = cac;
+		link_data->csa.cac = cac;
+		changed |= BSS_CHANGED_BEACON_ENABLED | BSS_CHANGED_TX_BLOCKED;
+	}
+
 	ieee80211_link_info_change_notify(sdata, link_data, changed);
 
 	if (sdata->vif.type == NL80211_IFTYPE_AP)
@@ -4993,41 +5089,47 @@ static int __ieee80211_csa_finalize(struct ieee80211_link_data *link_data)
 
 	ieee80211_vif_unblock_queues_csa(sdata);
 
-	err = drv_post_channel_switch(link_data);
-	if (err)
-		return err;
+	if (cac) {
+		cac_time_ms = cfg80211_cac_start_after_csa(sdata->dev,
+							   &link_conf->chanreq.oper,
+							   link_data->link_id);
+		wiphy_hrtimer_work_queue(local->hw.wiphy,
+					 &link_data->dfs_cac_timer_work,
+					 ms_to_ktime(cac_time_ms));
+		return 0;
+	}
 
-	cfg80211_ch_switch_notify(sdata->dev, &link_data->csa.chanreq.oper,
-				  link_data->link_id);
+	return ieee80211_csa_complete(link_data);
+}
 
-	return 0;
+void ieee80211_csa_cac_done(struct ieee80211_link_data *link_data)
+{
+	struct ieee80211_sub_if_data *sdata = link_data->sdata;
+
+	lockdep_assert_wiphy(sdata->local->hw.wiphy);
+
+	link_data->csa.cac = false;
+	link_data->conf->enable_beacon = true;
+	link_data->conf->tx_blocked = false;
+	ieee80211_link_info_change_notify(sdata, link_data,
+					  BSS_CHANGED_BEACON_ENABLED |
+					  BSS_CHANGED_TX_BLOCKED);
+
+	if (ieee80211_csa_complete(link_data))
+		ieee80211_csa_stop_link(link_data);
 }
 
 static void ieee80211_csa_finalize(struct ieee80211_link_data *link_data)
 {
-	struct ieee80211_sub_if_data *sdata = link_data->sdata;
-	int link_id = -1;
-
-	if (__ieee80211_csa_finalize(link_data)) {
-		sdata_info(sdata, "failed to finalize CSA on link %d, disconnecting\n",
-			   link_data->link_id);
-		if (sdata->vif.type == NL80211_IFTYPE_AP ||
-		    sdata->vif.type == NL80211_IFTYPE_P2P_GO)
-			/*
-			 * link_id is expected only for AP/P2P_GO type
-			 * currently
-			 */
-			link_id = link_data->link_id;
-
-		cfg80211_stop_link(sdata->local->hw.wiphy, &sdata->wdev,
-				   link_id, GFP_KERNEL);
-	}
+	if (__ieee80211_csa_finalize(link_data))
+		ieee80211_csa_stop_link(link_data);
 }
 
 void ieee80211_csa_finalize_work(struct wiphy *wiphy, struct wiphy_work *work)
 {
 	struct ieee80211_link_data *link =
-		container_of(work, struct ieee80211_link_data, csa.finalize_work);
+		container_of(work, struct ieee80211_link_data,
+			     csa.finalize_work.work);
 	struct ieee80211_sub_if_data *sdata = link->sdata;
 	struct ieee80211_local *local = sdata->local;
 
@@ -5224,6 +5326,21 @@ static int ieee80211_set_csa_beacon(struct ieee80211_link_data *link_data,
 	return 0;
 }
 
+void ieee80211_csa_cac_abort(struct ieee80211_link_data *link_data)
+{
+	struct ieee80211_sub_if_data *sdata = link_data->sdata;
+	unsigned int link_id = link_data->link_id;
+
+	wiphy_hrtimer_work_cancel(sdata->local->hw.wiphy,
+				  &link_data->dfs_cac_timer_work);
+
+	if (!sdata->wdev.links[link_id].cac_started)
+		return;
+
+	cfg80211_cac_event(sdata->dev, &link_data->conf->chanreq.oper,
+			   NL80211_RADAR_CAC_ABORTED, GFP_KERNEL, link_id);
+}
+
 static void ieee80211_color_change_abort(struct ieee80211_link_data *link)
 {
 	link->conf->color_change_active = false;
@@ -5231,6 +5348,12 @@ static void ieee80211_color_change_abort(struct ieee80211_link_data *link)
 	ieee80211_free_next_beacon(link);
 
 	cfg80211_color_change_aborted_notify(link->sdata->dev, link->link_id);
+}
+
+static unsigned long ieee80211_csa_hold_time(struct ieee80211_link_data *link)
+{
+	return max_t(unsigned long, HZ,
+		     usecs_to_jiffies(ieee80211_tu_to_usec(2 * link->conf->beacon_int)));
 }
 
 static int
@@ -5259,15 +5382,19 @@ __ieee80211_channel_switch(struct wiphy *wiphy, struct net_device *dev,
 	if (ieee80211_is_scan_ongoing(wiphy, local, &params->chandef))
 		return -EBUSY;
 
-	if (sdata->wdev.links[link_id].cac_started)
-		return -EBUSY;
-
 	if (WARN_ON(link_id >= IEEE80211_MLD_MAX_NUM_LINKS))
 		return -EINVAL;
 
 	link_data = wiphy_dereference(wiphy, sdata->link[link_id]);
 	if (!link_data)
 		return -ENOLINK;
+
+	if (sdata->wdev.links[link_id].cac_started && !link_data->csa.cac)
+		return -EBUSY;
+
+	/* a silent link has no beacon to count down in */
+	if (link_data->csa.cac)
+		params->count = 0;
 
 	link_conf = link_data->conf;
 
@@ -5291,7 +5418,9 @@ __ieee80211_channel_switch(struct wiphy *wiphy, struct net_device *dev,
 	}
 
 	chanctx = container_of(conf, struct ieee80211_chanctx, conf);
-	if (ieee80211_chanctx_ap_removal_held(local, chanctx)) {
+	/* a silent link holds no AP removal of its channel */
+	if (!link_data->csa.cac &&
+	    ieee80211_chanctx_ap_removal_held(local, chanctx)) {
 		err = -EBUSY;
 		goto out;
 	}
@@ -5340,6 +5469,9 @@ __ieee80211_channel_switch(struct wiphy *wiphy, struct net_device *dev,
 		goto out;
 	}
 
+	if (link_data->csa.cac)
+		ieee80211_csa_cac_abort(link_data);
+
 	link_data->csa.chanreq = chanreq;
 	link_conf->csa_active = true;
 
@@ -5350,9 +5482,17 @@ __ieee80211_channel_switch(struct wiphy *wiphy, struct net_device *dev,
 					  &link_data->csa.chanreq.oper, link_id,
 					  params->count, params->block_tx);
 
+	ieee80211_chanctx_finalize_waiting(local, link_data->reserved_chanctx);
+
 	if (changed) {
 		ieee80211_link_info_change_notify(sdata, link_data, changed);
 		drv_channel_switch_beacon(sdata, &link_data->csa.chanreq.oper);
+	} else if (link_data->csa.cac &&
+		   ieee80211_link_reservation_held(link_data)) {
+		/* user space moves the other links on the channel next */
+		wiphy_delayed_work_queue(local->hw.wiphy,
+					 &link_data->csa.finalize_work,
+					 ieee80211_csa_hold_time(link_data));
 	} else {
 		/* if the beacon didn't change, we can finalize immediately */
 		ieee80211_csa_finalize(link_data);
@@ -6509,7 +6649,8 @@ ieee80211_color_change(struct wiphy *wiphy, struct net_device *dev,
 	/* don't allow another color change if one is already active or if csa
 	 * is active
 	 */
-	if (link_conf->color_change_active || link_conf->csa_active) {
+	if (link_conf->color_change_active || link_conf->csa_active ||
+	    link->csa.cac) {
 		err = -EBUSY;
 		goto out;
 	}

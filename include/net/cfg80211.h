@@ -7816,6 +7816,8 @@ enum ieee80211_ap_reg_power {
  *	@ap and @client for each link
  * @links.cac_started: true if DFS channel availability check has been
  *	started
+ * @links.cac_after_csa: the CAC runs after a channel switch, started with
+ *	cfg80211_cac_start_after_csa()
  * @links.cac_start_time: timestamp (jiffies) when the dfs state was
  *	entered.
  * @links.cac_time_ms: CAC time in ms
@@ -7937,6 +7939,7 @@ struct wireless_dev {
 		};
 
 		bool cac_started;
+		bool cac_after_csa;
 		unsigned long cac_start_time;
 		unsigned int cac_time_ms;
 	} links[IEEE80211_MLD_MAX_NUM_LINKS];
@@ -10431,6 +10434,24 @@ void cfg80211_cac_event(struct net_device *netdev,
 			const struct cfg80211_chan_def *chandef,
 			enum nl80211_radar_event event, gfp_t gfp,
 			unsigned int link_id);
+
+/**
+ * cfg80211_cac_start_after_csa - start the CAC of an AP link after a switch
+ * @netdev: network device
+ * @chandef: the new channel of the link
+ * @link_id: valid link_id for MLO operation or 0 otherwise.
+ *
+ * For %NL80211_EXT_FEATURE_DFS_CAC_AFTER_CSA: the link switched to a DFS
+ * channel that is not available yet and runs its CAC now. The end of the CAC
+ * is reported with cfg80211_cac_event().
+ *
+ * Context: Requires the wiphy mutex to be held.
+ *
+ * Return: the CAC time in milliseconds.
+ */
+unsigned int cfg80211_cac_start_after_csa(struct net_device *netdev,
+					  const struct cfg80211_chan_def *chandef,
+					  unsigned int link_id);
 
 /**
  * cfg80211_background_cac_abort - Channel Availability Check offchan abort event

@@ -2373,6 +2373,10 @@ static bool reg_wdev_chan_valid(struct wiphy *wiphy, struct wireless_dev *wdev)
 			if (!wdev->links[link].ap.beacon_interval)
 				continue;
 			chandef = wdev->links[link].ap.chandef;
+			/* only while the CAC after a channel switch runs */
+			if (wdev->links[link].cac_started &&
+			    cfg80211_chandef_dfs_usable(wiphy, &chandef))
+				continue;
 			break;
 		case NL80211_IFTYPE_MESH_POINT:
 			if (!wdev->u.mesh.beacon_interval)

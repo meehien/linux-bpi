@@ -1303,8 +1303,10 @@ struct ieee80211_link_data {
 	bool operating_11g_mode;
 
 	struct {
-		struct wiphy_work finalize_work;
+		struct wiphy_delayed_work finalize_work;
 		struct ieee80211_chan_req chanreq;
+		/* silent on the new channel until its CAC ends */
+		bool cac;
 	} csa;
 
 	struct wiphy_work color_change_finalize_work;
@@ -2374,6 +2376,8 @@ int ieee80211_mgmt_tx_cancel_wait(struct wiphy *wiphy,
 
 /* channel switch handling */
 void ieee80211_csa_finalize_work(struct wiphy *wiphy, struct wiphy_work *work);
+void ieee80211_csa_cac_done(struct ieee80211_link_data *link_data);
+void ieee80211_csa_cac_abort(struct ieee80211_link_data *link_data);
 int ieee80211_channel_switch(struct wiphy *wiphy, struct net_device *dev,
 			     struct cfg80211_csa_settings *params);
 
@@ -3120,6 +3124,9 @@ void ieee80211_link_release_channel(struct ieee80211_link_data *link);
 void ieee80211_link_vlan_copy_chanctx(struct ieee80211_link_data *link);
 void ieee80211_link_copy_chanctx_to_vlans(struct ieee80211_link_data *link,
 					  bool clear);
+bool ieee80211_link_reservation_held(struct ieee80211_link_data *link);
+void ieee80211_chanctx_finalize_waiting(struct ieee80211_local *local,
+					struct ieee80211_chanctx *ctx);
 int ieee80211_chanctx_refcount(struct ieee80211_local *local,
 			       struct ieee80211_chanctx *ctx);
 

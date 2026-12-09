@@ -4725,10 +4725,13 @@ struct ieee80211_flow_stats {
  * @pre_channel_switch: This is an optional callback that is called
  *	before a channel switch procedure is started (ie. when a STA
  *	gets a CSA or a userspace initiated channel-switch), allowing
- *	the driver to prepare for the channel switch.
+ *	the driver to prepare for the channel switch. An AP link in the
+ *	CAC after its switch (%NL80211_EXT_FEATURE_DFS_CAC_AFTER_CSA) can
+ *	get it again for a new switch, without @post_channel_switch first.
  * @post_channel_switch: This is an optional callback that is called
  *	after a channel switch procedure is completed, allowing the
- *	driver to go back to a normal configuration.
+ *	driver to go back to a normal configuration. For an AP link that
+ *	runs the CAC after its switch, this is at the end of the CAC.
  * @abort_channel_switch: This is an optional callback that is called
  *	when channel switch procedure was aborted, allowing the
  *	driver to go back to a normal configuration.

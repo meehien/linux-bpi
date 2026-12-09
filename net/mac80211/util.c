@@ -3751,6 +3751,11 @@ void ieee80211_dfs_cac_cancel(struct ieee80211_local *local,
 			if (ctx && &ctx->conf != chanctx_conf)
 				continue;
 
+			if (link->csa.cac) {
+				ieee80211_csa_cac_abort(link);
+				continue;
+			}
+
 			wiphy_hrtimer_work_cancel(local->hw.wiphy,
 						  &link->dfs_cac_timer_work);
 
