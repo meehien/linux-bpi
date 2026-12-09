@@ -832,7 +832,7 @@ static bool
 ieee80211_mgmt_tx_need_offchan(struct ieee80211_sub_if_data *sdata,
 			       struct cfg80211_mgmt_tx_params *params,
 			       const struct ieee80211_mgmt *mgmt,
-			       bool mlo_sta, int *link_id)
+			       bool mlo_sta, int *link_id, int *sa_link_id)
 {
 	struct ieee80211_chanctx_conf *chanctx_conf = NULL;
 	int i;
@@ -864,6 +864,7 @@ ieee80211_mgmt_tx_need_offchan(struct ieee80211_sub_if_data *sdata,
 			continue;
 		}
 		if (ether_addr_equal(conf->addr, mgmt->sa)) {
+			*sa_link_id = i;
 			/* If userspace requested Tx on a specific link
 			 * use the same link id if the link bss is matching
 			 * the requested chan.
@@ -883,6 +884,22 @@ ieee80211_mgmt_tx_need_offchan(struct ieee80211_sub_if_data *sdata,
 		return true;
 
 	return params->chan && params->chan != chanctx_conf->def.chan;
+}
+
+/* a frame that no link is pinned for goes on the link of its address */
+static bool ieee80211_mgmt_tx_blocked(struct ieee80211_sub_if_data *sdata,
+				      int link_id, int sa_link_id)
+{
+	struct ieee80211_link_data *link = &sdata->deflink;
+
+	guard(rcu)();
+
+	if (link_id < 0)
+		link_id = sa_link_id;
+	if (link_id >= 0)
+		link = rcu_dereference(sdata->link[link_id]);
+
+	return link && READ_ONCE(link->conf->tx_blocked);
 }
 
 static struct sk_buff *
@@ -969,7 +986,7 @@ int ieee80211_mgmt_tx(struct wiphy *wiphy, struct wireless_dev *wdev,
 	const struct ieee80211_mgmt *mgmt = (void *)params->buf;
 	bool need_offchan = false;
 	bool mlo_sta = false;
-	int link_id = -1;
+	int link_id = -1, sa_link_id = -1;
 	int ret;
 
 	lockdep_assert_wiphy(local->hw.wiphy);
@@ -1063,10 +1080,17 @@ int ieee80211_mgmt_tx(struct wiphy *wiphy, struct wireless_dev *wdev,
 	} else if (!need_offchan) {
 		need_offchan = ieee80211_mgmt_tx_need_offchan(sdata, params,
 							      mgmt, mlo_sta,
-							      &link_id);
+							      &link_id,
+							      &sa_link_id);
 	}
 
 	if (need_offchan && !params->offchan) {
+		ret = -EBUSY;
+		goto out_unlock;
+	}
+
+	if (!need_offchan &&
+	    ieee80211_mgmt_tx_blocked(sdata, link_id, sa_link_id)) {
 		ret = -EBUSY;
 		goto out_unlock;
 	}
@@ -1111,7 +1135,7 @@ int ieee80211_mgmt_tx_unlocked(struct wiphy *wiphy, struct wireless_dev *wdev,
 	struct sta_info *sta = NULL;
 	enum nl80211_band band;
 	struct sk_buff *skb;
-	int link_id = -1, i;
+	int link_id = -1, sa_link_id = -1, i;
 
 	if (READ_ONCE(local->in_reconfig) || READ_ONCE(local->quiescing))
 		return -EAGAIN;
@@ -1165,7 +1189,8 @@ int ieee80211_mgmt_tx_unlocked(struct wiphy *wiphy, struct wireless_dev *wdev,
 
 	if ((params->chan || !sta || !sta->sta.mlo) &&
 	    ieee80211_mgmt_tx_need_offchan(sdata, params, mgmt,
-					   sta && sta->sta.mlo, &link_id))
+					   sta && sta->sta.mlo, &link_id,
+					   &sa_link_id))
 		return -EAGAIN;
 
 	/* things may have changed, avoid WARNs in ieee80211_tx_skb_tid() */
@@ -1200,6 +1225,9 @@ int ieee80211_mgmt_tx_unlocked(struct wiphy *wiphy, struct wireless_dev *wdev,
 			return -EAGAIN;
 		band = chanctx_conf->def.chan->band;
 	}
+
+	if (ieee80211_mgmt_tx_blocked(sdata, link_id, sa_link_id))
+		return -EBUSY;
 
 	skb = ieee80211_mgmt_tx_skb(sdata, params, link_id, cookie, GFP_ATOMIC);
 	if (!skb)
