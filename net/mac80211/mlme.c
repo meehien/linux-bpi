@@ -3325,7 +3325,8 @@ ieee80211_sta_csa_rnr_iter(void *_data, u8 type,
 	if (type != IEEE80211_TBTT_INFO_TYPE_TBTT)
 		return RNR_ITER_CONTINUE;
 
-	if (tbtt_info_len < sizeof(*ti))
+	if (tbtt_info_len < offsetofend(struct ieee80211_tbtt_info_ge_11,
+					mld_params))
 		return RNR_ITER_CONTINUE;
 
 	ti = (const void *)tbtt_info;
@@ -3882,7 +3883,8 @@ ieee80211_sta_bss_param_ch_cnt_iter(void *_data, u8 type,
 	if (type != IEEE80211_TBTT_INFO_TYPE_TBTT)
 		return RNR_ITER_CONTINUE;
 
-	if (tbtt_info_len < sizeof(*ti))
+	if (tbtt_info_len < offsetofend(struct ieee80211_tbtt_info_ge_11,
+					mld_params))
 		return RNR_ITER_CONTINUE;
 
 	ti = (const void *)tbtt_info;
