@@ -1587,6 +1587,16 @@ void iwl_mvm_abort_channel_switch(struct ieee80211_hw *hw,
 		.action = cpu_to_le32(FW_CTXT_ACTION_REMOVE),
 	};
 
+	if (vif->type != NL80211_IFTYPE_STATION) {
+		mutex_lock(&mvm->mutex);
+		if (rcu_access_pointer(mvm->csa_vif) == vif)
+			RCU_INIT_POINTER(mvm->csa_vif, NULL);
+		mutex_unlock(&mvm->mutex);
+
+		iwl_mvm_post_channel_switch(hw, vif, link_conf);
+		return;
+	}
+
 	/*
 	 * In the new flow since FW is in charge of the timing,
 	 * if driver has canceled the channel switch he will receive the
