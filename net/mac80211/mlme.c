@@ -8289,6 +8289,7 @@ static bool ieee80211_process_adv_ttlm(struct ieee80211_sub_if_data *sdata,
 			else
 				delay_usec = 0;
 
+			ttlm_info.active = cur->active;
 			*cur = ttlm_info;
 			wiphy_hrtimer_work_cancel(sdata->local->hw.wiphy,
 						  &sdata->u.mgd.ttlm_work);
