@@ -13121,6 +13121,7 @@ static int nl80211_start_radar_detection(struct sk_buff *skb,
 		break;
 	}
 	wdev->links[link_id].cac_started = true;
+	wdev->links[link_id].cac_after_csa = false;
 	wdev->links[link_id].cac_start_time = jiffies;
 	wdev->links[link_id].cac_time_ms = cac_time_ms;
 	cfg80211_set_cac_state(wiphy, &chandef, true);
@@ -13181,6 +13182,27 @@ static int nl80211_notify_radar_detection(struct sk_buff *skb,
 	queue_work(cfg80211_wq, &rdev->propagate_radar_detect_wk);
 
 	return 0;
+}
+
+static bool nl80211_csa_cac_allowed(struct cfg80211_registered_device *rdev,
+				    struct wireless_dev *wdev,
+				    struct cfg80211_chan_def *chandef)
+{
+	struct wiphy *wiphy = &rdev->wiphy;
+
+	if (wdev->iftype != NL80211_IFTYPE_AP &&
+	    wdev->iftype != NL80211_IFTYPE_P2P_GO)
+		return false;
+
+	if (!wiphy_ext_feature_isset(wiphy,
+				     NL80211_EXT_FEATURE_DFS_CAC_AFTER_CSA) ||
+	    wiphy_ext_feature_isset(wiphy, NL80211_EXT_FEATURE_DFS_OFFLOAD))
+		return false;
+
+	if (reg_get_dfs_region(wiphy) == NL80211_DFS_UNSET)
+		return false;
+
+	return cfg80211_chandef_dfs_usable(wiphy, chandef);
 }
 
 static int nl80211_channel_switch(struct sk_buff *skb, struct genl_info *info)
@@ -13280,22 +13302,23 @@ static int nl80211_channel_switch(struct sk_buff *skb, struct genl_info *info)
 		goto free;
 
 skip_beacons:
+	err = cfg80211_chandef_dfs_required(wdev->wiphy,
+					    &params.chandef,
+					    wdev->iftype);
+	if (err < 0)
+		goto free;
+
 	beacon_check.iftype = wdev->iftype;
 	beacon_check.relax = true;
 	beacon_check.reg_power =
 		cfg80211_get_6ghz_power_type(params.beacon_after.tail,
 					     params.beacon_after.tail_len, 0);
 	if (!cfg80211_reg_check_beaconing(&rdev->wiphy, &params.chandef,
-					  &beacon_check)) {
+					  &beacon_check) &&
+	    !(err > 0 && nl80211_csa_cac_allowed(rdev, wdev, &params.chandef))) {
 		err = -EINVAL;
 		goto free;
 	}
-
-	err = cfg80211_chandef_dfs_required(wdev->wiphy,
-					    &params.chandef,
-					    wdev->iftype);
-	if (err < 0)
-		goto free;
 
 	if (err > 0) {
 		params.radar_required = true;
