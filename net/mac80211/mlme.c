@@ -7095,6 +7095,7 @@ ieee80211_parse_adv_t2l(struct ieee80211_sub_if_data *sdata,
 
 	if (control & IEEE80211_TTLM_CONTROL_EXPECTED_DUR_PRESENT) {
 		ttlm_info->duration = pos[0] | pos[1] << 8 | pos[2] << 16;
+		ttlm_info->has_duration = true;
 		pos += 3;
 	}
 
@@ -7139,6 +7140,33 @@ ieee80211_parse_adv_t2l(struct ieee80211_sub_if_data *sdata,
 		pos += map_size;
 	}
 	return 0;
+}
+
+static void ieee80211_adv_ttlm_end_set(struct ieee80211_adv_ttlm_info *ttlm_info,
+				       ktime_t start)
+{
+	if (ttlm_info->has_duration)
+		ttlm_info->end = ktime_add(start,
+					   ieee80211_tu_to_ktime(ttlm_info->duration));
+	else
+		ttlm_info->end = 0;
+}
+
+/* the work ends an established advertised TTLM at its end */
+static void ieee80211_adv_ttlm_end_queue(struct ieee80211_sub_if_data *sdata)
+{
+	ktime_t end = sdata->u.mgd.ttlm_info.end;
+
+	if (!end) {
+		wiphy_hrtimer_work_cancel(sdata->local->hw.wiphy,
+					  &sdata->u.mgd.ttlm_work);
+		return;
+	}
+
+	wiphy_hrtimer_work_queue(sdata->local->hw.wiphy,
+				 &sdata->u.mgd.ttlm_work,
+				 max_t(s64, ktime_sub(end, ktime_get_boottime()),
+				       0));
 }
 
 static bool ieee80211_adv_ttlm_established(struct cfg80211_bss *cbss)
@@ -7207,6 +7235,8 @@ static bool ieee80211_assoc_adv_ttlm(struct ieee80211_sub_if_data *sdata,
 			   "Invalid advertised TTLM in association response\n");
 		return false;
 	}
+
+	ieee80211_adv_ttlm_end_set(ttlm_info, ktime_get_boottime());
 
 	/*
 	 * The association link must stay active until the association is
@@ -7389,9 +7419,13 @@ static bool ieee80211_assoc_success(struct ieee80211_sub_if_data *sdata,
 
 	ieee80211_set_associated(sdata, assoc_data, changed);
 
-	if (ieee80211_vif_is_mld(&sdata->vif) &&
-	    sdata->u.mgd.ttlm_info.switch_time)
-		wiphy_hrtimer_work_queue(local->hw.wiphy, &ifmgd->ttlm_work, 0);
+	if (ieee80211_vif_is_mld(&sdata->vif)) {
+		if (sdata->u.mgd.ttlm_info.switch_time)
+			wiphy_hrtimer_work_queue(local->hw.wiphy,
+						 &ifmgd->ttlm_work, 0);
+		else if (sdata->u.mgd.ttlm_info.active)
+			ieee80211_adv_ttlm_end_queue(sdata);
+	}
 
 	/*
 	 * If we're using 4-addr mode, let the AP know that we're
@@ -8055,6 +8089,25 @@ out:
 	return ret;
 }
 
+/* all TIDs are mapped to all setup links again */
+static void ieee80211_adv_ttlm_restore(struct ieee80211_sub_if_data *sdata)
+{
+	bool active = sdata->u.mgd.ttlm_info.active;
+
+	memset(&sdata->u.mgd.ttlm_info, 0, sizeof(sdata->u.mgd.ttlm_info));
+	wiphy_hrtimer_work_cancel(sdata->local->hw.wiphy,
+				  &sdata->u.mgd.ttlm_work);
+
+	if (!active)
+		return;
+
+	if (ieee80211_vif_set_links(sdata, sdata->vif.valid_links, 0)) {
+		sdata_info(sdata, "Failed setting valid/dormant links\n");
+		return;
+	}
+	ieee80211_vif_cfg_change_notify(sdata, BSS_CHANGED_MLD_VALID_LINKS);
+}
+
 static void ieee80211_tid_to_link_map_work(struct wiphy *wiphy,
 					   struct wiphy_work *work)
 {
@@ -8063,6 +8116,12 @@ static void ieee80211_tid_to_link_map_work(struct wiphy *wiphy,
 		container_of(work, struct ieee80211_sub_if_data,
 			     u.mgd.ttlm_work.work);
 	struct sta_info *sta;
+
+	if (!sdata->u.mgd.ttlm_info.switch_time) {
+		sdata_info(sdata, "advertised TTLM ended\n");
+		ieee80211_adv_ttlm_restore(sdata);
+		return;
+	}
 
 	/*
 	 * Before RSNA, the 4-way handshake uses the association link
@@ -8087,6 +8146,7 @@ static void ieee80211_tid_to_link_map_work(struct wiphy *wiphy,
 
 	sdata->u.mgd.ttlm_info.active = true;
 	sdata->u.mgd.ttlm_info.switch_time = 0;
+	ieee80211_adv_ttlm_end_queue(sdata);
 }
 
 void ieee80211_mgd_sta_authorized(struct sta_info *sta)
@@ -8108,47 +8168,24 @@ ieee80211_adv_ttlm_known(struct ieee80211_sub_if_data *sdata,
 {
 	const struct ieee80211_adv_ttlm_info *cur = &sdata->u.mgd.ttlm_info;
 
-	if (cur->switch_time)
-		return cur->switch_time == ttlm_info->switch_time &&
-		       cur->duration == ttlm_info->duration &&
-		       cur->map == ttlm_info->map;
-
-	return cur->active && cur->map == ttlm_info->map;
+	return cur->switch_time == ttlm_info->switch_time &&
+	       cur->duration == ttlm_info->duration &&
+	       cur->map == ttlm_info->map;
 }
 
 static bool ieee80211_process_adv_ttlm(struct ieee80211_sub_if_data *sdata,
 				       struct ieee802_11_elems *elems,
 				       u64 beacon_ts)
 {
+	struct ieee80211_adv_ttlm_info *cur = &sdata->u.mgd.ttlm_info;
+	ktime_t now = ktime_get_boottime();
 	u8 i;
-	int ret;
 
 	if (!ieee80211_vif_is_mld(&sdata->vif))
 		return true;
 
 	if (!elems->ttlm_num) {
-		if (sdata->u.mgd.ttlm_info.switch_time) {
-			/* if a planned TID-to-link mapping was cancelled -
-			 * abort it
-			 */
-			wiphy_hrtimer_work_cancel(sdata->local->hw.wiphy,
-						  &sdata->u.mgd.ttlm_work);
-		} else if (sdata->u.mgd.ttlm_info.active) {
-			/* if no TID-to-link element, set to default mapping in
-			 * which all TIDs are mapped to all setup links
-			 */
-			ret = ieee80211_vif_set_links(sdata,
-						      sdata->vif.valid_links,
-						      0);
-			if (ret) {
-				sdata_info(sdata, "Failed setting valid/dormant links\n");
-				return true;
-			}
-			ieee80211_vif_cfg_change_notify(sdata,
-							BSS_CHANGED_MLD_VALID_LINKS);
-		}
-		memset(&sdata->u.mgd.ttlm_info, 0,
-		       sizeof(sdata->u.mgd.ttlm_info));
+		ieee80211_adv_ttlm_restore(sdata);
 		return true;
 	}
 
@@ -8165,16 +8202,34 @@ static bool ieee80211_process_adv_ttlm(struct ieee80211_sub_if_data *sdata,
 		}
 
 		/*
+		 * Without a switch time, the Expected Duration is what remains
+		 * after the last TBTT; count it from the reception of the frame.
+		 */
+		if (!ttlm_info.switch_time)
+			ieee80211_adv_ttlm_end_set(&ttlm_info, now);
+
+		/* the duration may only become shorter */
+		if (!ttlm_info.switch_time && cur->active &&
+		    !cur->switch_time && cur->map == ttlm_info.map &&
+		    ttlm_info.end &&
+		    (!cur->end || ktime_before(ttlm_info.end, cur->end))) {
+			cur->end = ttlm_info.end;
+			ieee80211_adv_ttlm_end_queue(sdata);
+			continue;
+		}
+
+		/*
 		 * The association decides by a scan result that can be older
 		 * than the established mapping, so apply it from here.
 		 */
 		if (!ttlm_info.switch_time &&
-		    !sdata->u.mgd.ttlm_info.active &&
-		    !sdata->u.mgd.ttlm_info.switch_time &&
+		    !cur->active &&
+		    !cur->switch_time &&
 		    !sdata->vif.neg_ttlm.valid &&
-		    (ttlm_info.map & sdata->vif.valid_links)) {
-			sdata->u.mgd.ttlm_info = ttlm_info;
-			sdata->u.mgd.ttlm_info.switch_time = 1;
+		    (ttlm_info.map & sdata->vif.valid_links) &&
+		    (!ttlm_info.end || ktime_after(ttlm_info.end, now))) {
+			*cur = ttlm_info;
+			cur->switch_time = 1;
 			wiphy_hrtimer_work_queue(sdata->local->hw.wiphy,
 						 &sdata->u.mgd.ttlm_work,
 						 us_to_ktime(0));
@@ -8186,10 +8241,6 @@ static bool ieee80211_process_adv_ttlm(struct ieee80211_sub_if_data *sdata,
 			u64 delay_usec;
 			u64 mask;
 
-			/*
-			 * The AP MLD announces the mapping up to the switch
-			 * time, also after the work applied it.
-			 */
 			if (ieee80211_adv_ttlm_known(sdata, &ttlm_info))
 				return true;
 
@@ -8212,6 +8263,21 @@ static bool ieee80211_process_adv_ttlm(struct ieee80211_sub_if_data *sdata,
 			if (delay > IEEE80211_ADV_TTLM_ST_UNDERFLOW)
 				return true;
 
+			ieee80211_adv_ttlm_end_set(&ttlm_info,
+						   ktime_add(now,
+							     ieee80211_tu_to_ktime(delay)));
+
+			/*
+			 * The AP MLD announces the mapping up to the switch
+			 * time, also after the work applied it.
+			 */
+			if (cur->active && !cur->switch_time &&
+			    cur->map == ttlm_info.map) {
+				cur->end = ttlm_info.end;
+				ieee80211_adv_ttlm_end_queue(sdata);
+				return true;
+			}
+
 			delay_usec = ieee80211_tu_to_usec(delay);
 
 			/* Link switching can take time, so schedule it
@@ -8223,7 +8289,7 @@ static bool ieee80211_process_adv_ttlm(struct ieee80211_sub_if_data *sdata,
 			else
 				delay_usec = 0;
 
-			sdata->u.mgd.ttlm_info = ttlm_info;
+			*cur = ttlm_info;
 			wiphy_hrtimer_work_cancel(sdata->local->hw.wiphy,
 						  &sdata->u.mgd.ttlm_work);
 			wiphy_hrtimer_work_queue(sdata->local->hw.wiphy,

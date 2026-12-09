@@ -565,6 +565,9 @@ struct ieee80211_adv_ttlm_info {
 	 */
 	u16 switch_time;
 	u32 duration; /* duration of the planned T2L map in TUs */
+	bool has_duration; /* the Expected Duration field is present */
+	/* CLOCK_BOOTTIME at which the mapping ends, or 0 if not known */
+	ktime_t end;
 	u16 map; /* map of usable links for all TIDs */
 	bool active; /* whether the advertised mapping is active or not */
 	bool held; /* the switch waits for the authorization of the AP */
