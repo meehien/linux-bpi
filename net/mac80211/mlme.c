@@ -8089,10 +8089,26 @@ out:
 	return ret;
 }
 
-/* all TIDs are mapped to all setup links again */
+static u16 ieee80211_neg_ttlm_links(const struct ieee80211_neg_ttlm *neg_ttlm)
+{
+	u16 map = 0;
+	u8 i;
+
+	for (i = 0; i < IEEE80211_TTLM_NUM_TIDS; i++)
+		map |= neg_ttlm->downlink[i] | neg_ttlm->uplink[i];
+
+	return map;
+}
+
+/*
+ * All TIDs are mapped to all setup links again, unless a negotiated TTLM
+ * is in force: its links are a subset of them (802.11be-2024 35.3.7.2.4).
+ */
 static void ieee80211_adv_ttlm_restore(struct ieee80211_sub_if_data *sdata)
 {
 	bool active = sdata->u.mgd.ttlm_info.active;
+	u64 changed = BSS_CHANGED_MLD_VALID_LINKS;
+	u16 dormant_links = 0;
 
 	memset(&sdata->u.mgd.ttlm_info, 0, sizeof(sdata->u.mgd.ttlm_info));
 	wiphy_hrtimer_work_cancel(sdata->local->hw.wiphy,
@@ -8101,11 +8117,19 @@ static void ieee80211_adv_ttlm_restore(struct ieee80211_sub_if_data *sdata)
 	if (!active)
 		return;
 
-	if (ieee80211_vif_set_links(sdata, sdata->vif.valid_links, 0)) {
+	if (sdata->vif.neg_ttlm.valid) {
+		dormant_links = sdata->vif.valid_links &
+				~ieee80211_neg_ttlm_links(&sdata->vif.neg_ttlm);
+		sdata->vif.suspended_links = dormant_links;
+		changed |= BSS_CHANGED_MLD_TTLM;
+	}
+
+	if (ieee80211_vif_set_links(sdata, sdata->vif.valid_links,
+				    dormant_links)) {
 		sdata_info(sdata, "Failed setting valid/dormant links\n");
 		return;
 	}
-	ieee80211_vif_cfg_change_notify(sdata, BSS_CHANGED_MLD_VALID_LINKS);
+	ieee80211_vif_cfg_change_notify(sdata, changed);
 }
 
 static void ieee80211_tid_to_link_map_work(struct wiphy *wiphy,
@@ -8839,12 +8863,9 @@ free:
 static int ieee80211_apply_neg_ttlm(struct ieee80211_sub_if_data *sdata,
 				    struct ieee80211_neg_ttlm neg_ttlm)
 {
-	u16 new_active_links, new_dormant_links, new_suspended_links, map = 0;
+	u16 new_active_links, new_dormant_links, new_suspended_links;
+	u16 map = ieee80211_neg_ttlm_links(&neg_ttlm);
 	int ret;
-	u8 i;
-
-	for (i = 0; i < IEEE80211_TTLM_NUM_TIDS; i++)
-		map |= neg_ttlm.downlink[i] | neg_ttlm.uplink[i];
 
 	/* If there is an active TTLM, unset previously suspended links */
 	if (sdata->vif.neg_ttlm.valid)
