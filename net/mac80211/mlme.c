@@ -8440,7 +8440,7 @@ static void ieee80211_ml_reconfiguration(struct ieee80211_sub_if_data *sdata,
 
 static int ieee80211_ttlm_set_links(struct ieee80211_sub_if_data *sdata,
 				    u16 active_links, u16 dormant_links,
-				    u16 suspended_links)
+				    u16 suspended_links, bool keep_neg)
 {
 	u64 changed = 0;
 	int ret;
@@ -8451,9 +8451,9 @@ static int ieee80211_ttlm_set_links(struct ieee80211_sub_if_data *sdata,
 	}
 
 	/* If there is an active negotiated TTLM, it should be discarded by
-	 * the new negotiated/advertised TTLM.
+	 * the new negotiated/advertised TTLM, unless the caller keeps it.
 	 */
-	if (sdata->vif.neg_ttlm.valid) {
+	if (sdata->vif.neg_ttlm.valid && !keep_neg) {
 		memset(&sdata->vif.neg_ttlm, 0, sizeof(sdata->vif.neg_ttlm));
 		sdata->vif.suspended_links = 0;
 		changed = BSS_CHANGED_MLD_TTLM;
@@ -8542,11 +8542,13 @@ static void ieee80211_adv_ttlm_restore(struct ieee80211_sub_if_data *sdata)
 static void ieee80211_tid_to_link_map_work(struct wiphy *wiphy,
 					   struct wiphy_work *work)
 {
-	u16 new_active_links, new_dormant_links;
+	u16 new_active_links, new_dormant_links, new_suspended_links = 0;
 	struct ieee80211_sub_if_data *sdata =
 		container_of(work, struct ieee80211_sub_if_data,
 			     u.mgd.ttlm_work.work);
+	u16 neg_links = ieee80211_neg_ttlm_links(&sdata->vif.neg_ttlm);
 	struct sta_info *sta;
+	bool keep_neg;
 
 	if (!sdata->u.mgd.ttlm_info.switch_time) {
 		sdata_info(sdata, "advertised TTLM ended\n");
@@ -8570,9 +8572,23 @@ static void ieee80211_tid_to_link_map_work(struct wiphy *wiphy,
 	new_dormant_links = ~sdata->u.mgd.ttlm_info.map &
 			    sdata->vif.valid_links;
 
+	/*
+	 * A negotiated TTLM stays only where the new mapping enables more
+	 * links than it. With the same links, both rules of 802.11be-2024
+	 * 35.3.7.2.4 apply, and it is discarded.
+	 */
+	keep_neg = sdata->vif.neg_ttlm.valid &&
+		   !(neg_links & ~new_active_links) &&
+		   neg_links != new_active_links;
+	if (keep_neg) {
+		new_suspended_links = new_active_links & ~neg_links;
+		new_active_links &= neg_links;
+		new_dormant_links |= new_suspended_links;
+	}
+
 	ieee80211_vif_set_links(sdata, sdata->vif.valid_links, 0);
 	if (ieee80211_ttlm_set_links(sdata, new_active_links, new_dormant_links,
-				     0))
+				     new_suspended_links, keep_neg))
 		return;
 
 	sdata->u.mgd.ttlm_info.active = true;
@@ -9298,7 +9314,8 @@ static int ieee80211_apply_neg_ttlm(struct ieee80211_sub_if_data *sdata,
 		(~map & sdata->vif.valid_links) & ~sdata->vif.dormant_links;
 	new_dormant_links = sdata->vif.dormant_links | new_suspended_links;
 	ret = ieee80211_ttlm_set_links(sdata, new_active_links,
-				       new_dormant_links, new_suspended_links);
+				       new_dormant_links, new_suspended_links,
+				       false);
 	if (ret)
 		return ret;
 
