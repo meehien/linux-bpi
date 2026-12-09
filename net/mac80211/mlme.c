@@ -2908,6 +2908,25 @@ void ieee80211_send_4addr_nullfunc(struct ieee80211_local *local,
 }
 
 /* spectrum management related things */
+static bool ieee80211_sta_csa_block_link(struct ieee80211_link_data *link)
+{
+	struct ieee80211_sub_if_data *sdata = link->sdata;
+	struct ieee80211_link_data *other;
+
+	if (!ieee80211_vif_is_mld(&sdata->vif) ||
+	    !wiphy_ext_feature_isset(sdata->local->hw.wiphy,
+				     NL80211_EXT_FEATURE_DFS_CAC_AFTER_CSA))
+		return false;
+
+	for_each_link_data(sdata, other) {
+		if (other != link && !other->conf->csa_active &&
+		    ieee80211_vif_link_active(&sdata->vif, other->link_id))
+			return true;
+	}
+
+	return false;
+}
+
 static void ieee80211_csa_switch_work(struct wiphy *wiphy,
 				      struct wiphy_work *work)
 {
@@ -3048,6 +3067,34 @@ static void ieee80211_csa_switch_work(struct wiphy *wiphy,
 	ieee80211_sta_reset_conn_monitor(sdata);
 }
 
+/*
+ * Another link that still waits under Channel Switch Mode 1 keeps the
+ * interface TX block, or takes the block of its own link where it can.
+ */
+static void ieee80211_sta_csa_unblock(struct ieee80211_link_data *link)
+{
+	struct ieee80211_sub_if_data *sdata = link->sdata;
+	struct ieee80211_link_data *other;
+	bool vif_blocked = false;
+
+	link->u.mgd.csa.blocked_tx = false;
+	ieee80211_link_set_tx_blocked(link, false);
+
+	for_each_link_data(sdata, other) {
+		if (!other->conf->csa_active || !other->u.mgd.csa.blocked_tx ||
+		    other->conf->tx_blocked)
+			continue;
+
+		if (ieee80211_sta_csa_block_link(other))
+			ieee80211_link_set_tx_blocked(other, true);
+		else
+			vif_blocked = true;
+	}
+
+	if (!vif_blocked)
+		ieee80211_vif_unblock_queues_csa(sdata);
+}
+
 static void ieee80211_chswitch_post_beacon(struct ieee80211_link_data *link)
 {
 	struct ieee80211_sub_if_data *sdata = link->sdata;
@@ -3060,12 +3107,10 @@ static void ieee80211_chswitch_post_beacon(struct ieee80211_link_data *link)
 
 	WARN_ON(!link->conf->csa_active);
 
-	ieee80211_vif_unblock_queues_csa(sdata);
-
 	link->conf->csa_active = false;
 	link->u.mgd.conn.dbe_enabled = false;
-	link->u.mgd.csa.blocked_tx = false;
 	link->u.mgd.csa.waiting_bcn = false;
+	ieee80211_sta_csa_unblock(link);
 
 	ret = drv_post_channel_switch(link);
 	if (ret) {
@@ -3143,10 +3188,8 @@ ieee80211_sta_abort_chanswitch(struct ieee80211_link_data *link)
 	if (rcu_access_pointer(link->conf->chanctx_conf))
 		ieee80211_link_unreserve_chanctx(link);
 
-	ieee80211_vif_unblock_queues_csa(sdata);
-
 	link->conf->csa_active = false;
-	link->u.mgd.csa.blocked_tx = false;
+	ieee80211_sta_csa_unblock(link);
 
 	drv_abort_channel_switch(link);
 }
@@ -3398,10 +3441,8 @@ ieee80211_sta_process_chanswitch(struct ieee80211_link_data *link,
 		 * possible, but also don't trust the public action frame much,
 		 * as it can't be protected.
 		 */
-		if (unlikely(link->u.mgd.csa.blocked_tx)) {
-			link->u.mgd.csa.blocked_tx = false;
-			ieee80211_vif_unblock_queues_csa(sdata);
-		}
+		if (unlikely(link->u.mgd.csa.blocked_tx))
+			ieee80211_sta_csa_unblock(link);
 		return;
 	}
 
@@ -3511,7 +3552,9 @@ ieee80211_sta_process_chanswitch(struct ieee80211_link_data *link,
 	link->u.mgd.beacon_crc_valid = false;
 	link->u.mgd.csa.blocked_tx = csa_ie.mode;
 
-	if (csa_ie.mode)
+	if (csa_ie.mode && ieee80211_sta_csa_block_link(link))
+		ieee80211_link_set_tx_blocked(link, true);
+	else if (csa_ie.mode)
 		ieee80211_vif_block_queues_csa(sdata);
 
 	cfg80211_ch_switch_started_notify(sdata->dev, &csa_ie.chanreq.oper,

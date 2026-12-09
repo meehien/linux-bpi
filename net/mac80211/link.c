@@ -702,6 +702,10 @@ static int _ieee80211_set_active_links(struct ieee80211_sub_if_data *sdata,
 						  BSS_CHANGED_TWT |
 						  BSS_CHANGED_HE_OBSS_PD |
 						  BSS_CHANGED_HE_BSS_COLOR);
+		/* the TX block of a switch can start while the link is inactive */
+		if (link->conf->tx_blocked)
+			ieee80211_link_info_change_notify(sdata, link,
+							  BSS_CHANGED_TX_BLOCKED);
 	}
 
 	old_active = sdata->vif.active_links;

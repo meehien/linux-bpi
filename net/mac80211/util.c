@@ -2196,6 +2196,8 @@ int ieee80211_reconfig(struct ieee80211_local *local)
 			} else if (!WARN_ON(!link)) {
 				if (link->conf->npca.enabled)
 					changed |= BSS_CHANGED_NPCA;
+				if (link->conf->tx_blocked)
+					changed |= BSS_CHANGED_TX_BLOCKED;
 
 				ieee80211_link_info_change_notify(sdata, link,
 								  changed);
