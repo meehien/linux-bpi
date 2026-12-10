@@ -8451,7 +8451,8 @@ static int ieee80211_ttlm_set_links(struct ieee80211_sub_if_data *sdata,
 	}
 
 	/* If there is an active negotiated TTLM, it should be discarded by
-	 * the new negotiated/advertised TTLM, unless the caller keeps it.
+	 * the new negotiated/advertised TTLM, unless the caller keeps it or
+	 * sets a new one.
 	 */
 	if (sdata->vif.neg_ttlm.valid && !keep_neg) {
 		memset(&sdata->vif.neg_ttlm, 0, sizeof(sdata->vif.neg_ttlm));
@@ -8484,7 +8485,7 @@ static int ieee80211_ttlm_set_links(struct ieee80211_sub_if_data *sdata,
 	}
 
 	sdata->vif.suspended_links = suspended_links;
-	if (sdata->vif.suspended_links)
+	if (sdata->vif.suspended_links || keep_neg)
 		changed |= BSS_CHANGED_MLD_TTLM;
 
 	ieee80211_vif_cfg_change_notify(sdata, changed);
@@ -9300,6 +9301,7 @@ static int ieee80211_apply_neg_ttlm(struct ieee80211_sub_if_data *sdata,
 				    struct ieee80211_neg_ttlm neg_ttlm)
 {
 	u16 new_active_links, new_dormant_links, new_suspended_links;
+	struct ieee80211_neg_ttlm old = sdata->vif.neg_ttlm;
 	u16 map = ieee80211_neg_ttlm_links(&neg_ttlm);
 	int ret;
 
@@ -9313,15 +9315,17 @@ static int ieee80211_apply_neg_ttlm(struct ieee80211_sub_if_data *sdata,
 	new_suspended_links =
 		(~map & sdata->vif.valid_links) & ~sdata->vif.dormant_links;
 	new_dormant_links = sdata->vif.dormant_links | new_suspended_links;
-	ret = ieee80211_ttlm_set_links(sdata, new_active_links,
-				       new_dormant_links, new_suspended_links,
-				       false);
-	if (ret)
-		return ret;
 
+	/* the driver reads the mapping when it is told of the change */
 	sdata->vif.neg_ttlm = neg_ttlm;
 	sdata->vif.neg_ttlm.valid = true;
-	return 0;
+	ret = ieee80211_ttlm_set_links(sdata, new_active_links,
+				       new_dormant_links, new_suspended_links,
+				       true);
+	if (ret)
+		sdata->vif.neg_ttlm = old;
+
+	return ret;
 }
 
 static void ieee80211_neg_ttlm_timeout_work(struct wiphy *wiphy,
