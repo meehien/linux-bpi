@@ -9,6 +9,7 @@
  */
 
 #include <linux/device.h>
+#include <linux/hex.h>
 #include <linux/module.h>
 #include <linux/netdevice.h>
 #include <linux/nl80211.h>
