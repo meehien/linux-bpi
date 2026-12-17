@@ -87,8 +87,10 @@ int mt7915_run(struct ieee80211_hw *hw)
 		ieee80211_queue_delayed_work(hw, &phy->mt76->mac_work,
 					     MT7915_WATCHDOG_TIME);
 
-	if (!running)
+	if (!running || !phy->counter_reset) {
 		mt7915_mac_reset_counters(phy);
+		phy->counter_reset = true;
+	}
 
 out:
 	return ret;
@@ -98,8 +100,6 @@ static int mt7915_start(struct ieee80211_hw *hw)
 {
 	struct mt7915_dev *dev = mt7915_hw_dev(hw);
 	int ret;
-
-	flush_work(&dev->init_work);
 
 	mutex_lock(&dev->mt76.mutex);
 	ret = mt7915_run(hw);
@@ -201,6 +201,38 @@ static void mt7915_init_bitrate_mask(struct ieee80211_vif *vif)
 	}
 }
 
+static bool mt7915_wed_wds_active(struct mt7915_dev *dev)
+{
+	return mtk_wed_device_active(&dev->mt76.mmio.wed) &&
+	       !is_mt7915(&dev->mt76);
+}
+
+static bool mt7915_wcid_is_wds(int idx)
+{
+	return idx >= MT76_WED_WDS_MIN && idx < MT76_WED_WDS_MAX;
+}
+
+static int mt7915_wcid_wds_alloc(struct mt7915_dev *dev)
+{
+	return __mt76_wcid_alloc(dev->mt76.wcid_mask, MT76_WED_WDS_MIN,
+				 MT76_WED_WDS_MAX);
+}
+
+static int mt7915_wcid_alloc(struct mt7915_dev *dev, int size)
+{
+	u32 *mask = dev->mt76.wcid_mask;
+	int idx;
+
+	if (!mt7915_wed_wds_active(dev))
+		return mt76_wcid_alloc(mask, size);
+
+	idx = mt76_wcid_alloc(mask, MT76_WED_WDS_MIN);
+	if (idx < 0)
+		idx = __mt76_wcid_alloc(mask, MT76_WED_WDS_MAX, size);
+
+	return idx;
+}
+
 static int mt7915_add_interface(struct ieee80211_hw *hw,
 				struct ieee80211_vif *vif)
 {
@@ -246,7 +278,7 @@ static int mt7915_add_interface(struct ieee80211_hw *hw,
 	dev->mt76.vif_mask |= BIT_ULL(mvif->mt76.idx);
 	phy->omac_mask |= BIT_ULL(mvif->mt76.omac_idx);
 
-	idx = mt76_wcid_alloc(dev->mt76.wcid_mask, mt7915_wtbl_size(dev));
+	idx = mt7915_wcid_alloc(dev, mt7915_wtbl_size(dev));
 	if (idx < 0) {
 		ret = -ENOSPC;
 		goto err;
@@ -256,6 +288,8 @@ static int mt7915_add_interface(struct ieee80211_hw *hw,
 	mvif->sta.wcid.idx = idx;
 	mvif->sta.wcid.tx_info |= MT_WCID_TX_INFO_SET;
 	mt76_wcid_init(&mvif->sta.wcid, phy->mt76->band_idx);
+	mt76_wcid_rx_group_pn_set(&mvif->sta.wcid, vif,
+				  &mvif->mt76.rx_group_pn);
 
 	mt7915_mac_wtbl_update(dev, idx,
 			       MT_WTBL_UPDATE_ADM_COUNT_CLEAR);
@@ -273,11 +307,14 @@ static int mt7915_add_interface(struct ieee80211_hw *hw,
 	mt7915_init_bitrate_mask(vif);
 	memset(&mvif->cap, -1, sizeof(mvif->cap));
 
+	rcu_assign_pointer(dev->mt76.wcid[idx], &mvif->sta.wcid);
 	mt7915_mcu_add_bss_info(phy, vif, true);
 	mt7915_mcu_add_sta(dev, vif, NULL, CONN_STATE_PORT_SECURE, true);
-	rcu_assign_pointer(dev->mt76.wcid[idx], &mvif->sta.wcid);
 
 	mutex_unlock(&dev->mt76.mutex);
+
+	if (!is_mt7915(&dev->mt76))
+		mt7915_mcu_set_vow_band(dev, mvif);
 
 	return 0;
 
@@ -320,6 +357,7 @@ static void mt7915_remove_interface(struct ieee80211_hw *hw,
 	dev->mt76.vif_mask &= ~BIT_ULL(mvif->mt76.idx);
 	phy->omac_mask &= ~BIT_ULL(mvif->mt76.omac_idx);
 	mt76_wcid_mask_clear(dev->mt76.wcid_mask, mvif->sta.wcid.idx);
+	mt76_cntdwn_clear(&mvif->cntdwn);
 	mutex_unlock(&dev->mt76.mutex);
 
 	spin_lock_bh(&dev->mt76.sta_poll_lock);
@@ -428,7 +466,7 @@ static int mt7915_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 	}
 
 	mt76_wcid_key_setup(&dev->mt76, wcid, key);
-	err = mt76_connac_mcu_add_key(&dev->mt76, vif, &msta->bip,
+	err = mt76_connac_mcu_add_key(&dev->mt76, vif, NULL,
 				      key, MCU_EXT_CMD(STA_REC_UPDATE),
 				      &msta->wcid, cmd);
 out:
@@ -457,6 +495,24 @@ out:
 	mutex_unlock(&dev->mt76.mutex);
 
 	return err;
+}
+
+static void
+mt7915_bss_rfch_update_iter(void *data, u8 *mac, struct ieee80211_vif *vif)
+{
+	struct mt7915_phy *phy = data;
+	bool bss_added;
+
+	if (vif->type == NL80211_IFTYPE_MONITOR)
+		return;
+
+	if (vif->type == NL80211_IFTYPE_STATION)
+		bss_added = !is_zero_ether_addr(vif->bss_conf.bssid);
+	else
+		bss_added = vif->bss_conf.enable_beacon;
+
+	if (bss_added)
+		mt7915_mcu_update_bss_rfch(phy, vif);
 }
 
 static int mt7915_config(struct ieee80211_hw *hw, int radio_idx,
@@ -508,6 +564,14 @@ static int mt7915_config(struct ieee80211_hw *hw, int radio_idx,
 		mt76_testmode_reset(phy->mt76, true);
 		mt76_wr(dev, MT_WF_RFCR(band), rxfilter);
 	}
+
+	if ((changed & IEEE80211_CONF_CHANGE_CHANNEL) &&
+	    !(hw->conf.flags & IEEE80211_CONF_OFFCHANNEL) &&
+	    !mt76_testmode_enabled(phy->mt76))
+		ieee80211_iterate_active_interfaces_mtx(hw,
+							IEEE80211_IFACE_ITER_NORMAL,
+							mt7915_bss_rfch_update_iter,
+							phy);
 
 	mutex_unlock(&dev->mt76.mutex);
 
@@ -737,16 +801,16 @@ mt7915_stop_ap(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 	mutex_unlock(&dev->mt76.mutex);
 }
 
-static void
-mt7915_channel_switch_beacon(struct ieee80211_hw *hw,
-			     struct ieee80211_vif *vif,
-			     struct cfg80211_chan_def *chandef)
+static void mt7915_sta_vow_init(struct mt7915_dev *dev, struct mt7915_sta *msta)
 {
-	struct mt7915_dev *dev = mt7915_hw_dev(hw);
+	/* mac80211 never passes a weight of 0, so 0 means that none is set */
+	u16 weight = msta->airtime_weight ?: IEEE80211_DEFAULT_AIRTIME_WEIGHT;
 
-	mutex_lock(&dev->mt76.mutex);
-	mt7915_mcu_add_beacon(hw, vif, true, BSS_CHANGED_BEACON);
-	mutex_unlock(&dev->mt76.mutex);
+	if (is_mt7915(&dev->mt76))
+		return;
+
+	mt7915_mcu_set_vow_drr_ctrl(dev, msta, VOW_DRR_CTRL_STA_PAUSE, 0);
+	mt7915_mcu_set_vow_drr_ctrl(dev, msta, VOW_DRR_CTRL_STA_ALL, weight);
 }
 
 int mt7915_mac_sta_add(struct mt76_dev *mdev, struct ieee80211_vif *vif,
@@ -756,19 +820,25 @@ int mt7915_mac_sta_add(struct mt76_dev *mdev, struct ieee80211_vif *vif,
 	struct mt7915_sta *msta = (struct mt7915_sta *)sta->drv_priv;
 	struct mt7915_vif *mvif = (struct mt7915_vif *)vif->drv_priv;
 	bool ext_phy = mvif->phy != &dev->phy;
-	int idx;
+	int idx = -1;
 
-	idx = mt76_wcid_alloc(dev->mt76.wcid_mask, MT7915_WTBL_STA);
+	if (mt7915_wed_wds_active(dev) &&
+	    test_bit(MT_WCID_FLAG_4ADDR, &msta->wcid.flags))
+		idx = mt7915_wcid_wds_alloc(dev);
+	if (idx < 0)
+		idx = mt7915_wcid_alloc(dev, MT7915_WTBL_STA);
 	if (idx < 0)
 		return -ENOSPC;
 
 	INIT_LIST_HEAD(&msta->rc_list);
 	INIT_LIST_HEAD(&msta->wcid.poll_list);
 	msta->vif = mvif;
+	msta->rx_off_owner = NULL;
 	msta->wcid.sta_disabled = 1;
 	msta->wcid.idx = idx;
 	msta->wcid.phy_idx = ext_phy;
 	msta->jiffies = jiffies;
+	clear_bit(MT_WCID_FLAG_PS, &msta->wcid.flags);
 
 	if (sta->tdls)
 		set_bit(MT_WCID_FLAG_TDLS_PEER, &msta->wcid.flags);
@@ -778,6 +848,7 @@ int mt7915_mac_sta_add(struct mt76_dev *mdev, struct ieee80211_vif *vif,
 	mt7915_mac_wtbl_update(dev, idx,
 			       MT_WTBL_UPDATE_ADM_COUNT_CLEAR);
 	mt7915_mcu_add_sta(dev, vif, sta, CONN_STATE_DISCONNECT, true);
+	mt7915_sta_vow_init(dev, msta);
 
 	return 0;
 }
@@ -808,6 +879,7 @@ __mt7915_drop_sta(void *ptr, u8 *mac, struct ieee80211_vif *vif)
 	msta->wcid.tx_info &= ~MT_WCID_TX_INFO_SET;
 	msta->wcid.sta_disabled = 1;
 	msta->wcid.sta = 0;
+	msta->rx_off_owner = NULL;
 }
 
 static void
@@ -834,13 +906,89 @@ mt7915_drop_other_sta(struct mt7915_dev *dev, struct ieee80211_vif *vif,
 	ieee80211_iterate_active_interfaces(data.hw, 0, __mt7915_drop_sta, &data);
 }
 
+static struct ieee80211_sta *
+mt7915_rx_sta_get(struct mt7915_dev *dev, int idx)
+{
+	struct mt76_wcid *wcid;
+
+	wcid = rcu_dereference_protected(dev->mt76.wcid[idx],
+					 lockdep_is_held(&dev->mt76.mutex));
+	return wcid_to_sta(wcid);
+}
+
+/* The RX search of the hardware takes the lower wlan index of two entries
+ * with one address, so a new entry gets its frames only after the others
+ * left the search.
+ */
+static void
+mt7915_rx_off_other_sta(struct mt7915_dev *dev, struct ieee80211_vif *vif,
+			struct ieee80211_sta *sta)
+{
+	struct mt7915_sta *msta = (struct mt7915_sta *)sta->drv_priv;
+	int i;
+
+	if (vif->type != NL80211_IFTYPE_AP)
+		return;
+
+	mutex_lock(&dev->mt76.mutex);
+	msta->rx_off_owner = NULL;
+	for (i = 0; i < ARRAY_SIZE(dev->mt76.wcid); i++) {
+		struct ieee80211_sta *other = mt7915_rx_sta_get(dev, i);
+		struct ieee80211_vif *other_vif;
+		struct mt7915_sta *other_msta;
+
+		if (!other || other == sta ||
+		    !ether_addr_equal(other->addr, sta->addr))
+			continue;
+
+		other_msta = (struct mt7915_sta *)other->drv_priv;
+		other_vif = container_of((void *)other_msta->vif,
+					 struct ieee80211_vif, drv_priv);
+		if (other_vif->type != NL80211_IFTYPE_AP)
+			continue;
+
+		if (!mt7915_mcu_set_wtbl_rx(dev, &other_msta->wcid, false))
+			other_msta->rx_off_owner = msta;
+	}
+	mutex_unlock(&dev->mt76.mutex);
+}
+
+static void
+mt7915_rx_restore_other_sta(struct mt7915_dev *dev, struct mt7915_sta *msta)
+{
+	int i;
+
+	lockdep_assert_held(&dev->mt76.mutex);
+
+	for (i = 0; i < ARRAY_SIZE(dev->mt76.wcid); i++) {
+		struct ieee80211_sta *other = mt7915_rx_sta_get(dev, i);
+		struct mt7915_sta *other_msta;
+
+		if (!other)
+			continue;
+
+		other_msta = (struct mt7915_sta *)other->drv_priv;
+		if (other_msta->rx_off_owner != msta)
+			continue;
+
+		other_msta->rx_off_owner = NULL;
+		mt7915_mcu_set_wtbl_rx(dev, &other_msta->wcid, true);
+	}
+}
+
+static void mt7915_mac_sta_wtbl_set(struct mt7915_dev *dev, u16 idx)
+{
+	u32 addr = mt7915_mac_wtbl_lmac_addr(dev, idx, 30);
+
+	mt76_rmw_field(dev, addr, GENMASK(7, 0), 0xa0);
+}
+
 int mt7915_mac_sta_event(struct mt76_dev *mdev, struct ieee80211_vif *vif,
 			 struct ieee80211_sta *sta, enum mt76_sta_event ev)
 {
 	struct mt7915_dev *dev = container_of(mdev, struct mt7915_dev, mt76);
 	struct mt7915_sta *msta = (struct mt7915_sta *)sta->drv_priv;
 	int i, ret;
-	u32 addr;
 
 	switch (ev) {
 	case MT76_STA_EVENT_ASSOC:
@@ -848,22 +996,28 @@ int mt7915_mac_sta_event(struct mt76_dev *mdev, struct ieee80211_vif *vif,
 		if (ret)
 			return ret;
 
-		addr = mt7915_mac_wtbl_lmac_addr(dev, msta->wcid.idx, 30);
-		mt76_rmw_field(dev, addr, GENMASK(7, 0), 0xa0);
+		mt7915_mac_sta_wtbl_set(dev, msta->wcid.idx);
 
-		ret = mt7915_mcu_add_rate_ctrl(dev, vif, sta, false);
+		ret = mt7915_mcu_add_rate_ctrl(dev, vif, sta, &msta->wcid, false);
 		if (ret)
 			return ret;
 
 		msta->wcid.tx_info |= MT_WCID_TX_INFO_SET;
 		msta->wcid.sta = 1;
 		msta->wcid.sta_disabled = 0;
+		mt7915_rx_off_other_sta(dev, vif, sta);
+		msta->conn_state = CONN_STATE_CONNECT;
 
 		return 0;
 
 	case MT76_STA_EVENT_AUTHORIZE:
 		mt7915_drop_other_sta(dev, vif, sta);
-		return mt7915_mcu_add_sta(dev, vif, sta, CONN_STATE_PORT_SECURE, false);
+		ret = mt7915_mcu_add_sta(dev, vif, sta, CONN_STATE_PORT_SECURE,
+					 false);
+		if (!ret)
+			msta->conn_state = CONN_STATE_PORT_SECURE;
+
+		return ret;
 
 	case MT76_STA_EVENT_DISASSOC:
 		mutex_lock(&dev->mt76.mutex);
@@ -872,6 +1026,12 @@ int mt7915_mac_sta_event(struct mt76_dev *mdev, struct ieee80211_vif *vif,
 		mutex_unlock(&dev->mt76.mutex);
 
 		mt7915_mcu_add_sta(dev, vif, sta, CONN_STATE_DISCONNECT, false);
+		if (msta->conn_state == CONN_STATE_CONNECT) {
+			mutex_lock(&dev->mt76.mutex);
+			mt7915_rx_restore_other_sta(dev, msta);
+			mutex_unlock(&dev->mt76.mutex);
+		}
+		msta->conn_state = CONN_STATE_DISCONNECT;
 		msta->wcid.tx_info &= ~MT_WCID_TX_INFO_SET;
 		msta->wcid.sta_disabled = 1;
 		msta->wcid.sta = 0;
@@ -886,9 +1046,22 @@ void mt7915_mac_sta_remove(struct mt76_dev *mdev, struct ieee80211_vif *vif,
 {
 	struct mt7915_dev *dev = container_of(mdev, struct mt7915_dev, mt76);
 	struct mt7915_sta *msta = (struct mt7915_sta *)sta->drv_priv;
+	int i;
 
 	mt7915_mac_wtbl_update(dev, msta->wcid.idx,
 			       MT_WTBL_UPDATE_ADM_COUNT_CLEAR);
+
+	if (msta->conn_state == CONN_STATE_CONNECT)
+		mt7915_rx_restore_other_sta(dev, msta);
+
+	/* the firmware can still hold an agreement whose delete failed, so
+	 * its table entry stays counted
+	 */
+	for (i = 0; i < ARRAY_SIZE(msta->twt.flow); i++) {
+		if (msta->twt.flowid_mask & BIT(i))
+			list_del_init(&msta->twt.flow[i].list);
+	}
+	msta->twt.flowid_mask = 0;
 
 	spin_lock_bh(&mdev->sta_poll_lock);
 	if (!list_empty(&msta->wcid.poll_list))
@@ -896,6 +1069,9 @@ void mt7915_mac_sta_remove(struct mt76_dev *mdev, struct ieee80211_vif *vif,
 	if (!list_empty(&msta->rc_list))
 		list_del_init(&msta->rc_list);
 	spin_unlock_bh(&mdev->sta_poll_lock);
+
+	/* Wait for a poller that moved the station to its private list. */
+	synchronize_rcu();
 }
 
 static void mt7915_tx(struct ieee80211_hw *hw,
@@ -1261,6 +1437,27 @@ static void mt7915_sta_rc_update(struct ieee80211_hw *hw,
 	ieee80211_queue_work(hw, &dev->rc_work);
 }
 
+static bool
+mt7915_bitrate_mask_he_valid(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+			     const struct cfg80211_bitrate_mask *mask)
+{
+	int band;
+
+	for (band = 0; band < NUM_NL80211_BANDS; band++) {
+		struct ieee80211_supported_band *sband = hw->wiphy->bands[band];
+		u8 gi = mask->control[band].he_gi;
+		u8 ltf = mask->control[band].he_ltf;
+
+		if (!sband || !ieee80211_get_he_iftype_cap_vif(sband, vif))
+			continue;
+
+		if (!mt76_connac_gi_ltf_fill(&gi, &ltf, false, NULL))
+			return false;
+	}
+
+	return true;
+}
+
 static int
 mt7915_set_bitrate_mask(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 			const struct cfg80211_bitrate_mask *mask)
@@ -1269,6 +1466,9 @@ mt7915_set_bitrate_mask(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 	struct mt7915_phy *phy = mt7915_hw_phy(hw);
 	struct mt7915_dev *dev = phy->dev;
 	u32 changed = IEEE80211_RC_SUPP_RATES_CHANGED;
+
+	if (!mt7915_bitrate_mask_he_valid(hw, vif, mask))
+		return -EINVAL;
 
 	mvif->bitrate_mask = *mask;
 
@@ -1286,6 +1486,133 @@ mt7915_set_bitrate_mask(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 	return 0;
 }
 
+/* covers the frames in flight and the WED frames during the PN set command */
+#define MT7915_WDS_PN_MARGIN	BIT_ULL(20)
+
+struct mt7915_wds_key_data {
+	struct ieee80211_sta *sta;
+	struct mt76_wcid *wcid;
+	int ret;
+};
+
+static void
+mt7915_sta_wds_key_iter(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+			struct ieee80211_sta *sta, struct ieee80211_key_conf *key,
+			void *data)
+{
+	struct mt7915_dev *dev = mt7915_hw_dev(hw);
+	struct mt7915_wds_key_data *kd = data;
+
+	if (sta != kd->sta || key->keyidx != kd->wcid->hw_key_idx || kd->ret)
+		return;
+
+	kd->ret = mt76_connac_mcu_add_key(&dev->mt76, vif, NULL, key,
+					  MCU_EXT_CMD(STA_REC_UPDATE),
+					  kd->wcid, SET_KEY);
+}
+
+static int mt7915_sta_wds_entry_add(struct ieee80211_hw *hw,
+				    struct ieee80211_vif *vif,
+				    struct ieee80211_sta *sta,
+				    struct mt76_wcid *wcid)
+{
+	struct mt7915_sta *msta = (struct mt7915_sta *)sta->drv_priv;
+	struct mt7915_dev *dev = mt7915_hw_dev(hw);
+	struct mt7915_wds_key_data kd = {
+		.sta = sta,
+		.wcid = wcid,
+	};
+	u64 pn;
+	int ret;
+
+	ret = __mt7915_mcu_add_sta(dev, vif, sta, wcid, msta->conn_state, true);
+	if (ret)
+		return ret;
+
+	mt7915_mac_wtbl_update(dev, wcid->idx, MT_WTBL_UPDATE_ADM_COUNT_CLEAR);
+
+	if (msta->conn_state != CONN_STATE_DISCONNECT) {
+		mt7915_mac_sta_wtbl_set(dev, wcid->idx);
+		ret = mt7915_mcu_add_rate_ctrl(dev, vif, sta, wcid, false);
+		if (ret)
+			return ret;
+	}
+
+	ret = mt7915_mcu_get_wtbl_pn(dev, &msta->wcid, &pn);
+	if (ret)
+		return ret;
+
+	ret = mt7915_mcu_set_wtbl_pn(dev, wcid, pn + MT7915_WDS_PN_MARGIN);
+	if (ret)
+		return ret;
+
+	ieee80211_iter_keys(hw, vif, mt7915_sta_wds_key_iter, &kd);
+
+	return kd.ret;
+}
+
+static void mt7915_sta_wed_set_4addr(struct ieee80211_hw *hw,
+				     struct ieee80211_vif *vif,
+				     struct ieee80211_sta *sta)
+{
+	struct mt7915_sta *msta = (struct mt7915_sta *)sta->drv_priv;
+	struct mt7915_dev *dev = mt7915_hw_dev(hw);
+	unsigned long rx_ba = 0;
+	struct mt76_wcid wcid;
+	int i, idx, prev_idx;
+
+	lockdep_assert_held(&dev->mt76.mutex);
+
+	prev_idx = msta->wcid.idx;
+	if (mt7915_wcid_is_wds(prev_idx) || msta->twt.flowid_mask)
+		return;
+
+	idx = mt7915_wcid_wds_alloc(dev);
+	if (idx < 0)
+		return;
+
+	mt76_wcid_tx_hold_set(&dev->mt76, &msta->wcid, true);
+	wcid = msta->wcid;
+	wcid.idx = idx;
+	if (mt7915_sta_wds_entry_add(hw, vif, sta, &wcid)) {
+		__mt7915_mcu_add_sta(dev, vif, sta, &wcid,
+				     CONN_STATE_DISCONNECT, false);
+		mt76_wcid_mask_clear(dev->mt76.wcid_mask, idx);
+		mt76_wcid_tx_hold_set(&dev->mt76, &msta->wcid, false);
+		return;
+	}
+
+	rcu_assign_pointer(dev->mt76.wcid[idx], &msta->wcid);
+	msta->wcid.idx = idx;
+	mt7915_sta_vow_init(dev, msta);
+	for (i = 0; i < ARRAY_SIZE(sta->txq); i++) {
+		struct mt76_txq *mtxq;
+
+		if (!sta->txq[i])
+			continue;
+
+		mtxq = (struct mt76_txq *)sta->txq[i]->drv_priv;
+		mtxq->wcid = idx;
+	}
+	mt76_wcid_tx_hold_set(&dev->mt76, &msta->wcid, false);
+
+	synchronize_rcu();
+
+	rcu_assign_pointer(dev->mt76.wcid[prev_idx], NULL);
+	mt76_wcid_mask_clear(dev->mt76.wcid_mask, prev_idx);
+	wcid.idx = prev_idx;
+	__mt7915_mcu_add_sta(dev, vif, sta, &wcid, CONN_STATE_DISCONNECT, false);
+
+	for (i = 0; i < IEEE80211_NUM_TIDS; i++) {
+		if (rcu_access_pointer(msta->wcid.aggr[i]))
+			rx_ba |= BIT(i);
+		if (test_bit(i, &msta->wcid.ampdu_state))
+			ieee80211_stop_tx_ba_session(sta, i);
+	}
+	if (rx_ba)
+		ieee80211_stop_rx_ba_session(vif, rx_ba, sta->addr);
+}
+
 static void mt7915_sta_set_4addr(struct ieee80211_hw *hw,
 				 struct ieee80211_vif *vif,
 				 struct ieee80211_sta *sta,
@@ -1294,15 +1621,20 @@ static void mt7915_sta_set_4addr(struct ieee80211_hw *hw,
 	struct mt7915_dev *dev = mt7915_hw_dev(hw);
 	struct mt7915_sta *msta = (struct mt7915_sta *)sta->drv_priv;
 
+	mutex_lock(&dev->mt76.mutex);
+
 	if (enabled)
 		set_bit(MT_WCID_FLAG_4ADDR, &msta->wcid.flags);
 	else
 		clear_bit(MT_WCID_FLAG_4ADDR, &msta->wcid.flags);
 
-	if (!msta->wcid.sta)
-		return;
+	if (mt7915_wed_wds_active(dev) && enabled)
+		mt7915_sta_wed_set_4addr(hw, vif, sta);
 
-	mt76_connac_mcu_wtbl_update_hdr_trans(&dev->mt76, vif, sta);
+	if (msta->wcid.sta)
+		mt76_connac_mcu_wtbl_update_hdr_trans(&dev->mt76, vif, sta);
+
+	mutex_unlock(&dev->mt76.mutex);
 }
 
 static void mt7915_sta_set_decap_offload(struct ieee80211_hw *hw,
@@ -1313,15 +1645,35 @@ static void mt7915_sta_set_decap_offload(struct ieee80211_hw *hw,
 	struct mt7915_dev *dev = mt7915_hw_dev(hw);
 	struct mt7915_sta *msta = (struct mt7915_sta *)sta->drv_priv;
 
+	mutex_lock(&dev->mt76.mutex);
+
 	if (enabled)
 		set_bit(MT_WCID_FLAG_HDR_TRANS, &msta->wcid.flags);
 	else
 		clear_bit(MT_WCID_FLAG_HDR_TRANS, &msta->wcid.flags);
 
-	if (!msta->wcid.sta)
-		return;
+	if (msta->wcid.sta)
+		mt76_connac_mcu_wtbl_update_hdr_trans(&dev->mt76, vif, sta);
 
-	mt76_connac_mcu_wtbl_update_hdr_trans(&dev->mt76, vif, sta);
+	mutex_unlock(&dev->mt76.mutex);
+}
+
+static void mt7915_sta_set_airtime_weight(struct ieee80211_hw *hw,
+					  struct ieee80211_vif *vif,
+					  struct ieee80211_sta *sta, u16 weight)
+{
+	struct mt7915_dev *dev = mt7915_hw_dev(hw);
+	struct mt7915_sta *msta = (struct mt7915_sta *)sta->drv_priv;
+
+	mutex_lock(&dev->mt76.mutex);
+
+	msta->airtime_weight = weight;
+	/* mt7915_mac_sta_add() creates the firmware entry of the station */
+	if (!is_mt7915(&dev->mt76))
+		mt7915_mcu_set_vow_drr_ctrl(dev, msta, VOW_DRR_CTRL_STA_ALL,
+					    weight);
+
+	mutex_unlock(&dev->mt76.mutex);
 }
 
 static int mt7915_sta_set_txpwr(struct ieee80211_hw *hw,
@@ -1666,13 +2018,18 @@ void mt7915_get_et_stats(struct ieee80211_hw *hw,
 static void
 mt7915_twt_teardown_request(struct ieee80211_hw *hw,
 			    struct ieee80211_sta *sta,
-			    u8 flowid)
+			    u8 flow)
 {
 	struct mt7915_sta *msta = (struct mt7915_sta *)sta->drv_priv;
+	u8 mask = mt76_connac_twt_teardown_mask(flow);
 	struct mt7915_dev *dev = mt7915_hw_dev(hw);
+	int i;
 
 	mutex_lock(&dev->mt76.mutex);
-	mt7915_mac_twt_teardown_flow(dev, msta, flowid);
+	for (i = 0; i < ARRAY_SIZE(msta->twt.flow); i++) {
+		if (mask & BIT(i))
+			mt7915_mac_twt_teardown_flow(dev, msta, i);
+	}
 	mutex_unlock(&dev->mt76.mutex);
 }
 
@@ -1748,15 +2105,24 @@ mt7915_net_fill_forward_path(struct ieee80211_hw *hw,
 	if (!mtk_wed_device_active(wed))
 		return -ENODEV;
 
-	if (msta->wcid.idx > 0xff)
+	if (is_mt7915(&dev->mt76)) {
+		if (msta->wcid.idx > 0xff)
+			return -EIO;
+	} else if (test_bit(MT_WCID_FLAG_4ADDR, &msta->wcid.flags) &&
+		   !mt7915_wcid_is_wds(msta->wcid.idx)) {
 		return -EIO;
+	}
 
 	path->type = DEV_PATH_MTK_WDMA;
 	path->dev = ctx->dev;
 	path->mtk_wdma.wdma_idx = wed->wdma_idx;
 	path->mtk_wdma.bss = mvif->mt76.idx;
-	path->mtk_wdma.wcid = is_mt7915(&dev->mt76) ? msta->wcid.idx : 0x3ff;
 	path->mtk_wdma.queue = phy->mt76->band_idx;
+	if (test_bit(MT_WCID_FLAG_4ADDR, &msta->wcid.flags) ||
+	    is_mt7915(&dev->mt76))
+		path->mtk_wdma.wcid = msta->wcid.idx;
+	else
+		path->mtk_wdma.wcid = 0x3ff;
 
 	ctx->dev = NULL;
 
@@ -1803,7 +2169,6 @@ const struct ieee80211_ops mt7915_ops = {
 	.release_buffered_frames = mt76_release_buffered_frames,
 	.get_txpower = mt76_get_txpower,
 	.set_sar_specs = mt7915_set_sar_specs,
-	.channel_switch_beacon = mt7915_channel_switch_beacon,
 	.get_stats = mt7915_get_stats,
 	.get_et_sset_count = mt7915_get_et_sset_count,
 	.get_et_stats = mt7915_get_et_stats,
@@ -1820,6 +2185,7 @@ const struct ieee80211_ops mt7915_ops = {
 	.sta_set_txpwr = mt7915_sta_set_txpwr,
 	.sta_set_4addr = mt7915_sta_set_4addr,
 	.sta_set_decap_offload = mt7915_sta_set_decap_offload,
+	.sta_set_airtime_weight = mt7915_sta_set_airtime_weight,
 	.add_twt_setup = mt7915_mac_add_twt_setup,
 	.twt_teardown_request = mt7915_twt_teardown_request,
 	.set_frag_threshold = mt7915_set_frag_threshold,

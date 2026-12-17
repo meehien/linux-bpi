@@ -55,7 +55,7 @@ static const u32 mt7996_offs[] = {
 	[MIB_BSCR6]		= 0x9e4,
 	[MIB_BSCR7]		= 0x9e8,
 	[MIB_BSCR17]		= 0xa10,
-	[MIB_TRDR1]		= 0xa28,
+	[MIB_TRDR0]		= 0xa24,
 	[MIB_TSCR0]		= 0x6b0,
 	[MIB_TSCR1]		= 0x6b4,
 	[MIB_TSCR2]		= 0x6b8,
@@ -100,7 +100,7 @@ static const u32 mt7992_offs[] = {
 	[MIB_BSCR6]		= 0xae0,
 	[MIB_BSCR7]		= 0xae4,
 	[MIB_BSCR17]		= 0xb0c,
-	[MIB_TRDR1]		= 0xb24,
+	[MIB_TRDR0]		= 0xb20,
 	[MIB_TSCR0]		= 0x6b0,
 	[MIB_TSCR1]		= 0x6b4,
 	[MIB_TSCR2]		= 0x6b8,
@@ -145,7 +145,7 @@ static const u32 mt7990_offs[] = {
 	[MIB_BSCR6]		= 0xbd0,
 	[MIB_BSCR7]		= 0xbd4,
 	[MIB_BSCR17]		= 0xbfc,
-	[MIB_TRDR1]		= 0xc14,
+	[MIB_TRDR0]		= 0xc10,
 	[MIB_TSCR0]		= 0x750,
 	[MIB_TSCR1]		= 0x754,
 	[MIB_TSCR2]		= 0x758,
@@ -454,25 +454,38 @@ static int mt7996_mmio_wed_reset(struct mtk_wed_device *wed)
 	struct mt76_dev *mdev = container_of(wed, struct mt76_dev, mmio.wed);
 	struct mt7996_dev *dev = container_of(mdev, struct mt7996_dev, mt76);
 	struct mt76_phy *mphy = &dev->mphy;
-	int ret;
+	int ret = 0;
 
 	ASSERT_RTNL();
 
-	if (test_and_set_bit(MT76_STATE_WED_RESET, &mphy->state))
-		return -EBUSY;
+	rtnl_unlock();
+	mutex_lock(&mdev->mutex);
 
-	ret = mt7996_mcu_set_ser(dev, UNI_CMD_SER_TRIGGER, UNI_CMD_SER_SET_RECOVER_FROM_ETH,
-				 mphy->band_idx);
+	if (test_and_set_bit(MT76_STATE_WED_RESET, &mphy->state)) {
+		mutex_unlock(&mdev->mutex);
+		rtnl_lock();
+		return -EBUSY;
+	}
+
+	/* a reset that is still pending runs the WED handshake */
+	if (!test_bit(MT76_MCU_RESET, &mphy->state))
+		ret = mt7996_mcu_set_ser(dev, UNI_CMD_SER_TRIGGER,
+					 UNI_CMD_SER_SET_RECOVER_FROM_ETH,
+					 mphy->band_idx);
+	if (ret == -ESHUTDOWN)
+		ret = 0;
+
+	mutex_unlock(&mdev->mutex);
+
 	if (ret)
 		goto out;
 
-	rtnl_unlock();
 	if (!wait_for_completion_timeout(&mdev->mmio.wed_reset, 20 * HZ)) {
 		dev_err(mdev->dev, "wed reset timeout\n");
 		ret = -ETIMEDOUT;
 	}
-	rtnl_lock();
 out:
+	rtnl_lock();
 	clear_bit(MT76_STATE_WED_RESET, &mphy->state);
 
 	return ret;
@@ -488,9 +501,6 @@ int mt7996_mmio_wed_init(struct mt7996_dev *dev, void *pdev_ptr,
 	u32 hif1_ofs;
 
 	if (!wed_enable)
-		return 0;
-
-	if (hif2 && !mtk_wed_device_active(&dev->mt76.mmio.wed))
 		return 0;
 
 	hif1_ofs = dev->hif2 ? MT_WFDMA0_PCIE1(0) - MT_WFDMA0(0) : 0;
@@ -616,6 +626,7 @@ int mt7996_mmio_wed_init(struct mt7996_dev *dev, void *pdev_ptr,
 	wed->wlan.release_rx_buf = mt76_wed_release_rx_buf;
 	wed->wlan.offload_enable = mt76_wed_offload_enable;
 	wed->wlan.offload_disable = mt76_wed_offload_disable;
+	wed->wlan.flow_prio = mt76_wed_flow_prio;
 	if (!hif2) {
 		wed->wlan.reset = mt7996_mmio_wed_reset;
 		wed->wlan.reset_complete = mt76_wed_reset_complete;
@@ -839,7 +850,8 @@ struct mt7996_dev *mt7996_mmio_probe(struct device *pdev,
 		.drv_flags = MT_DRV_TXWI_NO_FREE |
 			     MT_DRV_AMSDU_OFFLOAD |
 			     MT_DRV_HW_MGMT_TXQ |
-			     MT_DRV_HW_PS_BUFFERING,
+			     MT_DRV_HW_PS_BUFFERING |
+			     MT_DRV_TX_INFLIGHT_LIMIT,
 		.survey_flags = SURVEY_INFO_TIME_TX |
 				SURVEY_INFO_TIME_RX |
 				SURVEY_INFO_TIME_BSS_RX,

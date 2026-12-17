@@ -34,6 +34,7 @@ static const struct ieee80211_iface_combination if_comb_global = {
 			       BIT(NL80211_CHAN_WIDTH_40) |
 			       BIT(NL80211_CHAN_WIDTH_80) |
 			       BIT(NL80211_CHAN_WIDTH_160),
+	.beacon_int_min_gcd = 100,
 };
 
 static const struct ieee80211_iface_combination if_comb_global_7992 = {
@@ -46,6 +47,7 @@ static const struct ieee80211_iface_combination if_comb_global_7992 = {
 			       BIT(NL80211_CHAN_WIDTH_40) |
 			       BIT(NL80211_CHAN_WIDTH_80) |
 			       BIT(NL80211_CHAN_WIDTH_160),
+	.beacon_int_min_gcd = 100,
 };
 
 static const struct ieee80211_iface_limit if_limits[] = {
@@ -89,8 +91,12 @@ static const struct wiphy_iftype_ext_capab iftypes_ext_capa[] = {
 		.extended_capabilities_len = sizeof(if_types_ext_capa_ap),
 		.eml_capabilities = IEEE80211_EML_CAP_EMLSR_SUPP,
 		.mld_capa_and_ops =
+			FIELD_PREP_CONST(IEEE80211_MLD_CAP_OP_TID_TO_LINK_MAP_NEG_SUPP,
+					 IEEE80211_MLD_CAP_OP_TID_TO_LINK_MAP_NEG_SUPP_SAME) |
 			FIELD_PREP_CONST(IEEE80211_MLD_CAP_OP_MAX_SIMUL_LINKS,
 					 MT7996_MAX_RADIOS - 1),
+		.ext_mld_capa_and_ops =
+			IEEE80211_EHT_ML_EXT_MLD_CAPA_EMLSR_ENA_ON_ONE_LINK,
 	}, {
 		.iftype = NL80211_IFTYPE_STATION,
 		.extended_capabilities = if_types_ext_capa_ap,
@@ -98,6 +104,8 @@ static const struct wiphy_iftype_ext_capab iftypes_ext_capa[] = {
 		.extended_capabilities_len = sizeof(if_types_ext_capa_ap),
 		.mld_capa_and_ops =
 			FIELD_PREP_CONST(IEEE80211_MLD_CAP_OP_FREQ_SEP_TYPE_IND, 1) |
+			FIELD_PREP_CONST(IEEE80211_MLD_CAP_OP_TID_TO_LINK_MAP_NEG_SUPP,
+					 IEEE80211_MLD_CAP_OP_TID_TO_LINK_MAP_NEG_SUPP_SAME) |
 			FIELD_PREP_CONST(IEEE80211_MLD_CAP_OP_MAX_SIMUL_LINKS,
 					 MT7996_MAX_RADIOS - 1),
 	},
@@ -110,14 +118,15 @@ static ssize_t mt7996_thermal_temp_show(struct device *dev,
 	struct mt7996_phy *phy = dev_get_drvdata(dev);
 	int i = to_sensor_dev_attr(attr)->index;
 	int temperature;
+	int ret;
 
 	switch (i) {
 	case 0:
-		temperature = mt7996_mcu_get_temperature(phy);
-		if (temperature < 0)
-			return temperature;
+		ret = mt7996_mcu_get_temperature(phy, &temperature);
+		if (ret)
+			return ret;
 		/* display in millidegree celcius */
-		return sprintf(buf, "%u\n", temperature * 1000);
+		return sprintf(buf, "%d\n", temperature * 1000);
 	case 1:
 	case 2:
 		return sprintf(buf, "%u\n",
@@ -156,9 +165,8 @@ static ssize_t mt7996_thermal_temp_store(struct device *dev,
 	}
 
 	phy->throttle_temp[i - 1] = val;
-	mutex_unlock(&phy->dev->mt76.mutex);
-
 	ret = mt7996_mcu_set_thermal_protect(phy, true);
+	mutex_unlock(&phy->dev->mt76.mutex);
 	if (ret)
 		return ret;
 
@@ -234,10 +242,34 @@ static const struct thermal_cooling_device_ops mt7996_thermal_ops = {
 	.set_cur_state = mt7996_thermal_set_cur_throttle_state,
 };
 
+static int mt7996_thermal_get_temp(struct thermal_zone_device *tz, int *temp)
+{
+	struct mt7996_phy *phy = thermal_zone_device_priv(tz);
+	int val, ret;
+
+	mutex_lock(&phy->dev->mt76.mutex);
+	ret = mt7996_mcu_get_temperature(phy, &val);
+	mutex_unlock(&phy->dev->mt76.mutex);
+	if (ret)
+		return ret;
+
+	*temp = val * 1000;
+	return 0;
+}
+
+static const struct thermal_zone_device_ops mt7996_tz_ops = {
+	.get_temp = mt7996_thermal_get_temp,
+};
+
 static void mt7996_unregister_thermal(struct mt7996_phy *phy)
 {
 	struct wiphy *wiphy = phy->mt76->hw->wiphy;
 	char name[sizeof("cooling_deviceXXX")];
+
+	if (phy->tzone) {
+		devm_thermal_of_zone_unregister(phy->dev->mt76.dev, phy->tzone);
+		phy->tzone = NULL;
+	}
 
 	if (!phy->cdev)
 		return;
@@ -245,6 +277,7 @@ static void mt7996_unregister_thermal(struct mt7996_phy *phy)
 	snprintf(name, sizeof(name), "cooling_device%d", phy->mt76->band_idx);
 	sysfs_remove_link(&wiphy->dev.kobj, name);
 	thermal_cooling_device_unregister(phy->cdev);
+	phy->cdev = NULL;
 }
 
 static int mt7996_thermal_init(struct mt7996_phy *phy)
@@ -275,14 +308,28 @@ static int mt7996_thermal_init(struct mt7996_phy *phy)
 	phy->throttle_temp[MT7996_CRIT_TEMP_IDX] = MT7996_CRIT_TEMP;
 	phy->throttle_temp[MT7996_MAX_TEMP_IDX] = MT7996_MAX_TEMP;
 
+	if (IS_ENABLED(CONFIG_THERMAL_OF))
+		phy->tzone = devm_thermal_of_zone_register(phy->dev->mt76.dev,
+							   phy->mt76->band_idx,
+							   phy, &mt7996_tz_ops);
+	if (IS_ERR(phy->tzone)) {
+		if (PTR_ERR(phy->tzone) != -ENODEV)
+			dev_warn(phy->dev->mt76.dev,
+				 "failed to register thermal zone %d: %ld\n",
+				 phy->mt76->band_idx, PTR_ERR(phy->tzone));
+		phy->tzone = NULL;
+	}
+
 	if (!IS_REACHABLE(CONFIG_HWMON))
 		return 0;
 
 	hwmon = devm_hwmon_device_register_with_groups(&wiphy->dev, name, phy,
 						       mt7996_hwmon_groups);
 
-	if (IS_ERR(hwmon))
+	if (IS_ERR(hwmon)) {
+		mt7996_unregister_thermal(phy);
 		return PTR_ERR(hwmon);
+	}
 
 	return 0;
 }
@@ -408,6 +455,7 @@ mt7996_regd_notifier(struct wiphy *wiphy,
 
 		mt7996_init_txpower(phy);
 		phy->mt76->dfs_state = MT_DFS_STATE_UNKNOWN;
+		mt7996_dfs_set_radar_required(phy);
 		mt7996_dfs_init_radar_detector(phy);
 	}
 }
@@ -423,6 +471,7 @@ mt7996_init_wiphy_band(struct ieee80211_hw *hw, struct mt7996_phy *phy)
 
 	phy->slottime = 9;
 	phy->beacon_rate = -1;
+	phy->txpower = INT_MIN;
 	phy->rxfilter = MT_WF_RFCR_DROP_OTHER_UC;
 
 	if (phy->mt76->cap.has_2ghz) {
@@ -472,18 +521,6 @@ mt7996_init_wiphy_band(struct ieee80211_hw *hw, struct mt7996_phy *phy)
 	mt7996_set_stream_vht_txbf_caps(phy);
 	mt7996_set_stream_he_eht_caps(phy);
 	mt7996_init_txpower(phy);
-
-	/* Register a LED classdev for every band, not just the primary one.
-	 * Under single-wiphy MLO the 5/6 GHz bands are brought up through
-	 * mt7996_register_phy(); without these callbacks mt76_led_init() skips
-	 * them and only the 2.4 GHz LED is exposed. The hardware TX-blink path
-	 * is already indexed by band_idx, so per-band blink works once the
-	 * classdev exists.
-	 */
-	if (IS_ENABLED(CONFIG_MT76_LEDS)) {
-		phy->mt76->leds.cdev.brightness_set = mt7996_led_set_brightness;
-		phy->mt76->leds.cdev.blink_set = mt7996_led_set_blink;
-	}
 }
 
 static void
@@ -518,6 +555,7 @@ mt7996_init_wiphy(struct ieee80211_hw *hw, struct mtk_wed_device *wed)
 
 	wiphy->radio = dev->radios;
 	wiphy->addresses = dev->radio_addrs;
+	wiphy->rts_threshold = MT7996_RTS_LEN_THRES;
 
 	wiphy->reg_notifier = mt7996_regd_notifier;
 	wiphy->flags |= WIPHY_FLAG_HAS_CHANNEL_SWITCH |
@@ -538,6 +576,23 @@ mt7996_init_wiphy(struct ieee80211_hw *hw, struct mtk_wed_device *wed)
 	wiphy_ext_feature_set(wiphy, NL80211_EXT_FEATURE_CAN_REPLACE_PTK0);
 	wiphy_ext_feature_set(wiphy, NL80211_EXT_FEATURE_MU_MIMO_AIR_SNIFFER);
 	wiphy_ext_feature_set(wiphy, NL80211_EXT_FEATURE_SET_SCAN_DWELL);
+	wiphy_ext_feature_set(wiphy, NL80211_EXT_FEATURE_PUNCT);
+	wiphy_ext_feature_set(wiphy, NL80211_EXT_FEATURE_SCS);
+	wiphy_ext_feature_set(wiphy, NL80211_EXT_FEATURE_MSCS);
+	wiphy_ext_feature_set(wiphy, NL80211_EXT_FEATURE_BEACON_CRIT_UPDATE);
+	wiphy_ext_feature_set(wiphy, NL80211_EXT_FEATURE_MBSSID_CRIT_UPDATE);
+	wiphy_ext_feature_set(wiphy, NL80211_EXT_FEATURE_AP_ADV_TTLM);
+	wiphy_ext_feature_set(wiphy, NL80211_EXT_FEATURE_MBSSID_ADV_TTLM);
+	wiphy_ext_feature_set(wiphy, NL80211_EXT_FEATURE_AP_NEG_TTLM);
+	wiphy_ext_feature_set(wiphy,
+			      NL80211_EXT_FEATURE_AP_REMOVAL_TIMER_OFFLOAD);
+	wiphy_ext_feature_set(wiphy, NL80211_EXT_FEATURE_CSA_BEACON_UPDATE);
+	if (mt7996_has_sta_prof_cntdwn(dev))
+		wiphy_ext_feature_set(wiphy,
+				      NL80211_EXT_FEATURE_STA_PROF_CNTDWN);
+	wiphy_ext_feature_set(wiphy, NL80211_EXT_FEATURE_AP_BCAST_TWT);
+	wiphy_ext_feature_set(wiphy, NL80211_EXT_FEATURE_AP_EPCS);
+	wiphy_ext_feature_set(wiphy, NL80211_EXT_FEATURE_DFS_CAC_AFTER_CSA);
 
 	if (mt7996_eeprom_has_background_radar(dev) &&
 	    (!mdev->dev->of_node ||
@@ -553,9 +608,20 @@ mt7996_init_wiphy(struct ieee80211_hw *hw, struct mtk_wed_device *wed)
 	ieee80211_hw_set(hw, SUPPORTS_MULTI_BSSID);
 	ieee80211_hw_set(hw, CHANCTX_STA_CSA);
 	ieee80211_hw_set(hw, CONNECTION_MONITOR);
+	ieee80211_hw_set(hw, SINGLE_SCAN_ON_ALL_BANDS);
+	ieee80211_hw_set(hw, DEFERRED_AIRTIME_REPORT);
+	ieee80211_hw_set(hw, AP_REMOVAL_BEACON_HOLD);
+	ieee80211_hw_set(hw, HANDLES_QUIET_CSA);
 
 	hw->max_tx_fragments = 4;
+	hw->beacon_lead = MT7996_PRE_TBTT_US;
 	wiphy->txq_memory_limit = 32 << 20; /* 32 MiB */
+
+	/* init led callbacks */
+	if (IS_ENABLED(CONFIG_MT76_LEDS)) {
+		dev->mphy.leds.cdev.brightness_set = mt7996_led_set_brightness;
+		dev->mphy.leds.cdev.blink_set = mt7996_led_set_blink;
+	}
 
 	wiphy->max_scan_ssids = 4;
 	wiphy->max_scan_ie_len = IEEE80211_MAX_DATA_LEN;
@@ -622,21 +688,24 @@ static void mt7996_mac_init_basic_rates(struct mt7996_dev *dev)
 	}
 }
 
+void mt7996_init_led_mux(struct mt7996_dev *dev)
+{
+	u32 reg;
+
+	if (!IS_ENABLED(CONFIG_MT76_LEDS))
+		return;
+
+	reg = dev->mphy.leds.pin ? MT_LED_GPIO_MUX3 : MT_LED_GPIO_MUX2;
+	mt76_rmw_field(dev, reg, MT_LED_GPIO_SEL_MASK, 4);
+}
+
 void mt7996_mac_init(struct mt7996_dev *dev)
 {
 #define HIF_TXD_V2_1	0x21
+	struct mt7996_phy *phy;
 	int i, rx_path_type;
 
 	mt76_clear(dev, MT_MDP_DCR2, MT_MDP_DCR2_RX_TRANS_SHORT);
-
-	for (i = 0; i < mt7996_wtbl_size(dev); i++)
-		mt7996_mac_wtbl_update(dev, i,
-				       MT_WTBL_UPDATE_ADM_COUNT_CLEAR);
-
-	if (IS_ENABLED(CONFIG_MT76_LEDS)) {
-		i = dev->mphy.leds.pin ? MT_LED_GPIO_MUX3 : MT_LED_GPIO_MUX2;
-		mt76_rmw_field(dev, i, MT_LED_GPIO_SEL_MASK, 4);
-	}
 
 	/* rro module init */
 	if (dev->hif2) {
@@ -671,6 +740,9 @@ void mt7996_mac_init(struct mt7996_dev *dev)
 	for (i = MT_BAND0; i <= MT_BAND2; i++)
 		mt7996_mac_init_band(dev, i);
 
+	mt7996_for_each_phy(dev, phy)
+		mt7996_vow_init(phy);
+
 	mt7996_mac_init_basic_rates(dev);
 }
 
@@ -692,6 +764,15 @@ int mt7996_txbf_init(struct mt7996_dev *dev)
 
 	/* enable eBF */
 	return mt7996_mcu_set_txbf(dev, BF_HW_EN_UPDATE);
+}
+
+void mt7996_vow_init(struct mt7996_phy *phy)
+{
+	mt7996_mcu_set_vow_drr_ctrl(phy->dev, phy->mt76->band_idx, NULL, NULL,
+				    VOW_DRR_CTRL_AIRTIME_DEFICIT_BOUND, 0);
+	mt7996_mcu_set_vow_drr_ctrl(phy->dev, phy->mt76->band_idx, NULL, NULL,
+				    VOW_DRR_CTRL_AIRTIME_QUANTUM_ALL, 0);
+	mt7996_mcu_set_vow_feature_ctrl(phy);
 }
 
 static int mt7996_register_phy(struct mt7996_dev *dev, enum mt76_band_id band)
@@ -792,19 +873,6 @@ mt7996_unregister_phy(struct mt7996_phy *phy)
 		mt7996_unregister_thermal(phy);
 }
 
-static void mt7996_init_work(struct work_struct *work)
-{
-	struct mt7996_dev *dev = container_of(work, struct mt7996_dev,
-				 init_work);
-
-	mt7996_mcu_set_eeprom(dev);
-	mt7996_mac_init(dev);
-	mt7996_txbf_init(dev);
-
-	if (!is_mt7990(&dev->mt76))
-		mt7996_mcu_set_dup_wtbl(dev);
-}
-
 void mt7996_wfsys_reset(struct mt7996_dev *dev)
 {
 	if (!is_mt7990(&dev->mt76)) {
@@ -887,10 +955,6 @@ void mt7996_rro_hw_init(struct mt7996_dev *dev)
 
 	if (!mt7996_has_hwrro(dev))
 		return;
-
-	INIT_LIST_HEAD(&dev->wed_rro.page_cache);
-	for (i = 0; i < ARRAY_SIZE(dev->wed_rro.page_map); i++)
-		INIT_LIST_HEAD(&dev->wed_rro.page_map[i]);
 
 	if (!is_mt7996(&dev->mt76)) {
 		reg = MT_RRO_MSDU_PG_SEG_ADDR0;
@@ -1268,9 +1332,45 @@ static int mt7996_variant_fem_init(struct mt7996_dev *dev)
 	return 0;
 }
 
+int mt7996_global_wcid_init(struct mt7996_dev *dev)
+{
+	int idx = mt76_wcid_alloc(dev->mt76.wcid_mask,
+				  mt7996_wtbl_sta_limit(dev));
+
+	if (idx)
+		return -ENOSPC;
+
+	dev->mt76.global_wcid.idx = idx;
+	dev->mt76.global_wcid.hw_key_idx = -1;
+	dev->mt76.global_wcid.tx_info |= MT_WCID_TX_INFO_SET;
+	rcu_assign_pointer(dev->mt76.wcid[idx], &dev->mt76.global_wcid);
+
+	return 0;
+}
+
+static void mt7996_stop_hardware(struct mt7996_dev *dev)
+{
+	cancel_work_sync(&dev->dump_work);
+	cancel_work_sync(&dev->reset_work);
+	mt7996_dma_rx_napi_disable(dev);
+	mt7996_mcu_exit(dev);
+	cancel_work_sync(&dev->reconf_work);
+	cancel_work_sync(&dev->attlm_work);
+	hrtimer_cancel(&dev->cntdwn_timer);
+	cancel_work_sync(&dev->cntdwn_work);
+	cancel_work_sync(&dev->rdd_resume_work);
+	mt7996_tx_token_put(dev);
+	mt7996_dma_cleanup(dev);
+	if (mt7996_has_hwrro(dev) &&
+	    !mtk_wed_device_active(&dev->mt76.mmio.wed))
+		mt7996_rro_msdu_page_map_free(dev);
+	tasklet_disable(&dev->mt76.irq_tasklet);
+	mt7996_wed_rro_free(dev);
+}
+
 static int mt7996_init_hardware(struct mt7996_dev *dev)
 {
-	int ret, idx;
+	int i, ret;
 
 	mt76_wr(dev, MT_INT_SOURCE_CSR, ~0);
 	if (is_mt7992(&dev->mt76)) {
@@ -1278,9 +1378,11 @@ static int mt7996_init_hardware(struct mt7996_dev *dev)
 		mt76_rmw(dev, MT_AFE_CTL_BAND_PLL_03(MT_BAND1), MT_AFE_CTL_BAND_PLL_03_MSB_EN, 0);
 	}
 
-	INIT_WORK(&dev->init_work, mt7996_init_work);
 	INIT_WORK(&dev->wed_rro.work, mt7996_wed_rro_work);
 	INIT_LIST_HEAD(&dev->wed_rro.poll_list);
+	INIT_LIST_HEAD(&dev->wed_rro.page_cache);
+	for (i = 0; i < ARRAY_SIZE(dev->wed_rro.page_map); i++)
+		INIT_LIST_HEAD(&dev->wed_rro.page_map[i]);
 	spin_lock_init(&dev->wed_rro.lock);
 
 	ret = mt7996_variant_type_init(dev);
@@ -1295,31 +1397,30 @@ static int mt7996_init_hardware(struct mt7996_dev *dev)
 
 	ret = mt7996_mcu_init(dev);
 	if (ret)
-		return ret;
+		goto error;
 
 	ret = mt7996_wed_rro_init(dev);
 	if (ret)
-		return ret;
+		goto error;
 
 	ret = mt7996_variant_fem_init(dev);
 	if (ret)
-		return ret;
+		goto error;
 
 	ret = mt7996_eeprom_init(dev);
 	if (ret < 0)
-		return ret;
+		goto error;
 
-	/* Beacon and mgmt frames should occupy wcid 0 */
-	idx = mt76_wcid_alloc(dev->mt76.wcid_mask, MT7996_WTBL_STA);
-	if (idx)
-		return -ENOSPC;
-
-	dev->mt76.global_wcid.idx = idx;
-	dev->mt76.global_wcid.hw_key_idx = -1;
-	dev->mt76.global_wcid.tx_info |= MT_WCID_TX_INFO_SET;
-	rcu_assign_pointer(dev->mt76.wcid[idx], &dev->mt76.global_wcid);
+	ret = mt7996_global_wcid_init(dev);
+	if (ret)
+		goto error;
 
 	return 0;
+
+error:
+	mt7996_stop_hardware(dev);
+
+	return ret;
 }
 
 void mt7996_set_stream_vht_txbf_caps(struct mt7996_phy *phy)
@@ -1482,7 +1583,8 @@ mt7996_init_he_caps(struct mt7996_phy *phy, enum nl80211_band band,
 	switch (iftype) {
 	case NL80211_IFTYPE_AP:
 		he_cap_elem->mac_cap_info[0] |= IEEE80211_HE_MAC_CAP0_TWT_RES;
-		he_cap_elem->mac_cap_info[2] |= IEEE80211_HE_MAC_CAP2_BSR;
+		he_cap_elem->mac_cap_info[2] |= IEEE80211_HE_MAC_CAP2_BSR |
+						IEEE80211_HE_MAC_CAP2_BCAST_TWT;
 		he_cap_elem->mac_cap_info[4] |= IEEE80211_HE_MAC_CAP4_BQR;
 		he_cap_elem->mac_cap_info[5] |=
 			IEEE80211_HE_MAC_CAP5_OM_CTRL_UL_MU_DATA_DIS_RX;
@@ -1587,6 +1689,7 @@ mt7996_init_eht_caps(struct mt7996_phy *phy, enum nl80211_band band,
 
 	eht_cap_elem->mac_cap_info[0] =
 		IEEE80211_EHT_MAC_CAP0_OM_CONTROL |
+		IEEE80211_EHT_MAC_CAP0_SCS_TRAFFIC_DESC |
 		u8_encode_bits(IEEE80211_EHT_MAC_CAP0_MAX_MPDU_LEN_11454,
 			       IEEE80211_EHT_MAC_CAP0_MAX_MPDU_LEN_MASK);
 
@@ -1639,6 +1742,10 @@ mt7996_init_eht_caps(struct mt7996_phy *phy, enum nl80211_band band,
 		IEEE80211_EHT_PHY_CAP3_NG_16_MU_FEEDBACK |
 		IEEE80211_EHT_PHY_CAP3_CODEBOOK_4_2_SU_FDBK |
 		IEEE80211_EHT_PHY_CAP3_CODEBOOK_7_5_MU_FDBK;
+	if (band == NL80211_BAND_6GHZ)
+		eht_cap_elem->phy_cap_info[3] |=
+			u8_encode_bits((sts - 1) >> 2,
+				       IEEE80211_EHT_PHY_CAP3_SOUNDING_DIM_320MHZ_MASK);
 
 	eht_cap_elem->phy_cap_info[4] =
 		IEEE80211_EHT_PHY_CAP4_EHT_MU_PPDU_4_EHT_LTF_08_GI |
@@ -1678,6 +1785,11 @@ mt7996_init_eht_caps(struct mt7996_phy *phy, enum nl80211_band band,
 
 	if (iftype != NL80211_IFTYPE_AP)
 		return;
+
+	eht_cap_elem->mac_cap_info[0] |=
+		IEEE80211_EHT_MAC_CAP0_EPCS_PRIO_ACCESS;
+	eht_cap_elem->mac_cap_info[1] |=
+		IEEE80211_EHT_MAC_CAP1_UNSOL_EPCS_PRIO_ACCESS;
 
 	eht_cap_elem->phy_cap_info[3] |=
 		IEEE80211_EHT_PHY_CAP3_TRIG_SU_BF_FDBK |
@@ -1747,6 +1859,13 @@ void mt7996_set_stream_he_eht_caps(struct mt7996_phy *phy)
 						NL80211_BAND_6GHZ);
 }
 
+static void mt7996_set_hw_init_done(struct mt7996_dev *dev, bool done)
+{
+	spin_lock_bh(&dev->mt76.lock);
+	dev->recovery.hw_init_done = done;
+	spin_unlock_bh(&dev->mt76.lock);
+}
+
 int mt7996_register_device(struct mt7996_dev *dev)
 {
 	struct ieee80211_hw *hw = mt76_hw(dev);
@@ -1764,7 +1883,14 @@ int mt7996_register_device(struct mt7996_dev *dev)
 	init_waitqueue_head(&dev->reset_wait);
 	INIT_WORK(&dev->reset_work, mt7996_mac_reset_work);
 	INIT_WORK(&dev->dump_work, mt7996_mac_dump_work);
+	INIT_WORK(&dev->reconf_work, mt7996_mcu_mld_reconf_work);
+	INIT_WORK(&dev->attlm_work, mt7996_mcu_mld_attlm_work);
+	INIT_WORK(&dev->cntdwn_work, mt7996_mcu_beacon_cntdwn_work);
+	INIT_WORK(&dev->rdd_resume_work, mt7996_mcu_rdd_resume_work);
+	hrtimer_setup(&dev->cntdwn_timer, mt7996_mcu_beacon_cntdwn_timer,
+		      CLOCK_BOOTTIME, HRTIMER_MODE_ABS_SOFT);
 	mutex_init(&dev->dump_mutex);
+	dev->vow_atf_en = true;
 
 	ret = mt7996_init_hardware(dev);
 	if (ret)
@@ -1774,48 +1900,70 @@ int mt7996_register_device(struct mt7996_dev *dev)
 
 	ret = mt7996_register_phy(dev, MT_BAND1);
 	if (ret)
-		return ret;
+		goto stop_hw;
 
 	ret = mt7996_register_phy(dev, MT_BAND2);
 	if (ret)
-		return ret;
+		goto stop_hw;
 
 	ret = mt7996_npu_hw_init(dev);
 	if (ret)
-		return ret;
+		goto stop_hw;
 
 	mt7996_dma_rro_start(dev);
+
+	ret = mt7996_mcu_set_eeprom(dev);
+	if (ret)
+		goto stop_hw;
+
+	mt7996_mac_init(dev);
+
+	ret = mt7996_txbf_init(dev);
+	if (ret)
+		goto stop_hw;
+
+	ret = mt7996_mcu_set_dup_wtbl(dev);
+	if (ret)
+		goto stop_hw;
 
 	ret = mt76_register_device(&dev->mt76, true, mt76_rates,
 				   ARRAY_SIZE(mt76_rates));
 	if (ret)
-		return ret;
+		goto stop_hw;
+
+	mt7996_init_led_mux(dev);
 
 	mt7996_for_each_phy(dev, phy)
 		mt7996_thermal_init(phy);
 
-	ieee80211_queue_work(mt76_hw(dev), &dev->init_work);
-
-	dev->recovery.hw_init_done = true;
+	mt7996_set_hw_init_done(dev, true);
 
 	ret = mt7996_init_debugfs(dev);
 	if (ret)
-		goto error;
+		goto unregister;
 
 	ret = mt7996_coredump_register(dev);
 	if (ret)
-		goto error;
+		goto unregister;
 
 	return 0;
 
-error:
-	cancel_work_sync(&dev->init_work);
+unregister:
+	mt7996_set_hw_init_done(dev, false);
+	cancel_work_sync(&dev->dump_work);
+	cancel_work_sync(&dev->reset_work);
+	mt7996_for_each_phy(dev, phy)
+		mt7996_unregister_thermal(phy);
+	mt76_unregister_device(&dev->mt76);
+stop_hw:
+	mt7996_stop_hardware(dev);
 
 	return ret;
 }
 
 void mt7996_unregister_device(struct mt7996_dev *dev)
 {
+	mt7996_set_hw_init_done(dev, false);
 	cancel_work_sync(&dev->dump_work);
 	cancel_work_sync(&dev->wed_rro.work);
 	cancel_work_sync(&dev->reset_work);
@@ -1825,14 +1973,7 @@ void mt7996_unregister_device(struct mt7996_dev *dev)
 	mt7996_unregister_thermal(&dev->phy);
 	mt7996_coredump_unregister(dev);
 	mt76_unregister_device(&dev->mt76);
-	mt7996_wed_rro_free(dev);
-	mt7996_mcu_exit(dev);
-	mt7996_tx_token_put(dev);
-	mt7996_dma_cleanup(dev);
-	if (mt7996_has_hwrro(dev) &&
-	    !mtk_wed_device_active(&dev->mt76.mmio.wed))
-		mt7996_rro_msdu_page_map_free(dev);
-	tasklet_disable(&dev->mt76.irq_tasklet);
+	mt7996_stop_hardware(dev);
 
 	mt76_free_device(&dev->mt76);
 }

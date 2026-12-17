@@ -166,6 +166,10 @@ mt7921_pm_set(void *data, u64 val)
 	pm->enable_user = val;
 	mt7921_set_runtime_pm(dev);
 	mt76_connac_power_save_sched(&dev->mphy, pm);
+
+	if (!pm->enable && test_bit(MT76_STATE_RUNNING, &dev->mphy.state))
+		ieee80211_queue_delayed_work(mt76_hw(dev), &dev->mphy.mac_work,
+					     MT792x_WATCHDOG_TIME);
 out:
 	mutex_unlock(&dev->mt76.mutex);
 
@@ -189,8 +193,8 @@ mt7921_deep_sleep_set(void *data, u64 val)
 {
 	struct mt792x_dev *dev = data;
 	struct mt76_connac_pm *pm = &dev->pm;
-	bool monitor = !!(dev->mphy.hw->conf.flags & IEEE80211_CONF_MONITOR);
 	bool enable = !!val;
+	bool monitor;
 
 	if (mt76_is_usb(&dev->mt76))
 		return -EOPNOTSUPP;
@@ -199,6 +203,7 @@ mt7921_deep_sleep_set(void *data, u64 val)
 	if (pm->ds_enable_user == enable)
 		goto out;
 
+	monitor = mt792x_monitor_active(dev);
 	pm->ds_enable_user = enable;
 	pm->ds_enable = enable && !monitor;
 	mt76_connac_mcu_set_deep_sleep(&dev->mt76, pm->ds_enable);
@@ -237,7 +242,7 @@ static int mt7921_chip_reset(void *data, u64 val)
 	default:
 		/* Collect the core dump before reset wifisys. */
 		mt792x_mutex_acquire(dev);
-		ret = mt76_connac_mcu_chip_config(&dev->mt76);
+		ret = mt76_connac_mcu_chip_config(&dev->mt76, "assert");
 		mt792x_mutex_release(dev);
 		break;
 	}
@@ -260,6 +265,11 @@ mt7921s_sched_quota_read(struct seq_file *s, void *data)
 
 	return 0;
 }
+
+DEFINE_DEBUGFS_ATTRIBUTE(fops_perf_ind_trig, NULL, mt792x_perf_ind_trig, "%lld\n");
+
+DEFINE_DEBUGFS_ATTRIBUTE(fops_perf_ind_enable, mt792x_perf_ind_enable_get,
+			 mt792x_perf_ind_enable_set, "%lld\n");
 
 int mt7921_init_debugfs(struct mt792x_dev *dev)
 {
@@ -290,5 +300,14 @@ int mt7921_init_debugfs(struct mt792x_dev *dev)
 	if (mt76_is_sdio(&dev->mt76))
 		debugfs_create_devm_seqfile(dev->mt76.dev, "sched-quota", dir,
 					    mt7921s_sched_quota_read);
+
+	/* PERF_IND is supported on MT7922 PCIe version */
+	if (mt76_is_mmio(&dev->mt76) && is_mt7922(&dev->mt76)) {
+		debugfs_create_file("perf_ind_enable", 0600, dir, dev,
+				    &fops_perf_ind_enable);
+		debugfs_create_file("perf_ind_trig", 0200, dir, dev,
+				    &fops_perf_ind_trig);
+	}
+
 	return 0;
 }

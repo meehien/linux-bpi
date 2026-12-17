@@ -36,13 +36,17 @@ static void mt792xu_reset_work(struct work_struct *work)
 
 static void mt792xu_queue_usb_reset(struct mt792x_dev *dev, int err)
 {
-	if (!atomic_xchg(&dev->usb_reset_pending, 1)) {
+	/* Use the freezable workqueue so that the reset does not run during
+	 * a system sleep: a suspended device is not reset, and until the
+	 * resume is over, the PM core holds the locks that the reset and its
+	 * unbind need. queue_work() fails once the teardown has disabled
+	 * the work.
+	 */
+	if (!atomic_xchg(&dev->usb_reset_pending, 1) &&
+	    queue_work(system_freezable_wq, &dev->usb_reset_work))
 		dev_warn(dev->mt76.dev,
 			 "USB transport access failed (%d), queueing device reset\n",
 			 err);
-
-		schedule_work(&dev->usb_reset_work);
-	}
 }
 
 static u32 mt792xu_bus_hung_rr(struct mt76_dev *mdev, u32 offset)
@@ -108,7 +112,10 @@ EXPORT_SYMBOL_GPL(mt792xu_reset_work_init);
 
 void mt792xu_reset_work_cleanup(struct mt792x_dev *dev)
 {
-	cancel_work_sync(&dev->usb_reset_work);
+	/* Every caller is tearing the device down. A control request that
+	 * fails from here on must not queue the work again.
+	 */
+	disable_work_sync(&dev->usb_reset_work);
 	atomic_set(&dev->usb_reset_pending, 0);
 }
 EXPORT_SYMBOL_GPL(mt792xu_reset_work_cleanup);
@@ -353,6 +360,10 @@ static void mt792xu_wait_udma_idle(struct mt792x_dev *dev)
 
 	mt76_set(dev, MT_UDMA_WLCFG_0, MT_WL_RX_FLUSH);
 
+	/* after mt76_set() above, a device that is gone is marked removed */
+	if (test_bit(MT76_REMOVED, &dev->mphy.state))
+		return;
+
 	if (mt76_poll_msec(dev, MT_UDMA_WLCFG_0, mask, 0,
 			   MT792X_USB_UDMA_IDLE_TIMEOUT))
 		return;
@@ -501,23 +512,41 @@ void mt792xu_disconnect(struct usb_interface *usb_intf)
 	if (!dev)
 		return;
 
-	set_bit(MT76_RESET, &dev->mphy.state);
-	set_bit(MT76_MCU_RESET, &dev->mphy.state);
-	clear_bit(MT76_STATE_RUNNING, &dev->mphy.state);
-	wake_up(&dev->mt76.mcu.wait);
-	skb_queue_purge(&dev->mt76.mcu.res_q);
+	/* A chip reset that succeeds during the teardown would start mac_work
+	 * again, and nothing else would cancel it before the device is freed.
+	 * Wait for a running reset and reject the resets that an MCU timeout
+	 * queues from here on.
+	 */
+	disable_work_sync(&dev->reset_work);
+	disable_delayed_work_sync(&dev->mphy.mac_work);
 
-	cancel_work_sync(&dev->reset_work);
+	mutex_lock(&dev->mt76.mutex);
+	set_bit(MT76_RESET, &dev->mphy.state);
+	mutex_unlock(&dev->mt76.mutex);
+	clear_bit(MT76_STATE_RUNNING, &dev->mphy.state);
+
 	cancel_work_sync(&dev->init_work);
 	mt76_worker_disable(&dev->mt76.tx_worker);
 	mt792xu_reset_work_cleanup(dev);
-	if (!test_bit(MT76_STATE_INITIALIZED, &dev->mphy.state)) {
-		set_bit(MT76_REMOVED, &dev->mphy.state);
-		return;
-	}
 
+	/* Even if the init work did not run, probe has submitted the RX
+	 * URBs, so the queues have to be torn down.
+	 */
 	mt76_unregister_device(&dev->mt76);
+
+	set_bit(MT76_MCU_RESET, &dev->mphy.state);
+	wake_up(&dev->mt76.mcu.wait);
+	skb_queue_purge(&dev->mt76.mcu.res_q);
+	if (!is_connac2(&dev->mt76))
+		mt792x_reset_vif_work_cancel(dev);
 	mt792xu_cleanup(dev);
+
+	/* The RX path is stopped, so no coredump event can queue the work
+	 * again.
+	 */
+	cancel_delayed_work_sync(&dev->coredump.work);
+	skb_queue_purge(&dev->coredump.msg_list);
+
 	set_bit(MT76_REMOVED, &dev->mphy.state);
 
 	usb_set_intfdata(usb_intf, NULL);

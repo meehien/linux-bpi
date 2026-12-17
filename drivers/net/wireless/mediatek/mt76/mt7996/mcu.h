@@ -8,6 +8,9 @@
 
 #include "../mt76_connac_mcu.h"
 
+/* the largest len field of a command header that WA takes */
+#define MT7996_MCU_WA_LEN_MAX		0x7e0
+
 struct mt7996_mcu_rxd {
 	__le32 rxd[8];
 
@@ -29,6 +32,21 @@ struct mt7996_mcu_uni_event {
 	u8 __rsv[2];
 	__le32 status; /* 0: success, others: fail */
 } __packed;
+
+#define MT7996_MCU_STATUS_STA_REC_REFUSED	0x10003
+/* a host flag above the command fields, not sent to the firmware */
+#define MT7996_MCU_CMD_STA_REC_EEXIST		BIT(21)
+/* host flag: an L1 SER frees every template and the L1 work uploads it again */
+#define MT7996_MCU_CMD_BCN_TEMPLATE		BIT(22)
+/* host flag: the pending reset that refuses an L1 trigger takes its place */
+#define MT7996_MCU_CMD_L1_TRIGGER		BIT(23)
+/* the firmware ORs the results of the tags: a deferred template (0xc000009a)
+ * and a refused tag (0xc0000001) end the command with no rerun
+ */
+#define MT7996_MCU_STATUS_BCN_LOST		0xc000009b
+
+#define MT7996_BF_CAP_RELEASE			BIT(4)
+#define MT7996_BF_PFMU_NONE			0xffff
 
 struct mt7996_mcu_thermal_ctrl {
 	u8 ctrl_id;
@@ -58,6 +76,68 @@ struct mt7996_mcu_countdown_notify {
 	u8 csa_failure_reason; /* 0: success, 1: beacon disabled */
 	u8 rsv;
 } __packed;
+
+struct mt7996_mcu_bss_event {
+	struct mt7996_mcu_rxd rxd;
+
+	u8 bss_idx;
+	u8 __rsv[3];
+
+	u8 buf[];
+} __packed;
+
+enum {
+	UNI_EVENT_BSS_BCN_CRIT_UPDATE = 0x01,
+};
+
+struct mt7996_mcu_mld_event {
+	struct mt7996_mcu_rxd rxd;
+
+	u8 ver;
+	u8 mld_addr[ETH_ALEN];
+	u8 mld_idx;
+	u8 __rsv[4];
+
+	u8 buf[];
+} __packed;
+
+struct mt7996_mcu_mld_attlm_resp_event {
+	__le16 tag;
+	__le16 len;
+	u8 status;
+	u8 attlm_idx;
+	u8 bss_idx;
+	u8 __rsv;
+	__le32 switch_time_tsf[2];
+	__le32 end_tsf[2];
+} __packed;
+
+struct mt7996_mcu_mld_attlm_timeout_event {
+	__le16 tag;
+	__le16 len;
+	u8 attlm_idx;
+	u8 event_type;
+	u8 __rsv[2];
+} __packed;
+
+struct mt7996_mcu_mld_reconf_event {
+	__le16 tag;
+	__le16 len;
+	__le16 link_bitmap;
+	u8 bss_idx[3];
+	u8 __rsv[3];
+} __packed;
+
+enum {
+	UNI_EVENT_MLD_ATTLM_RES_RSP = 0x02,
+	UNI_EVENT_MLD_ATTLM_TIMEOUT = 0x03,
+	UNI_EVENT_MLD_RECONF_AP_REM_TIMER = 0x04,
+};
+
+enum {
+	MLD_ATTLM_TIMEOUT_SWITCH_TIME = 1,
+	MLD_ATTLM_TIMEOUT_DURATION = 2,
+};
 
 struct mt7996_mcu_rdd_report {
 	struct mt7996_mcu_rxd rxd;
@@ -210,6 +290,24 @@ struct mt7996_mcu_mib {
 	__le64 data;
 } __packed;
 
+#define MT7996_PER_STA_INFO_MAX_NUM	90
+
+struct mt7996_mcu_per_sta_info_event {
+	u8 __rsv[4];
+
+	__le16 tag;
+	__le16 len;
+
+	union {
+		DECLARE_FLEX_ARRAY(struct {
+			__le16 wlan_idx;
+			u8 rcpi_wf4;
+			u8 __rsv;
+			u8 rcpi[4];
+		} __packed, rssi);
+	} __packed;
+} __packed;
+
 struct all_sta_trx_rate {
 	__le16 wlan_idx;
 	u8 __rsv1[2];
@@ -231,6 +329,21 @@ struct all_sta_trx_rate {
 	u8 __rsv2;
 } __packed;
 
+struct all_sta_adm_stat {
+	__le16 wlan_idx;
+	u8 rsv[2];
+	__le32 tx_bytes[IEEE80211_NUM_ACS];
+	__le32 rx_bytes[IEEE80211_NUM_ACS];
+} __packed;
+
+struct all_sta_adm_stat_ext {
+	struct all_sta_adm_stat stat;
+	__le32 tx_bytes_failed[IEEE80211_NUM_ACS];
+} __packed;
+
+#define MT7996_ADM_STAT_PER_EVENT	40
+#define MT7996_ADM_STAT_EXT_PER_EVENT	25
+
 struct mt7996_mcu_all_sta_info_event {
 	u8 rsv[4];
 	__le16 tag;
@@ -242,12 +355,7 @@ struct mt7996_mcu_all_sta_info_event {
 
 	union {
 		DECLARE_FLEX_ARRAY(struct all_sta_trx_rate, rate);
-		DECLARE_FLEX_ARRAY(struct {
-			__le16 wlan_idx;
-			u8 rsv[2];
-			__le32 tx_bytes[IEEE80211_NUM_ACS];
-			__le32 rx_bytes[IEEE80211_NUM_ACS];
-		} __packed, adm_stat);
+		DECLARE_FLEX_ARRAY(struct all_sta_adm_stat, adm_stat);
 
 		DECLARE_FLEX_ARRAY(struct {
 			__le16 wlan_idx;
@@ -255,6 +363,13 @@ struct mt7996_mcu_all_sta_info_event {
 			__le32 tx_msdu_cnt;
 			__le32 rx_msdu_cnt;
 		} __packed, msdu_cnt);
+
+		DECLARE_FLEX_ARRAY(struct {
+			__le16 wlan_idx;
+			u8 rsv[2];
+			__le32 tx[IEEE80211_NUM_ACS];
+			__le32 rx[IEEE80211_NUM_ACS];
+		} __packed, airtime);
 	} __packed;
 } __packed;
 
@@ -505,6 +620,63 @@ struct bss_bcn_mbss_tlv {
 	__le16 offset[MAX_BEACON_NUM];
 } __packed __aligned(4);
 
+struct bss_bcn_crit_update_tlv {
+	__le16 tag;
+	__le16 len;
+	__le32 bss_bitmap;
+	/* a BSS in this bitmap takes no part in the order in which the
+	 * bands set the Critical Update flag
+	 */
+	__le32 bypass_seq_bitmap;
+	__le16 tim_ie_pos[MAX_BEACON_NUM];
+	__le16 cap_info_ie_pos[MAX_BEACON_NUM];
+	bool require_event;
+	u8 rsv[3];
+} __packed;
+
+struct bss_bcn_ml_reconf_offset {
+	__le16 ap_removal_timer_offs;
+	u8 bss_idx;
+	u8 __rsv;
+} __packed;
+
+struct bss_bcn_ml_reconf_tlv {
+	__le16 tag;
+	__le16 len;
+	u8 reconf_count;
+	u8 __rsv[3];
+	struct bss_bcn_ml_reconf_offset offset[];
+} __packed;
+
+struct bss_bcn_partner_csa_tlv {
+	__le16 tag;
+	__le16 len;
+	__le16 csa_ie_pos[__MT_MAX_BAND];
+	u8 bss_idx[__MT_MAX_BAND];
+	u8 rsv[3];
+} __packed;
+
+struct bss_bcn_btwt_tlv {
+	__le16 tag;
+	__le16 len;
+	__le16 btwt_ie_pos;
+	u8 rsv[2];
+} __packed;
+
+#define MAX_ATTLM_NUM	1
+
+struct bss_bcn_attlm_offset_tlv {
+	__le16 tag;
+	__le16 len;
+	u8 valid_id_bitmap;
+	u8 rsv;
+	__le16 offset[MAX_ATTLM_NUM];
+	__le16 non_tx_bitmap;
+	u8 rsv2[2];
+	u8 non_tx_valid_id_bitmap[MAX_BEACON_NUM];
+	__le16 non_tx_offset[MAX_BEACON_NUM][MAX_ATTLM_NUM];
+} __packed;
+
 struct bss_txcmd_tlv {
 	__le16 tag;
 	__le16 len;
@@ -730,7 +902,8 @@ struct sta_rec_mld_setup {
 	__le16 seconed_id;
 	__le16 setup_wcid;
 	u8 link_num;
-	u8 info;
+#define EXTRA_INFO_MLD_SKIP	BIT(2)
+	u8 extra_info;
 	u8 __rsv[2];
 	u8 link_info[];
 } __packed;
@@ -768,9 +941,103 @@ struct mld_reconf_stop_link {
 	u8 bss_idx[16];
 } __packed;
 
+struct mld_reconf_timer {
+	__le16 tag;
+	__le16 len;
+	__le16 link_bitmap;
+	/* seconds to the expiry, by band */
+	__le16 to_sec[__MT_MAX_BAND];
+	u8 bss_idx[__MT_MAX_BAND];
+	u8 __rsv;
+} __packed;
+
+struct mld_attlm_req {
+	__le16 tag;
+	__le16 len;
+	u8 attlm_idx;
+	u8 bss_idx;
+	u8 mst_timer;
+	u8 e_timer;
+	__le16 mst_timer_adv_time;
+	__le16 e_timer_adv_time;
+	__le32 mst_duration;
+	__le32 e_duration;
+	__le16 disabled_link_bitmap;
+	u8 disabled_bss_idx[16];
+	u8 rsv[2];
+} __packed;
+
 enum {
+	UNI_CMD_MLD_ATTLM_RES_REQ = 0x02,
 	UNI_CMD_MLD_RECONF_AP_REM_TIMER = 0x03,
 	UNI_CMD_MLD_RECONF_STOP_LINK = 0x04,
+};
+
+struct peer_mld_req_hdr {
+	u8 ver;
+	u8 peer_mld_addr[ETH_ALEN];
+	u8 rsv;
+	__le16 fw_mld_idx;
+	__le16 flag;
+	u8 buf[];
+} __packed;
+
+struct peer_mld_link_info {
+	__le16 fw_link_id;
+	u8 link_id;
+	u8 bss_idx;
+	__le16 wlan_idx;
+	u8 band_idx;
+	u8 rsv;
+} __packed;
+
+struct peer_mld_info {
+	__le16 tag;
+	__le16 len;
+	u8 ver;
+	u8 link_num;
+	u8 rsv[2];
+	__le16 primary_id;
+	__le16 second_id;
+	__le16 setup_wcid;
+	u8 rsv2[2];
+	struct peer_mld_link_info link_info[];
+} __packed;
+
+struct peer_mld_cap_entry {
+	__le32 type;
+	__le32 val;
+} __packed;
+
+struct peer_mld_cap {
+	__le16 tag;
+	__le16 len;
+	u8 ver;
+	u8 rsv;
+	__le16 bitmap;
+	u8 rsv2[8];
+	struct peer_mld_cap_entry entry[];
+} __packed;
+
+struct peer_mld_ttlm_req {
+	__le16 tag;
+	__le16 len;
+	u8 mld_addr[ETH_ALEN];
+	__le16 enabled_link_bitmap;
+	__le16 link_to_wcid[IEEE80211_MLD_MAX_NUM_LINKS + 1];
+	u8 dl_tid_map[IEEE80211_MLD_MAX_NUM_LINKS + 1];
+	u8 ul_tid_map[IEEE80211_MLD_MAX_NUM_LINKS + 1];
+} __packed;
+
+enum {
+	UNI_CMD_PEER_MLD_TTLM_REQ = 0x00,
+	UNI_CMD_PEER_MLD_INFO = 0x01,
+	UNI_CMD_PEER_MLD_CAP = 0x02,
+};
+
+enum {
+	UNI_CMD_PEER_MLD_CAP_TYPE_AMSDU_MAX_LEN = 0x01,
+	UNI_CMD_PEER_MLD_CAP_TYPE_AMSDU_MAX_CNT = 0x02,
 };
 
 struct hdr_trans_en {
@@ -960,10 +1227,20 @@ enum {
 					 sizeof(struct bss_bcn_content_tlv) +	\
 					 4 + MT_TXD_SIZE +			\
 					 sizeof(struct bss_bcn_cntdwn_tlv) * 2 +	\
-					 sizeof(struct bss_bcn_mbss_tlv))
-#define MT7996_MAX_BSS_OFFLOAD_SIZE	2048
+					 sizeof(struct bss_bcn_mbss_tlv) +	\
+					 sizeof(struct bss_bcn_crit_update_tlv) + \
+					 sizeof(struct bss_bcn_partner_csa_tlv) + \
+					 sizeof(struct bss_bcn_ml_reconf_tlv) +	\
+					 sizeof(struct bss_bcn_ml_reconf_offset) * \
+					 __MT_MAX_BAND +			\
+					 sizeof(struct bss_bcn_attlm_offset_tlv) + \
+					 sizeof(struct bss_bcn_btwt_tlv))
+#define MT7996_MAX_BSS_OFFLOAD_SIZE	(MT7996_MCU_WA_LEN_MAX -		\
+					 (sizeof(struct mt76_connac2_mcu_uni_txd) - \
+					  MT_TXD_SIZE))
 #define MT7996_MAX_BEACON_SIZE		(MT7996_MAX_BSS_OFFLOAD_SIZE - \
 					 MT7996_BEACON_UPDATE_SIZE)
+#define MT7996_MAX_INBAND_FRAME_SIZE	1520
 
 enum {
 	UNI_BAND_CONFIG_RADIO_ENABLE,
@@ -994,7 +1271,12 @@ enum {
 };
 
 enum {
+	UNI_CMD_MURU_SET_QOS_CFG = 0xfe,
+};
+
+enum {
 	UNI_VOW_DRR_CTRL,
+	UNI_VOW_FEATURE_CTRL,
 	UNI_VOW_RX_AT_AIRTIME_EN = 0x0b,
 	UNI_VOW_RX_AT_AIRTIME_CLR_EN = 0x0e,
 };
@@ -1034,13 +1316,40 @@ enum{
 };
 
 enum {
+	UNI_CMD_PP_EN_CTRL,
+};
+
+enum {
 	UNI_CMD_THERMAL_PROTECT_ENABLE = 0x6,
 	UNI_CMD_THERMAL_PROTECT_DISABLE,
 	UNI_CMD_THERMAL_PROTECT_DUTY_CONFIG,
 };
 
+struct tx_power_ctrl {
+	u8 _rsv[4];
+
+	__le16 tag;
+	__le16 len;
+
+	u8 power_ctrl_id;
+	union {
+		bool sku_enable;
+		bool ate_mode_enable;
+		bool percentage_ctrl_enable;
+		bool bf_backoff_enable;
+		u8 power_drop_level;
+	};
+	u8 band_idx;
+	u8 rsv[1];
+} __packed;
+
 enum {
+	UNI_TXPOWER_SKU_POWER_LIMIT_CTRL = 0,
+	UNI_TXPOWER_PERCENTAGE_CTRL = 1,
+	UNI_TXPOWER_PERCENTAGE_DROP_CTRL = 2,
+	UNI_TXPOWER_BACKOFF_POWER_LIMIT_CTRL = 3,
 	UNI_TXPOWER_POWER_LIMIT_TABLE_CTRL = 4,
+	UNI_TXPOWER_ATE_MODE_CTRL = 6,
 };
 
 enum {
@@ -1070,6 +1379,7 @@ enum {
 enum {
 	UNI_CMD_SDO_SET = 1,
 	UNI_CMD_SDO_QUERY,
+	UNI_CMD_SDO_SET_QOS_MAP = 4,
 	UNI_CMD_SDO_CP_MODE = 6,
 };
 
@@ -1106,6 +1416,25 @@ struct fixed_rate_table_ctrl {
 	bool dynamic_bw;
 
 	u8 _rsv2;
+} __packed;
+
+#define EPCS_SET_FLAG_VALID	BIT(0)
+
+enum {
+	UNI_CMD_EPCS_CTRL = 1,
+};
+
+enum {
+	UNI_EPCS_CTRL_ENABLE = 1,
+	UNI_EPCS_CTRL_GET_STA = 5,
+};
+
+struct mt7996_mcu_epcs_sta {
+	__le16 wcid;
+	__le16 slot;
+	u8 enable;
+	u8 __rsv[3];
+	struct mt7996_epcs_set set;
 } __packed;
 
 #endif

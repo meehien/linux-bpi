@@ -115,7 +115,6 @@ enum {
 };
 
 enum {
-	UNI_CHIP_CONFIG_CHIP_CFG = 0x2,
 	UNI_CHIP_CONFIG_NIC_CAPA = 0x3,
 };
 
@@ -136,6 +135,41 @@ enum {
 	UNI_EFUSE_FREE_BLOCK,
 	UNI_EFUSE_BUFFER_RD,
 };
+
+/* page size and content_format layout follow the FW buffer-mode ABI */
+#define MT7925_VEFUSE_PAGE_SIZE		1024	/* FW BUFFER_BIN_PAGE_SIZE (0x400) */
+#define MT7925_VEFUSE_MAX_PAGES		7	/* content_format page fields are 3-bit */
+
+#define MT7925_VEFUSE_TOTAL_PAGE	GENMASK(7, 5)	/* FW BUFFER_BIN_TOTAL_PAGE */
+#define MT7925_VEFUSE_PAGE_INDEX	GENMASK(4, 2)	/* FW BUFFER_BIN_PAGE_INDEX */
+
+/* buffer mode content source, aligns with FW BUFFER_SOURCE_MODE_INFO_* */
+enum {
+	UNI_EFUSE_SOURCE_EFUSE = 0,
+	UNI_EFUSE_SOURCE_EEPROM = 1,
+	UNI_EFUSE_SOURCE_VEFUSE = 2,
+};
+
+struct mt7925_vefuse_cap {
+	u8 version;
+	u8 enabled;
+	__le16 size;
+	__le32 hash_addr;
+} __packed;
+
+struct mt7925_vefuse_page_cmd {
+	u8 rsv[4];		/* UNI_CMD_EFUSE_CONTROL header before TLV */
+
+	__le16 tag;		/* UNI_EFUSE_BUFFER_MODE */
+	__le16 len;
+	u8 source_mode;		/* UNI_EFUSE_SOURCE_VEFUSE */
+	u8 content_format;	/* [7:5]=total_pages [4:2]=page_idx */
+	__le16 count;		/* valid bytes in this page */
+	u8 bin_content[MT7925_VEFUSE_PAGE_SIZE];
+} __packed;
+
+int mt7925_mcu_read_vefuse(struct mt792x_dev *dev, u16 offset, u16 count,
+			   u8 *out);
 
 enum {
 	UNI_CMD_ACCESS_REG_BASIC = 0x0,
@@ -466,6 +500,23 @@ struct sta_rec_hdr_trans {
 	u8 rsv;
 } __packed;
 
+struct sta_rec_state_v2 {
+	__le16 tag;
+	__le16 len;
+	u8 state;
+	u8 rsv[3];
+	__le32 flags;
+	u8 vht_opmode;
+	u8 action;
+	u8 rsv2[2];
+} __packed;
+
+struct sta_rec_clear_tx_airtime {
+	__le16 tag;
+	__le16 len;
+	u8 rsv[4];
+} __packed;
+
 struct sta_rec_mld {
 	__le16 tag;
 	__le16 len;
@@ -479,7 +530,7 @@ struct sta_rec_mld {
 		__le16 wlan_id;
 		u8 bss_idx;
 		u8 rsv;
-	} __packed link[2];
+	} __packed link[3];
 } __packed;
 
 struct sta_rec_eht_mld {
@@ -628,7 +679,9 @@ struct roc_acquire_tlv {
 	u8 reqtype;
 	__le32 maxinterval;
 	u8 dbdcband;
-	u8 rsv[3];
+	u8 func_mask;
+	u8 extra_info;
+	u8 rsv[1];
 } __packed;
 
 enum ENUM_CMD_TEST_CTRL_ACT {
@@ -730,13 +783,13 @@ int mt7925_mcu_sched_scan_req(struct mt76_phy *phy,
 int mt7925_mcu_sched_scan_enable(struct mt76_phy *phy,
 				 struct ieee80211_vif *vif,
 				 bool enable);
-void mt7925_mcu_del_dev(struct mt76_dev *mdev,
-			struct ieee80211_vif *vif);
 int mt7925_mcu_add_bss_info(struct mt792x_phy *phy,
 			    struct ieee80211_chanctx_conf *ctx,
 			    struct ieee80211_bss_conf *link_conf,
 			    struct ieee80211_link_sta *link_sta,
 			    int enable);
+int mt7925_mcu_add_bss_sec(struct mt792x_phy *phy,
+			   struct ieee80211_bss_conf *link_conf);
 int mt7925_mcu_add_bss_info_sta(struct mt792x_phy *phy,
 				struct ieee80211_chanctx_conf *ctx,
 				struct ieee80211_bss_conf *link_conf,
@@ -762,4 +815,21 @@ int mt7925_mcu_update_arp_filter(struct mt76_dev *dev,
 int
 mt7925_mcu_uni_bss_bcnft(struct mt792x_dev *dev,
 			 struct ieee80211_bss_conf *link_conf, bool enable);
+/* Override of the firmware hybrid-MLO link plan, for validation */
+enum {
+	UNI_CMD_HYBRID_MLO_ALG_CTRL = 0,
+};
+
+struct mt7925_hybrid_mlo_ctrl {
+	u8 manual_mode_en;
+	u8 force_obss;
+	u8 force_bt;
+	u8 force_plan;
+	u8 obss_time_pct;
+	u8 bt_pct;
+	u8 rsv[6];
+} __packed;
+
+int mt7925_mcu_set_hybrid_mlo_ctrl(struct mt792x_dev *dev,
+				   const struct mt7925_hybrid_mlo_ctrl *ctrl);
 #endif

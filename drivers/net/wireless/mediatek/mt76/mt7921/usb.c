@@ -110,16 +110,22 @@ static int mt7921u_mac_reset(struct mt792x_dev *dev)
 
 	clear_bit(MT76_MCU_RESET, &dev->mphy.state);
 	err = mt76u_resume_rx(&dev->mt76);
-	if (err)
+	if (err) {
+		dev_err(dev->mt76.dev, "chip reset: rx resume failed: %d\n",
+			err);
 		goto out;
+	}
 
 	err = mt792xu_mcu_power_on(dev);
 	if (err)
 		goto out;
 
 	err = mt792xu_dma_init(dev, false);
-	if (err)
+	if (err) {
+		dev_err(dev->mt76.dev, "chip reset: DMA init failed: %d\n",
+			err);
 		goto out;
+	}
 
 	mt76_wr(dev, MT_SWDEF_MODE, MT_SWDEF_NORMAL_MODE);
 	mt76_set(dev, MT_UDMA_TX_QSEL, MT_FW_DL_EN);
@@ -181,7 +187,6 @@ static int mt7921u_probe(struct usb_interface *usb_intf,
 		.write_copy = mt792xu_copy,
 		.type = MT76_BUS_USB,
 	};
-	struct usb_device *udev = interface_to_usbdev(usb_intf);
 	struct ieee80211_ops *ops;
 	struct ieee80211_hw *hw;
 	struct mt792x_dev *dev;
@@ -204,8 +209,6 @@ static int mt7921u_probe(struct usb_interface *usb_intf,
 	dev->hif_ops = &hif_ops;
 	atomic_set(&dev->mt76.bus_hung, false);
 	mt792xu_reset_work_init(dev);
-
-	usb_reset_device(udev);
 
 	usb_set_intfdata(usb_intf, dev);
 
@@ -331,6 +334,28 @@ failed:
 }
 #endif /* CONFIG_PM */
 
+static void mt7921u_disconnect(struct usb_interface *usb_intf)
+{
+	struct mt792x_dev *dev = usb_get_intfdata(usb_intf);
+
+	if (dev) {
+		/* Same steps as PCIe and SDIO on removal. Reject unsolicited
+		 * MCU events, then stop the work and the timer that earlier
+		 * events armed. Free the scan events still queued.
+		 */
+		spin_lock_bh(&dev->mcu_event_lock);
+		dev->mcu_events_stopped = true;
+		spin_unlock_bh(&dev->mcu_event_lock);
+
+		cancel_delayed_work_sync(&dev->phy.scan_work);
+		skb_queue_purge(&dev->phy.scan_event_list);
+		timer_shutdown_sync(&dev->phy.roc_timer);
+		cancel_work_sync(&dev->phy.roc_work);
+	}
+
+	mt792xu_disconnect(usb_intf);
+}
+
 MODULE_DEVICE_TABLE(usb, mt7921u_device_table);
 MODULE_FIRMWARE(MT7921_FIRMWARE_WM);
 MODULE_FIRMWARE(MT7921_ROM_PATCH);
@@ -339,7 +364,7 @@ static struct usb_driver mt7921u_driver = {
 	.name		= KBUILD_MODNAME,
 	.id_table	= mt7921u_device_table,
 	.probe		= mt7921u_probe,
-	.disconnect	= mt792xu_disconnect,
+	.disconnect	= mt7921u_disconnect,
 #ifdef CONFIG_PM
 	.suspend	= mt7921u_suspend,
 	.resume		= mt7921u_resume,

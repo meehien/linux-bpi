@@ -8,15 +8,89 @@
 #include "mcu.h"
 #include "mac.h"
 #include "nan.h"
+#include "p2p.h"
 
 #define MT_STA_BFER			BIT(0)
 #define MT_STA_BFEE			BIT(1)
 #define MT7925_WOW_PATTERN_NEW_FW_DATE	"20260414153105"
+#define MT7925_COREDUMP_END_STR		"; coredump end"
 
 static bool mt7925_vif_is_nan(struct ieee80211_vif *vif)
 {
 	return vif->type == NL80211_IFTYPE_NAN ||
 	       vif->type == NL80211_IFTYPE_NAN_DATA;
+}
+
+/* Only APs advertising a vendor IE with one of these OUIs may use EMLSR. */
+static bool mt7925_emlsr_ap_gating = true;
+module_param_named(emlsr_ap_gating, mt7925_emlsr_ap_gating, bool, 0644);
+MODULE_PARM_DESC(emlsr_ap_gating,
+		 "gate EMLSR by the AP OUI allowlist (default on; set 0 to allow all)");
+
+#define MT7925_EMLSR_OUI_EXTRA_MAX	8
+
+static u32 mt7925_emlsr_oui_allowlist_extra[MT7925_EMLSR_OUI_EXTRA_MAX];
+static unsigned int mt7925_emlsr_oui_num;
+module_param_array_named(emlsr_oui, mt7925_emlsr_oui_allowlist_extra, uint,
+			 &mt7925_emlsr_oui_num, 0644);
+MODULE_PARM_DESC(emlsr_oui,
+		 "extra EMLSR-permitted AP OUIs, e.g. 0x000ce7,0x00037f");
+
+static const u32 mt7925_emlsr_oui_allowlist_default[] = {
+	0x000ce7, 0x000a00, 0x0017a5, 0x000c43, 0x00620b, 0x5c6f69,
+	0xbc97e1, 0x001be9, 0x0005b5, 0x8c8474, 0x1423f3, 0x405b7f,
+	0xd404e6, 0xe03e44, 0x6c92cf, 0x043201, 0x70b7e4, 0x1423f2,
+	0x4857d2, 0x9c2183, 0x84160c, 0xe43d1a, 0x000db6, 0x000af7,
+	0xd40129, 0x6c8375, 0xb02628, 0x001018, 0x18c086, 0x38bab0,
+};
+
+static bool mt7925_emlsr_oui_match(const struct cfg80211_bss_ies *ies,
+				   const u32 *oui, unsigned int num)
+{
+	unsigned int i;
+
+	/* oui_type -1 matches any vendor-specific type */
+	for (i = 0; i < num; i++) {
+		if (cfg80211_find_vendor_ie(oui[i], -1, ies->data, ies->len))
+			return true;
+	}
+
+	return false;
+}
+
+/* Return true if EMLSR is permitted for the associated AP. */
+static bool mt7925_emlsr_oui_allowed(struct mt792x_phy *phy,
+				     struct ieee80211_bss_conf *link_conf)
+{
+	struct wiphy *wiphy = phy->mt76->hw->wiphy;
+	const struct cfg80211_bss_ies *ies;
+	struct cfg80211_bss *bss;
+	bool allowed = false;
+
+	if (!mt7925_emlsr_ap_gating)
+		return true;
+
+	/* a NULL chan matches the BSS on any channel */
+	bss = cfg80211_get_bss(wiphy, link_conf->chanreq.oper.chan,
+			       link_conf->bssid, NULL, 0,
+			       IEEE80211_BSS_TYPE_ESS, IEEE80211_PRIVACY_ANY);
+	if (!bss)
+		return false;
+
+	rcu_read_lock();
+	ies = rcu_dereference(bss->beacon_ies);
+	if (!ies)
+		ies = rcu_dereference(bss->ies);
+	if (ies)
+		allowed = mt7925_emlsr_oui_match(ies, mt7925_emlsr_oui_allowlist_default,
+						 ARRAY_SIZE(mt7925_emlsr_oui_allowlist_default)) ||
+			  mt7925_emlsr_oui_match(ies, mt7925_emlsr_oui_allowlist_extra,
+						 mt7925_emlsr_oui_num);
+	rcu_read_unlock();
+
+	cfg80211_put_bss(wiphy, bss);
+
+	return allowed;
 }
 
 int mt7925_mcu_parse_response(struct mt76_dev *mdev, int cmd,
@@ -32,6 +106,17 @@ int mt7925_mcu_parse_response(struct mt76_dev *mdev, int cmd,
 
 		return -ETIMEDOUT;
 	}
+	if ((cmd == MCU_CMD(PATCH_SEM_CONTROL) ||
+	     cmd == MCU_CMD(PATCH_FINISH_REQ) ||
+	     cmd == MCU_CMD(CB_PATCH_SEM_CONTROL) ||
+	     cmd == MCU_CMD(CB_PATCH_FINISH_REQ)) &&
+	    skb->len < sizeof(*rxd) - 4 + sizeof(u8))
+		return -EINVAL;
+	if (cmd != MCU_CMD(PATCH_SEM_CONTROL) &&
+	    cmd != MCU_CMD(PATCH_FINISH_REQ) &&
+	    cmd != MCU_CMD(CB_PATCH_SEM_CONTROL) &&
+	    cmd != MCU_CMD(CB_PATCH_FINISH_REQ) && skb->len < sizeof(*rxd))
+		return -EINVAL;
 
 	rxd = (struct mt7925_mcu_rxd *)skb->data;
 	if (seq != rxd->seq) {
@@ -57,15 +142,21 @@ int mt7925_mcu_parse_response(struct mt76_dev *mdev, int cmd,
 		   cmd == MCU_UNI_CMD(STA_REC_UPDATE) ||
 		   cmd == MCU_UNI_CMD(OFFLOAD) ||
 		   cmd == MCU_UNI_CMD(SUSPEND) ||
-		   cmd == MCU_UNI_CMD(NAN)) {
+		   cmd == MCU_UNI_CMD(NAN) ||
+		   cmd == MCU_UNI_CMD(HYBRID_MLO)) {
 		struct mt7925_mcu_uni_event *event;
+
+		if (skb->len < sizeof(*rxd) + sizeof(*event))
+			return -EINVAL;
 
 		skb_pull(skb, sizeof(*rxd));
 		event = (struct mt7925_mcu_uni_event *)skb->data;
-		ret = le32_to_cpu(event->status);
 		/* skip invalid event */
 		if (mcu_cmd != event->cid)
 			ret = -EAGAIN;
+		else
+			ret = mt76_connac_mcu_status_err(mdev, cmd, seq,
+							 le32_to_cpu(event->status));
 	} else {
 		skb_pull(skb, sizeof(*rxd));
 	}
@@ -99,7 +190,7 @@ int mt7925_mcu_regval(struct mt792x_dev *dev, u32 regidx, u32 *val, bool set)
 		};
 	} __packed * res, req;
 	struct sk_buff *skb;
-	int ret;
+	int cmd_len, ret;
 
 	if (u32_get_bits(regidx, MT_RF_REG_HDR) == RF_REG_PREFIX) {
 		req.rf_reg.tag = cpu_to_le16(UNI_CMD_ACCESS_RF_REG_BASIC);
@@ -107,22 +198,29 @@ int mt7925_mcu_regval(struct mt792x_dev *dev, u32 regidx, u32 *val, bool set)
 		req.rf_reg.ant = cpu_to_le16(u32_get_bits(regidx, MT_RF_REG_ANT));
 		req.rf_reg.idx = cpu_to_le32(regidx);
 		req.rf_reg.data = set ? cpu_to_le32(*val) : 0;
+		cmd_len = sizeof(req.__rsv) + sizeof(req.rf_reg);
 	} else {
 		req.reg.tag = cpu_to_le16(UNI_CMD_ACCESS_REG_BASIC);
 		req.reg.len = cpu_to_le16(sizeof(req.reg));
 		req.reg.idx = cpu_to_le32(regidx);
 		req.reg.data = set ? cpu_to_le32(*val) : 0;
+		cmd_len = sizeof(req.__rsv) + sizeof(req.reg);
 	}
 
 	if (set)
 		return mt76_mcu_send_msg(&dev->mt76, MCU_WM_UNI_CMD(REG_ACCESS),
-					 &req, sizeof(req), true);
+					 &req, cmd_len, true);
 
 	ret = mt76_mcu_send_and_get_msg(&dev->mt76,
 					MCU_WM_UNI_CMD_QUERY(REG_ACCESS),
-					&req, sizeof(req), true, &skb);
+					&req, cmd_len, true, &skb);
 	if (ret)
 		return ret;
+
+	if (skb->len < cmd_len) {
+		dev_kfree_skb(skb);
+		return -EINVAL;
+	}
 
 	res = (void *)skb->data;
 	if (u32_get_bits(regidx, MT_RF_REG_HDR) == RF_REG_PREFIX)
@@ -212,6 +310,8 @@ mt7925_connac_mcu_set_wow_ctrl(struct mt76_phy *phy, struct ieee80211_vif *vif,
 		req.wow_ctrl_tlv.trigger |= (UNI_WOW_DETECT_TYPE_DISCONNECT |
 					     UNI_WOW_DETECT_TYPE_BCN_LOST);
 	if (wowlan->nd_config) {
+		ies.common_ies = wowlan->nd_config->ie;
+		ies.common_ie_len = wowlan->nd_config->ie_len;
 		mt7925_mcu_sched_scan_req(phy, vif, wowlan->nd_config, &ies);
 		req.wow_ctrl_tlv.trigger |= UNI_WOW_DETECT_TYPE_SCH_SCAN_HIT;
 		mt7925_mcu_sched_scan_enable(phy, vif, suspend);
@@ -296,6 +396,9 @@ void mt7925_mcu_set_suspend_iter(void *priv, u8 *mac,
 	bool suspend = !test_bit(MT76_STATE_RUNNING, &phy->state);
 	struct ieee80211_hw *hw = phy->hw;
 	struct cfg80211_wowlan *wowlan = hw->wiphy->wowlan_config;
+	struct mt792x_vif *mvif = (struct mt792x_vif *)vif->drv_priv;
+	struct mt792x_dev *dev = mt792x_hw_dev(hw);
+	bool nd;
 	int i;
 
 	mt76_connac_mcu_set_gtk_rekey(phy->dev, vif, suspend);
@@ -305,7 +408,34 @@ void mt7925_mcu_set_suspend_iter(void *priv, u8 *mac,
 	for (i = 0; i < wowlan->n_patterns; i++)
 		mt7925_mcu_set_wow_pattern(phy->dev, vif, i, suspend,
 					   &wowlan->patterns[i]);
+	/*
+	 * An unassociated STA has no link to sleep from or wake to, so
+	 * skip the WoW ctrl for it on both suspend and resume, unless a
+	 * Net Detect schedule is configured (ND needs WoW to keep
+	 * scanning while disconnected).
+	 */
+	if (vif->type == NL80211_IFTYPE_STATION &&
+	    !vif->cfg.assoc && !wowlan->nd_config)
+		return;
+
+	/* Net Detect runs a sched scan on the DEV of a disconnected station */
+	nd = vif->type == NL80211_IFTYPE_STATION && !vif->cfg.assoc;
+	if (nd && suspend)
+		mt792x_mcu_set_dev_active(dev, &vif->bss_conf, &mvif->bss_conf,
+					  &mvif->sta.deflink.wcid, true);
+
 	mt7925_connac_mcu_set_wow_ctrl(phy, vif, suspend, wowlan);
+
+	if (nd && !suspend)
+		mt7925_sched_scan_dev_release(dev, vif);
+
+	/*
+	 * Disable NAN low power event reporting while suspended, and
+	 * re-enable it on resume so firmware resumes reporting peer
+	 * schedule activity.
+	 */
+	if (vif->type == NL80211_IFTYPE_NAN)
+		mt7925_nan_send_lowpower_ctrl_cmd(dev, !suspend);
 }
 
 #endif /* CONFIG_PM */
@@ -344,16 +474,30 @@ mt7925_mcu_connection_loss_event(struct mt792x_dev *dev, struct sk_buff *skb)
 static void
 mt7925_mcu_roc_iter(void *priv, u8 *mac, struct ieee80211_vif *vif)
 {
-	struct mt76_vif_link *mvif = (struct mt76_vif_link *)vif->drv_priv;
+	struct mt792x_vif *mvif = (struct mt792x_vif *)vif->drv_priv;
 	struct mt7925_roc_grant_tlv *grant = priv;
+	struct mt792x_bss_conf *mconf;
+	unsigned long valid_links;
+	unsigned int link_id;
 
-	if (ieee80211_vif_is_mld(vif) && vif->type == NL80211_IFTYPE_STATION)
+	/* MLD STA: update band_idx of the granted link */
+	if (ieee80211_vif_is_mld(vif) && vif->type == NL80211_IFTYPE_STATION) {
+		valid_links = READ_ONCE(mvif->valid_links);
+		for_each_set_bit(link_id, &valid_links, IEEE80211_MLD_MAX_NUM_LINKS) {
+			/* RCU iterator, no mutex held */
+			mconf = rcu_dereference(mvif->link_conf[link_id]);
+			if (mconf && mconf->mt76.idx == grant->bss_idx) {
+				mconf->mt76.band_idx = grant->dbdcband;
+				break;
+			}
+		}
+		return;
+	}
+
+	if (mvif->bss_conf.mt76.idx != grant->bss_idx)
 		return;
 
-	if (mvif->idx != grant->bss_idx)
-		return;
-
-	mvif->band_idx = grant->dbdcband;
+	mvif->bss_conf.mt76.band_idx = grant->dbdcband;
 }
 
 static void mt7925_mcu_roc_handle_grant(struct mt792x_dev *dev,
@@ -368,17 +512,53 @@ static void mt7925_mcu_roc_handle_grant(struct mt792x_dev *dev,
 	/* should never happen */
 	WARN_ON_ONCE((le16_to_cpu(grant->tag) != UNI_EVENT_ROC_GRANT));
 
-	if (grant->reqtype == MT7925_ROC_REQ_ROC)
-		ieee80211_ready_on_channel(hw);
-	else if (grant->reqtype == MT7925_ROC_REQ_JOIN)
-		ieee80211_iterate_active_interfaces_atomic(hw,
-						IEEE80211_IFACE_ITER_RESUME_ALL,
-						mt7925_mcu_roc_iter, grant);
-	dev->phy.roc_grant = true;
-	wake_up(&dev->phy.roc_wait);
 	duration = le32_to_cpu(grant->max_interval);
+
+	spin_lock_bh(&dev->phy.roc_lock);
+	if (grant->tokenid != dev->phy.roc_token_id ||
+	    !test_bit(MT76_STATE_ROC, &dev->phy.mt76->state)) {
+		spin_unlock_bh(&dev->phy.roc_lock);
+		return;
+	}
+
+	/* timer_pending() signals the grant to the TX path */
 	mod_timer(&dev->phy.roc_timer,
 		  jiffies + msecs_to_jiffies(duration));
+	if (!dev->phy.roc_grant)
+		dev->phy.roc_expiry_token = dev->phy.roc_notify ?
+					    grant->tokenid : -1;
+
+	if (grant->reqtype == MT7925_ROC_REQ_ROC)
+		ieee80211_ready_on_channel(hw);
+	else if (grant->reqtype == MT7925_ROC_REQ_JOIN ||
+		 grant->reqtype == MT7925_ROC_REQ_GO_START_BSS ||
+		 dev->phy.roc_is_mlo)
+		/* MLO grants also carry the primary link band */
+		ieee80211_iterate_active_interfaces_atomic(hw,
+					   IEEE80211_IFACE_ITER_RESUME_ALL,
+					   mt7925_mcu_roc_iter, grant);
+	dev->phy.roc_grant = true;
+	spin_unlock_bh(&dev->phy.roc_lock);
+
+	wake_up(&dev->phy.roc_wait);
+}
+
+static void mt7925_mcu_roc_handle_sub_link_grant(struct mt792x_dev *dev,
+						 struct tlv *tlv)
+{
+	struct mt7925_roc_grant_tlv *grant;
+
+	grant = (struct mt7925_roc_grant_tlv *)tlv;
+
+	spin_lock_bh(&dev->phy.roc_lock);
+	/* drop a grant of a request that is no longer pending */
+	if (grant->tokenid == dev->phy.roc_token_id &&
+	    test_bit(MT76_STATE_ROC, &dev->phy.mt76->state))
+		/* per-link grant: only update the link band */
+		ieee80211_iterate_active_interfaces_atomic(dev->mt76.hw,
+							   IEEE80211_IFACE_ITER_RESUME_ALL,
+							   mt7925_mcu_roc_iter, grant);
+	spin_unlock_bh(&dev->phy.roc_lock);
 }
 
 static void
@@ -444,6 +624,11 @@ mt7925_mcu_uni_roc_event(struct mt792x_dev *dev, struct sk_buff *skb)
 			mt7925_mcu_roc_handle_grant(dev, tlv);
 			break;
 		case UNI_EVENT_ROC_GRANT_SUB_LINK:
+			if (le16_to_cpu(tlv->len) <
+			    sizeof(struct mt7925_roc_grant_tlv))
+				break;
+
+			mt7925_mcu_roc_handle_sub_link_grant(dev, tlv);
 			break;
 		}
 	}
@@ -667,6 +852,110 @@ mt7925_mcu_handle_mbmc_event(struct mt792x_dev *dev, struct sk_buff *skb)
 	}
 }
 
+/* Apply the link state reported by firmware to the vif active links. */
+static void
+mt7925_mcu_starec_link_state(struct mt792x_dev *dev, u16 wlan_idx,
+			     struct mt7925_starec_mlo_link_state_tlv *state)
+{
+	struct mt792x_link_sta *mlink;
+	struct ieee80211_vif *vif;
+	struct mt792x_vif *mvif;
+	struct mt792x_sta *msta;
+	struct mt76_wcid *wcid;
+	u16 links, unusable;
+	u8 link_id;
+
+	rcu_read_lock();
+
+	wcid = mt76_wcid_ptr(dev, wlan_idx);
+	if (!wcid || !wcid->sta)
+		goto out;
+
+	mlink = container_of(wcid, struct mt792x_link_sta, wcid);
+	msta = mlink->sta;
+	if (!msta || !msta->vif)
+		goto out;
+
+	vif = container_of((void *)msta->vif, struct ieee80211_vif, drv_priv);
+	if (!ieee80211_vif_is_mld(vif))
+		goto out;
+
+	mvif = (struct mt792x_vif *)vif->drv_priv;
+	link_id = wcid->link_id;
+
+	/* Build on the reported state, not on vif->active_links, which the
+	 * async work updates only later. U16_MAX: no event since association.
+	 */
+	links = mvif->fw_active_links;
+	if (links == U16_MAX)
+		links = vif->active_links;
+
+	switch (state->link_state) {
+	case MT7925_MLO_LINK_STATE_ACTIVE:
+		links |= BIT(link_id);
+		break;
+	case MT7925_MLO_LINK_STATE_INACTIVE:
+		links &= ~BIT(link_id);
+		break;
+	default:
+		/* unknown state, leave the links as they are */
+		goto out;
+	}
+
+	mvif->fw_active_links = links;
+
+	/* mac80211 silently drops a set with an unusable (e.g. dormant)
+	 * link, so leave it out and keep it in fw_active_links.
+	 */
+	unusable = links & ~ieee80211_vif_usable_links(vif);
+	if (unusable & ~mvif->fw_unusable_links)
+		dev_warn(dev->mt76.dev, "FW active links 0x%x, usable 0x%x\n",
+			 links, ieee80211_vif_usable_links(vif));
+	mvif->fw_unusable_links = unusable;
+	links &= ~unusable;
+
+	/* mac80211 rejects an empty set, wait for the next ACTIVE event */
+	if (links)
+		ieee80211_set_active_links_async(vif, links);
+
+out:
+	rcu_read_unlock();
+}
+
+static void
+mt7925_mcu_starec_event(struct mt792x_dev *dev, struct sk_buff *skb)
+{
+	struct mt7925_uni_starec_event *event;
+	struct tlv *tlv;
+	u16 wlan_idx;
+	u32 tlv_len;
+
+	if (skb->len < sizeof(struct mt7925_mcu_rxd) + sizeof(event->hdr))
+		return;
+
+	skb_pull(skb, sizeof(struct mt7925_mcu_rxd));
+	event = (struct mt7925_uni_starec_event *)skb->data;
+	wlan_idx = le16_to_cpu(event->hdr.wlan_idx);
+
+	tlv = (struct tlv *)event->tlv;
+	tlv_len = skb->len - sizeof(event->hdr);
+
+	mt7925_for_each_tlv(tlv, tlv_len) {
+		switch (le16_to_cpu(tlv->tag)) {
+		case MT7925_STAREC_TAG_MLO_LINK_STATE:
+			if (le16_to_cpu(tlv->len) <
+			    sizeof(struct mt7925_starec_mlo_link_state_tlv))
+				break;
+
+			mt7925_mcu_starec_link_state(dev, wlan_idx,
+						     (void *)tlv);
+			break;
+		default:
+			break;
+		}
+	}
+}
+
 static void
 mt7925_mcu_uni_rx_unsolicited_event(struct mt792x_dev *dev,
 				    struct sk_buff *skb)
@@ -697,13 +986,31 @@ mt7925_mcu_uni_rx_unsolicited_event(struct mt792x_dev *dev,
 	case MCU_UNI_EVENT_BSS_BEACON_LOSS:
 		mt7925_mcu_connection_loss_event(dev, skb);
 		break;
+	case MCU_UNI_EVENT_SAP:
+		mt7925_p2p_mcu_sap_event(dev, skb);
+		break;
+	case MCU_UNI_EVENT_BSS_IS_ABSENCE:
+		mt7925_p2p_mcu_bss_is_absence_event(dev, skb);
+		break;
+	case MCU_UNI_EVENT_STAREC:
+		mt7925_mcu_starec_event(dev, skb);
+		break;
 	case MCU_UNI_EVENT_RSSI_MONITOR:
 		mt7925_mcu_rssi_monitor_event(dev, skb);
 		break;
-	case MCU_UNI_EVENT_COREDUMP:
+	case MCU_UNI_EVENT_COREDUMP: {
+		size_t hdr_len = sizeof(struct mt7925_mcu_rxd) + 8;
+		bool end;
+
 		dev->fw_assert = true;
+		end = skb->len > hdr_len &&
+		      strnstr(skb->data + hdr_len, MT7925_COREDUMP_END_STR,
+			      skb->len - hdr_len);
 		mt76_connac_mcu_coredump_event(&dev->mt76, skb, &dev->coredump);
+		if (end)
+			dev->coredump.complete = true;
 		return;
+	}
 	case MCU_UNI_EVENT_NAN:
 		mt7925_nan_mcu_event(dev, skb);
 		break;
@@ -715,11 +1022,15 @@ mt7925_mcu_uni_rx_unsolicited_event(struct mt792x_dev *dev,
 
 void mt7925_mcu_rx_event(struct mt792x_dev *dev, struct sk_buff *skb)
 {
-	struct mt7925_mcu_rxd *rxd = (struct mt7925_mcu_rxd *)skb->data;
+	struct mt7925_mcu_rxd *rxd;
 
-	if (skb_linearize(skb))
+	if (skb_linearize(skb) ||
+	    skb->len < offsetofend(struct mt7925_mcu_rxd, ext_eid)) {
+		dev_kfree_skb(skb);
 		return;
+	}
 
+	rxd = (struct mt7925_mcu_rxd *)skb->data;
 	if (rxd->option & MCU_UNI_CMD_UNSOLICITED_EVENT) {
 		mt7925_mcu_uni_rx_unsolicited_event(dev, skb);
 		return;
@@ -862,6 +1173,10 @@ static int mt7925_mcu_read_eeprom(struct mt792x_dev *dev, u32 offset, u8 *val)
 					&req, sizeof(req), true, &skb);
 	if (ret)
 		return ret;
+	if (skb->len < sizeof(*res)) {
+		dev_kfree_skb(skb);
+		return -EINVAL;
+	}
 
 	res = (struct evt *)skb->data;
 	*val = res->data[offset % MT7925_EEPROM_BLOCK_SIZE];
@@ -871,6 +1186,190 @@ static int mt7925_mcu_read_eeprom(struct mt792x_dev *dev, u32 offset, u8 *val)
 	return 0;
 }
 
+static int
+mt7925_mcu_send_vefuse_page(struct mt792x_dev *dev,
+			    const u8 *data, u32 total_len,
+			    int page_idx, int total_pages)
+{
+	struct mt7925_vefuse_page_cmd *cmd;
+	size_t offset = (size_t)page_idx * MT7925_VEFUSE_PAGE_SIZE;
+	u16 page_len = (u16)min_t(size_t,
+				  MT7925_VEFUSE_PAGE_SIZE,
+				  total_len - offset);
+	int ret;
+
+	cmd = kzalloc_obj(*cmd);
+	if (!cmd)
+		return -ENOMEM;
+
+	cmd->tag            = cpu_to_le16(UNI_EFUSE_BUFFER_MODE);
+	cmd->len            = cpu_to_le16(sizeof(*cmd) - sizeof(cmd->rsv));
+	cmd->source_mode    = UNI_EFUSE_SOURCE_VEFUSE;
+	cmd->content_format = FIELD_PREP(MT7925_VEFUSE_TOTAL_PAGE, total_pages) |
+			      FIELD_PREP(MT7925_VEFUSE_PAGE_INDEX, page_idx);
+	cmd->count          = cpu_to_le16(page_len);
+	memcpy(cmd->bin_content, data + offset, page_len);
+
+	ret = mt76_mcu_send_msg(&dev->mt76, MCU_UNI_CMD(EFUSE_CTRL),
+				cmd, sizeof(*cmd), true);
+	kfree(cmd);
+	return ret;
+}
+
+/* Read back vefuse content from FW (UNI EFUSE_CTRL query, BUFFER_RD tag).
+ * offset is the raw 0-based index into the FW vefuse buffer; source_mode
+ * selects the VEFUSE region. Exposed for the debugfs "vefuse" node.
+ */
+int mt7925_mcu_read_vefuse(struct mt792x_dev *dev, u16 offset, u16 count,
+			   u8 *out)
+{
+	struct {
+		u8 rsv[4];
+
+		__le16 tag;
+		__le16 len;
+
+		u8 source_mode;
+		u8 content_format;
+		__le16 offset;
+		__le16 count;
+		__le16 rsv1;
+	} __packed req = {
+		.tag = cpu_to_le16(UNI_EFUSE_BUFFER_RD),
+		.len = cpu_to_le16(sizeof(req) - sizeof(req.rsv)),
+		.source_mode = UNI_EFUSE_SOURCE_VEFUSE,
+		.offset = cpu_to_le16(offset),
+		.count = cpu_to_le16(count),
+	};
+	struct {
+		u8 rsv[4];
+
+		__le16 tag;
+		__le16 len;
+
+		u8 source_mode;
+		u8 content_format;
+		__le16 offset;
+		__le16 count;
+		u8 rsv1[2];
+		u8 data[];
+	} __packed * res;
+	struct sk_buff *skb;
+	int ret;
+
+	ret = mt76_mcu_send_and_get_msg(&dev->mt76, MCU_WM_UNI_CMD_QUERY(EFUSE_CTRL),
+					&req, sizeof(req), true, &skb);
+	if (ret)
+		return ret;
+
+	res = (void *)skb->data;
+	if (skb->len < sizeof(*res) + count) {
+		dev_kfree_skb(skb);
+		return -EINVAL;
+	}
+
+	memcpy(out, res->data, count);
+	dev_kfree_skb(skb);
+
+	return 0;
+}
+
+static int
+mt7925_load_vefuse_from_fw(struct mt792x_dev *dev, const char *fw_name)
+{
+	const struct mt76_connac2_fw_trailer *hdr;
+	const struct mt76_connac2_fw_region *region;
+	struct mt76_dev *mdev = &dev->mt76;
+	const struct firmware *fw = NULL;
+	const u8 *vefuse_base = NULL;
+	u32 offset = 0, len = 0, payload;
+	int i, total_pages, ret = 0;
+
+	if (!dev->vefuse_cap.enabled)
+		return 0;
+
+	/* recomputed on every FW load; set true only once a vefuse region is
+	 * found in the image below (the debugfs node is gated on this).
+	 */
+	dev->vefuse_cap.present = false;
+
+	ret = request_firmware(&fw, fw_name, mdev->dev);
+	if (ret) {
+		dev_warn(mdev->dev,
+			 "vefuse: firmware %s not available (%d), skipping\n",
+			 fw_name, ret);
+		ret = 0;
+		goto out;
+	}
+
+	if (mt76_connac2_fw_check(fw, NULL)) {
+		dev_warn(mdev->dev, "vefuse: invalid firmware, skipping\n");
+		goto out;
+	}
+
+	hdr = (const void *)(fw->data + fw->size - sizeof(*hdr));
+	for (i = 0; i < hdr->n_region; i++) {
+		region = (const void *)((const u8 *)hdr -
+					(hdr->n_region - i) * sizeof(*region));
+		len = le32_to_cpu(region->len);
+
+		if ((region->feature_set & FW_FEATURE_NON_DL) &&
+		    region->type == FW_TYPE_EXTEND_BIN_EFUSE) {
+			vefuse_base = fw->data + offset;
+			dev->vefuse_cap.present = true;
+			break;
+		}
+		offset += len;
+	}
+
+	if (!vefuse_base)
+		goto out;
+
+	/* The packed FW region carries the vefuse payload plus connac
+	 * per-region framing (4-byte CRC + 16-byte alignment), so region
+	 * length is larger than the FW-reported payload. Only the leading
+	 * vefuse_cap.size bytes are the actual vefuse content to push.
+	 */
+	payload = dev->vefuse_cap.size;
+
+	/* virtual efuse is an optional override: if it cannot be applied the
+	 * chip still works on its default efuse values, so the checks below
+	 * only warn and skip - they must not fail firmware bring-up.
+	 */
+
+	/* [Check #1] region must hold at least the FW-reported payload */
+	if (len < payload) {
+		dev_warn(mdev->dev,
+			 "vefuse: region size %u smaller than FW capability %u, skipping\n",
+			 len, payload);
+		goto out;
+	}
+
+	total_pages = DIV_ROUND_UP(payload, MT7925_VEFUSE_PAGE_SIZE);
+	if (total_pages > MT7925_VEFUSE_MAX_PAGES) {
+		dev_warn(mdev->dev,
+			 "vefuse: payload too large: %u bytes (%d pages), max %d pages supported, skipping\n",
+			 payload, total_pages, MT7925_VEFUSE_MAX_PAGES);
+		goto out;
+	}
+
+	for (i = 0; i < total_pages; i++) {
+		ret = mt7925_mcu_send_vefuse_page(dev, vefuse_base, payload,
+						  i, total_pages);
+		if (ret) {
+			dev_warn(mdev->dev,
+				 "vefuse page %d/%d send failed: %d, skipping\n",
+				 i + 1, total_pages, ret);
+			ret = 0;
+			goto out;
+		}
+	}
+
+out:
+	release_firmware(fw);
+	return ret;
+}
+
 static int mt7925_load_clc(struct mt792x_dev *dev, const char *fw_name)
 {
 	const struct mt76_connac2_fw_trailer *hdr;
@@ -878,9 +1377,10 @@ static int mt7925_load_clc(struct mt792x_dev *dev, const char *fw_name)
 	const struct mt7925_clc *clc;
 	struct mt76_dev *mdev = &dev->mt76;
 	struct mt792x_phy *phy = &dev->phy;
+	size_t clc_len, len, offset = 0;
 	const struct firmware *fw;
 	u8 *clc_base = NULL, hw_encap = 0;
-	int ret, i, len, offset = 0;
+	int ret, i;
 
 	dev->phy.clc_chan_conf = 0xff;
 	dev->regd_user = false;
@@ -898,7 +1398,7 @@ static int mt7925_load_clc(struct mt792x_dev *dev, const char *fw_name)
 	if (ret)
 		return ret;
 
-	if (!fw || !fw->data || fw->size < sizeof(*hdr)) {
+	if (mt76_connac2_fw_check(fw, NULL)) {
 		dev_err(mdev->dev, "Invalid firmware\n");
 		ret = -EINVAL;
 		goto out;
@@ -909,13 +1409,6 @@ static int mt7925_load_clc(struct mt792x_dev *dev, const char *fw_name)
 		region = (const void *)((const u8 *)hdr -
 					(hdr->n_region - i) * sizeof(*region));
 		len = le32_to_cpu(region->len);
-
-		/* check if we have valid buffer size */
-		if (offset + len > fw->size) {
-			dev_err(mdev->dev, "Invalid firmware region\n");
-			ret = -EINVAL;
-			goto out;
-		}
 
 		if ((region->feature_set & FW_FEATURE_NON_DL) &&
 		    region->type == FW_TYPE_CLC) {
@@ -928,8 +1421,20 @@ static int mt7925_load_clc(struct mt792x_dev *dev, const char *fw_name)
 	if (!clc_base)
 		goto out;
 
-	for (offset = 0; offset < len; offset += le32_to_cpu(clc->len)) {
+	for (offset = 0; offset < len; offset += clc_len) {
+		if (len - offset < sizeof(*clc)) {
+			dev_err(mdev->dev, "Invalid CLC record\n");
+			ret = -EINVAL;
+			goto out;
+		}
+
 		clc = (const struct mt7925_clc *)(clc_base + offset);
+		clc_len = le32_to_cpu(clc->len);
+		if (clc_len < sizeof(*clc) || clc_len > len - offset) {
+			dev_err(mdev->dev, "Invalid CLC record\n");
+			ret = -EINVAL;
+			goto out;
+		}
 
 		if (clc->idx >= ARRAY_SIZE(phy->clc))
 			break;
@@ -945,7 +1450,7 @@ static int mt7925_load_clc(struct mt792x_dev *dev, const char *fw_name)
 			continue;
 
 		phy->clc[clc->idx] = devm_kmemdup(mdev->dev, clc,
-						  le32_to_cpu(clc->len),
+						  clc_len,
 						  GFP_KERNEL);
 
 		if (!phy->clc[clc->idx]) {
@@ -983,7 +1488,7 @@ int mt7925_mcu_fw_log_2_host(struct mt792x_dev *dev, u8 ctrl)
 	return ret;
 }
 
-int mt7925_mcu_get_temperature(struct mt792x_phy *phy)
+int mt7925_mcu_get_temperature(struct mt792x_phy *phy, int *temp)
 {
 	struct {
 		u8 _rsv[4];
@@ -1000,27 +1505,31 @@ int mt7925_mcu_get_temperature(struct mt792x_phy *phy)
 		__le32 temperature;
 	} __packed * evt;
 	struct mt792x_dev *dev = phy->dev;
-	int temperature, ret;
 	struct sk_buff *skb;
+	int ret;
 
 	ret = mt76_mcu_send_and_get_msg(&dev->mt76,
 					MCU_WM_UNI_CMD_QUERY(THERMAL),
 					&req, sizeof(req), true, &skb);
 	if (ret)
 		return ret;
+	if (skb->len < 4 + sizeof(struct tlv) + sizeof(*evt)) {
+		dev_kfree_skb(skb);
+		return -EINVAL;
+	}
 
 	skb_pull(skb, 4 + sizeof(struct tlv));
 	evt = (struct mt7925_thermal_evt *)skb->data;
 
-	temperature = le32_to_cpu(evt->temperature);
+	*temp = (s32)le32_to_cpu(evt->temperature);
 
 	dev_kfree_skb(skb);
 
-	return temperature;
+	return 0;
 }
 
 static void
-mt7925_mcu_parse_phy_cap(struct mt792x_dev *dev, char *data)
+mt7925_mcu_parse_phy_cap(struct mt792x_dev *dev, char *data, int len)
 {
 	struct mt76_phy *mphy = &dev->mt76.phy;
 	struct mt76_dev *mdev = mphy->dev;
@@ -1043,27 +1552,48 @@ mt7925_mcu_parse_phy_cap(struct mt792x_dev *dev, char *data)
 		WF0_24G,
 		WF0_5G
 	};
+	bool changed;
+	u8 mask;
+
+	if (len < offsetofend(struct mt7925_mcu_phy_cap, hw_path))
+		return;
 
 	cap = (struct mt7925_mcu_phy_cap *)data;
 
-	mdev->phy.antenna_mask = BIT(cap->nss) - 1;
-	mdev->phy.chainmask = mdev->phy.antenna_mask;
+	mask = BIT(cap->nss) - 1;
+	if (dev->hw_init_done)
+		mask &= mdev->phy.antenna_mask;
+	changed = mask != mdev->phy.antenna_mask;
+
+	mdev->phy.antenna_mask = mask;
+	mdev->phy.chainmask = mask;
 	mdev->phy.cap.has_2ghz = cap->hw_path & BIT(WF0_24G);
 	mdev->phy.cap.has_5ghz = cap->hw_path & BIT(WF0_5G);
+
+	if (dev->hw_init_done && changed) {
+		mt76_set_stream_caps(mphy, true);
+		mt7925_set_stream_he_eht_caps(&dev->phy);
+	}
 }
 
 static void
-mt7925_mcu_parse_eml_cap(struct mt792x_dev *dev, char *data)
+mt7925_mcu_parse_eml_cap(struct mt792x_dev *dev, char *data, int len)
 {
+	/* The TLV also carries the third-link band limit for hybrid MLO at offset 3. */
 	struct mt7925_mcu_eml_cap {
-		u8 rsv[4];
+		u8 rsv[3];
+		u8 third_link_band_limit;
 		__le16 eml_cap;
 		u8 rsv2[6];
 	} __packed * cap;
 
+	if (len < offsetofend(struct mt7925_mcu_eml_cap, eml_cap))
+		return;
+
 	cap = (struct mt7925_mcu_eml_cap *)data;
 
 	dev->phy.eml_cap = le16_to_cpu(cap->eml_cap);
+	dev->phy.mlo_third_link_band_limit = cap->third_link_band_limit;
 }
 
 static int
@@ -1101,31 +1631,47 @@ mt7925_mcu_get_nic_capability(struct mt792x_dev *dev)
 
 	for (i = 0; i < le16_to_cpu(hdr->n_element); i++) {
 		struct tlv *tlv = (struct tlv *)skb->data;
-		int len;
+		int len, data_len;
 
 		if (skb->len < sizeof(*tlv))
 			break;
 
 		len = le16_to_cpu(tlv->len);
-		if (skb->len < len)
+		if (len < sizeof(*tlv) || skb->len < len)
 			break;
 
+		data_len = len - sizeof(*tlv);
 		switch (le16_to_cpu(tlv->tag)) {
 		case MT_NIC_CAP_6G:
-			mphy->cap.has_6ghz = !!tlv->data[0];
+			if (data_len)
+				mphy->cap.has_6ghz = !!tlv->data[0];
 			break;
 		case MT_NIC_CAP_MAC_ADDR:
-			memcpy(mphy->macaddr, (void *)tlv->data, ETH_ALEN);
+			if (data_len >= ETH_ALEN)
+				memcpy(mphy->macaddr, (void *)tlv->data, ETH_ALEN);
 			break;
 		case MT_NIC_CAP_PHY:
-			mt7925_mcu_parse_phy_cap(dev, tlv->data);
+			mt7925_mcu_parse_phy_cap(dev, tlv->data, data_len);
 			break;
 		case MT_NIC_CAP_CHIP_CAP:
-			dev->phy.chip_cap = le64_to_cpu(*(__le64 *)tlv->data);
+			if (data_len >= sizeof(__le64))
+				dev->phy.chip_cap =
+					le64_to_cpu(*(__le64 *)tlv->data);
 			break;
 		case MT_NIC_CAP_EML_CAP:
-			mt7925_mcu_parse_eml_cap(dev, tlv->data);
+			mt7925_mcu_parse_eml_cap(dev, tlv->data, data_len);
 			break;
+		case MT_NIC_CAP_VEFUSE_INFO: {
+			struct mt7925_vefuse_cap *cap;
+
+			if (len < sizeof(*tlv) + sizeof(*cap))
+				break;
+
+			cap = (struct mt7925_vefuse_cap *)tlv->data;
+			dev->vefuse_cap.enabled   = cap->enabled;
+			dev->vefuse_cap.size      = le16_to_cpu(cap->size);
+			break;
+		}
 		default:
 			break;
 		}
@@ -1136,37 +1682,13 @@ out:
 	return ret;
 }
 
-int mt7925_mcu_chip_config(struct mt792x_dev *dev, const char *cmd)
-{
-	u16 len = strlen(cmd) + 1;
-	struct {
-		u8 _rsv[4];
-		__le16 tag;
-		__le16 len;
-		struct mt76_connac_config config;
-	} __packed req = {
-		.tag = cpu_to_le16(UNI_CHIP_CONFIG_CHIP_CFG),
-		.len = cpu_to_le16(sizeof(req) - 4),
-		.config = {
-			.resp_type = 0,
-			.type = 0,
-			.data_size = cpu_to_le16(len),
-		},
-	};
-
-	memcpy(req.config.data, cmd, len);
-
-	return mt76_mcu_send_msg(&dev->mt76, MCU_UNI_CMD(CHIP_CONFIG),
-				 &req, sizeof(req), false);
-}
-
 int mt7925_mcu_set_deep_sleep(struct mt792x_dev *dev, bool enable)
 {
 	char cmd[16];
 
 	snprintf(cmd, sizeof(cmd), "KeepFullPwr %d", !enable);
 
-	return mt7925_mcu_chip_config(dev, cmd);
+	return mt792x_mcu_chip_config(dev, cmd);
 }
 EXPORT_SYMBOL_GPL(mt7925_mcu_set_deep_sleep);
 
@@ -1177,11 +1699,11 @@ int mt7925_mcu_set_thermal_protect(struct mt792x_dev *dev)
 
 	snprintf(cmd, sizeof(cmd), "ThermalProtGband %d %d %d %d %d %d %d %d %d %d",
 		 0, 100, 90, 80, 30, 1, 1, 115, 105, 5);
-	ret = mt7925_mcu_chip_config(dev, cmd);
+	ret = mt792x_mcu_chip_config(dev, cmd);
 
 	snprintf(cmd, sizeof(cmd), "ThermalProtAband %d %d %d %d %d %d %d %d %d %d",
 		 1, 100, 90, 80, 30, 1, 1, 115, 105, 5);
-	ret |= mt7925_mcu_chip_config(dev, cmd);
+	ret |= mt792x_mcu_chip_config(dev, cmd);
 
 	return ret;
 }
@@ -1191,11 +1713,20 @@ int mt7925_run_firmware(struct mt792x_dev *dev)
 {
 	int err;
 
+	dev->led_state = -1;
+
 	err = mt792x_load_firmware(dev);
 	if (err)
 		return err;
 
 	err = mt7925_mcu_get_nic_capability(dev);
+	if (err)
+		return err;
+
+	/* Virtual efuse is best-effort and currently never fails bring-up, but
+	 * keep the error propagation for a possible future fatal vefuse error.
+	 */
+	err = mt7925_load_vefuse_from_fw(dev, mt792x_ram_name(dev));
 	if (err)
 		return err;
 
@@ -1259,6 +1790,26 @@ int mt7925_mcu_wtbl_update_hdr_trans(struct mt792x_dev *dev,
 	mt7925_mcu_sta_hdr_trans_tlv(skb, vif, mlink);
 	return mt76_mcu_skb_send_msg(&dev->mt76, skb,
 				     MCU_WMWA_UNI_CMD(STA_REC_UPDATE), true);
+}
+
+int mt7925_mcu_sta_clear_tx_airtime(struct mt792x_dev *dev,
+				    struct mt792x_bss_conf *mconf,
+				    struct mt792x_link_sta *mlink)
+{
+	struct sk_buff *skb;
+
+	skb = __mt76_connac_mcu_alloc_sta_req(&dev->mt76, &mconf->mt76,
+					      &mlink->wcid,
+					      sizeof(struct sta_req_hdr) +
+					      sizeof(struct sta_rec_clear_tx_airtime));
+	if (IS_ERR(skb))
+		return PTR_ERR(skb);
+
+	mt76_connac_mcu_add_tlv(skb, STA_REC_CLEAR_TX_AIRTIME,
+				sizeof(struct sta_rec_clear_tx_airtime));
+
+	return mt76_mcu_skb_send_msg(&dev->mt76, skb,
+				     MCU_UNI_CMD(STA_REC_UPDATE), true);
 }
 
 int mt7925_mcu_set_tx(struct mt792x_dev *dev,
@@ -1369,7 +1920,15 @@ mt7925_mcu_sta_key_tlv(struct mt76_wcid *wcid,
 		if (cipher == CONNAC3_CIPHER_NONE)
 			return -EOPNOTSUPP;
 
-		if (cipher == CONNAC3_CIPHER_BIP_CMAC_128) {
+		/* STA/AP mode installs the IGTK together with the CCMP GTK that
+		 * sta_key_conf cached earlier on the same link.  NAN has no such
+		 * pairing: no CCMP key is ever installed on a NAN interface WTBL,
+		 * so sta_key_conf would contribute a zero key and a stale key_id.
+		 * Install the NAN BIP key standalone via the generic path instead.
+		 */
+		if (cipher == CONNAC3_CIPHER_BIP_CMAC_128 &&
+		    vif->type != NL80211_IFTYPE_NAN &&
+		    vif->type != NL80211_IFTYPE_NAN_DATA) {
 			sec->cipher_id = CONNAC3_CIPHER_BIP_CMAC_128;
 			sec->key_id = sta_key_conf->keyidx;
 			sec->key_len = 32;
@@ -1428,52 +1987,70 @@ int mt7925_mcu_add_key(struct mt76_dev *dev, struct ieee80211_vif *vif,
 int mt7925_mcu_set_mlo_roc(struct mt792x_phy *phy, struct mt792x_bss_conf *mconf,
 			   u16 sel_links, int duration, u8 token_id)
 {
-	struct mt792x_vif *mvif = mconf->vif;
-	struct ieee80211_vif *vif = container_of((void *)mvif,
-						 struct ieee80211_vif, drv_priv);
-	struct ieee80211_bss_conf *link_conf;
-	struct ieee80211_channel *chan;
-	const u8 ch_band[] = {
-		[NL80211_BAND_2GHZ] = 1,
-		[NL80211_BAND_5GHZ] = 2,
-		[NL80211_BAND_6GHZ] = 3,
+	struct {
+		struct {
+			u8 rsv[4];
+		} __packed hdr;
+		struct roc_acquire_tlv roc[3];
+	} __packed req = {
+			.roc[0].tag = cpu_to_le16(UNI_ROC_NUM),
+			.roc[0].len = cpu_to_le16(sizeof(struct roc_acquire_tlv)),
+			.roc[1].tag = cpu_to_le16(UNI_ROC_NUM),
+			.roc[1].len = cpu_to_le16(sizeof(struct roc_acquire_tlv)),
+			.roc[2].tag = cpu_to_le16(UNI_ROC_NUM),
+			.roc[2].len = cpu_to_le16(sizeof(struct roc_acquire_tlv))
 	};
-	enum mt7925_roc_req type;
-	int center_ch, i = 0;
-	bool is_AG_band = false;
 	struct {
 		u8 id;
 		u8 bss_idx;
 		u16 tag;
 		struct mt792x_bss_conf *mconf;
 		struct ieee80211_channel *chan;
-	} links[2];
-
-	struct {
-		struct {
-			u8 rsv[4];
-		} __packed hdr;
-		struct roc_acquire_tlv roc[2];
-	} __packed req = {
-			.roc[0].tag = cpu_to_le16(UNI_ROC_NUM),
-			.roc[0].len = cpu_to_le16(sizeof(struct roc_acquire_tlv)),
-			.roc[1].tag = cpu_to_le16(UNI_ROC_NUM),
-			.roc[1].len = cpu_to_le16(sizeof(struct roc_acquire_tlv))
-	};
-
+		struct cfg80211_chan_def *chandef;
+	} links[3];
+	struct ieee80211_vif *vif = container_of((void *)mconf->vif,
+						 struct ieee80211_vif, drv_priv);
 	struct wiphy *wiphy = phy->mt76->hw->wiphy;
+	struct ieee80211_bss_conf *link_conf;
+	struct mt792x_vif *mvif = mconf->vif;
+	struct ieee80211_channel *chan;
+	enum mt7925_roc_req type;
+	bool is_AG_band = false;
+	const u8 ch_band[] = {
+		[NL80211_BAND_2GHZ] = 1,
+		[NL80211_BAND_5GHZ] = 2,
+		[NL80211_BAND_6GHZ] = 3,
+	};
+	int center_ch, i = 0;
+	u8 nlinks, max_links;
+	u16 rem_links;
 
-	if (!mconf || hweight16(vif->valid_links) < 2 ||
-	    hweight16(sel_links) != 2)
+	/* 2-link MLSR/EMLSR always; 3-link HYBRID only if the chip supports it */
+	max_links = MT7925_MLO_MAX_LINKS;
+	if (phy->chip_cap & BIT_ULL(MT792x_CHIP_CAP_MLO_HYBRID_EN))
+		max_links = MT7925_MLO_MAX_HYBRID_LINKS;
+	nlinks = hweight16(sel_links);
+	if (!mconf || hweight16(vif->valid_links) < 2)
 		return -EPERM;
+	if (nlinks < 2)
+		return -EINVAL;
 
-	for (i = 0; i < ARRAY_SIZE(links); i++) {
-		links[i].id = i ? __ffs(~BIT(mconf->link_id) & sel_links) :
-				 mconf->link_id;
+	nlinks = min_t(u8, nlinks, max_links);
+
+	/* primary link first, then the remaining links one by one */
+	rem_links = sel_links & ~BIT(mconf->link_id);
+	for (i = 0; i < nlinks; i++) {
+		if (i == 0) {
+			links[i].id = mconf->link_id;
+		} else {
+			links[i].id = __ffs(rem_links);
+			rem_links &= ~BIT(links[i].id);
+		}
 		link_conf = mt792x_vif_to_bss_conf(vif, links[i].id);
 		if (WARN_ON_ONCE(!link_conf))
 			return -EPERM;
 
+		links[i].chandef = &link_conf->chanreq.oper;
 		links[i].chan = link_conf->chanreq.oper.chan;
 		if (WARN_ON_ONCE(!links[i].chan))
 			return -EPERM;
@@ -1486,18 +2063,37 @@ int mt7925_mcu_set_mlo_roc(struct mt792x_phy *phy, struct mt792x_bss_conf *mconf
 	}
 
 	if (!(wiphy->iftype_ext_capab[0].mld_capa_and_ops &
-	      IEEE80211_MLD_CAP_OP_MAX_SIMUL_LINKS))
-		type = is_AG_band ? MT7925_ROC_REQ_MLSR_AG :
-				    MT7925_ROC_REQ_MLSR_AA;
-	else
+	      IEEE80211_MLD_CAP_OP_MAX_SIMUL_LINKS)) {
+		/* Three links use HYBRID. Otherwise use MLSR, since EMLSR_JOIN
+		 * does not place two same-band links on separate DBDC bands.
+		 */
+		if (mt7925_mlo_is_3_links_hybrid(phy, sel_links))
+			type = MT7925_ROC_REQ_HYBRID;
+		else
+			type = is_AG_band ? MT7925_ROC_REQ_MLSR_AG :
+					    MT7925_ROC_REQ_MLSR_AA;
+	} else {
 		type = MT7925_ROC_REQ_JOIN;
+	}
 
-	for (i = 0; i < ARRAY_SIZE(links) && i < hweight16(vif->active_links); i++) {
+	for (i = 0; i < nlinks; i++) {
+		struct cfg80211_chan_def *chandef = links[i].chandef;
+		u8 center_ch2 = 0;
+		u8 bw;
+
 		if (WARN_ON_ONCE(!links[i].mconf || !links[i].chan))
 			continue;
 
 		chan = links[i].chan;
-		center_ch = ieee80211_frequency_to_channel(chan->center_freq);
+		/* use the actual operating bandwidth / center, not a fixed
+		 * 20 MHz assumption
+		 */
+		bw = mt792x_chandef_to_cw(chandef);
+		center_ch = ieee80211_frequency_to_channel(chandef->center_freq1);
+		if (chandef->center_freq2)
+			center_ch2 =
+				ieee80211_frequency_to_channel(chandef->center_freq2);
+
 		req.roc[i].len = cpu_to_le16(sizeof(struct roc_acquire_tlv));
 		req.roc[i].tag = cpu_to_le16(links[i].tag);
 		req.roc[i].tokenid = token_id;
@@ -1505,35 +2101,63 @@ int mt7925_mcu_set_mlo_roc(struct mt792x_phy *phy, struct mt792x_bss_conf *mconf
 		req.roc[i].maxinterval = cpu_to_le32(duration);
 		req.roc[i].bss_idx = links[i].mconf->mt76.idx;
 		req.roc[i].control_channel = chan->hw_value;
-		req.roc[i].bw = CMD_CBW_20MHZ;
-		req.roc[i].bw_from_ap = CMD_CBW_20MHZ;
+		req.roc[i].bw = bw;
+		req.roc[i].bw_from_ap = bw;
 		req.roc[i].center_chan = center_ch;
 		req.roc[i].center_chan_from_ap = center_ch;
-		req.roc[i].center_chan2 = 0;
-		req.roc[i].center_chan2_from_ap = 0;
+		req.roc[i].center_chan2 = center_ch2;
+		req.roc[i].center_chan2_from_ap = center_ch2;
 
-		/* STR : 0xfe indicates BAND_ALL with enabling DBDC
-		 * EMLSR : 0xff indicates (BAND_AUTO) without DBDC
-		 */
-		req.roc[i].dbdcband = type == MT7925_ROC_REQ_JOIN ? 0xfe : 0xff;
+		/* STR enables DBDC on all bands; otherwise let firmware pick */
+		req.roc[i].dbdcband = type == MT7925_ROC_REQ_JOIN ?
+				      MT792x_BAND_ALL :
+				      MT792x_BAND_AUTO;
 
-		if (chan->hw_value < center_ch)
-			req.roc[i].sco = 1; /* SCA */
-		else if (chan->hw_value > center_ch)
-			req.roc[i].sco = 3; /* SCB */
+		if (nl80211_chan_width_to_mhz(chandef->width) >= 40) {
+			int pri40_freq;
+
+			pri40_freq = cfg80211_chandef_primary(chandef,
+							      NL80211_CHAN_WIDTH_40,
+							      NULL);
+			if (pri40_freq > 0)
+				req.roc[i].sco = chan->center_freq < pri40_freq ?
+						 IEEE80211_HT_PARAM_CHA_SEC_ABOVE :
+						 IEEE80211_HT_PARAM_CHA_SEC_BELOW;
+		}
 
 		req.roc[i].band = ch_band[chan->band];
+
+		/* mark as a multi-link channel request */
+		req.roc[i].extra_info = BIT(MT7925_ROC_EXTRA_INFO_MULTI_LINK);
 	}
 
 	return mt76_mcu_send_msg(&mvif->phy->dev->mt76, MCU_UNI_CMD(ROC),
-				 &req, sizeof(req), true);
+				 &req, sizeof(req.hdr) + nlinks * sizeof(req.roc[0]),
+				 true);
+}
+
+/* CNM uses bw / center_chan to pick the band and to decide whether a request
+ * can share an SCC, so a request on the channel of its BSS must match the BSS.
+ */
+static void
+mt7925_mcu_roc_chandef(struct mt792x_bss_conf *mconf,
+		       struct ieee80211_channel *chan,
+		       enum mt7925_roc_req type,
+		       struct cfg80211_chan_def *chandef)
+{
+	if ((type == MT7925_ROC_REQ_JOIN || type == MT7925_ROC_REQ_GO_START_BSS) &&
+	    mconf->mt76.ctx && mconf->mt76.ctx->def.chan == chan) {
+		*chandef = mconf->mt76.ctx->def;
+		return;
+	}
+
+	cfg80211_chandef_create(chandef, chan, NL80211_CHAN_NO_HT);
 }
 
 int mt7925_mcu_set_roc(struct mt792x_phy *phy, struct mt792x_bss_conf *mconf,
 		       struct ieee80211_channel *chan, int duration,
 		       enum mt7925_roc_req type, u8 token_id)
 {
-	int center_ch = ieee80211_frequency_to_channel(chan->center_freq);
 	struct mt792x_dev *dev = phy->dev;
 	struct {
 		struct {
@@ -1549,18 +2173,37 @@ int mt7925_mcu_set_roc(struct mt792x_phy *phy, struct mt792x_bss_conf *mconf,
 			.maxinterval = cpu_to_le32(duration),
 			.bss_idx = mconf->mt76.idx,
 			.control_channel = chan->hw_value,
-			.bw = CMD_CBW_20MHZ,
-			.bw_from_ap = CMD_CBW_20MHZ,
-			.center_chan = center_ch,
-			.center_chan_from_ap = center_ch,
-			.dbdcband = 0xff, /* auto */
+			.dbdcband = MT792x_BAND_AUTO,
 		},
 	};
+	struct cfg80211_chan_def chandef;
+	int center_ch, pri40_freq;
+	u8 bw;
 
-	if (chan->hw_value < center_ch)
-		req.roc.sco = 1; /* SCA */
-	else if (chan->hw_value > center_ch)
-		req.roc.sco = 3; /* SCB */
+	mt7925_mcu_roc_chandef(mconf, chan, type, &chandef);
+	center_ch = ieee80211_frequency_to_channel(chandef.center_freq1);
+	bw = mt792x_chandef_to_cw(&chandef);
+
+	req.roc.bw = bw;
+	req.roc.bw_from_ap = bw;
+	req.roc.center_chan = center_ch;
+	req.roc.center_chan_from_ap = center_ch;
+
+	if (chandef.center_freq2) {
+		u8 center_ch2 = ieee80211_frequency_to_channel(chandef.center_freq2);
+
+		req.roc.center_chan2 = center_ch2;
+		req.roc.center_chan2_from_ap = center_ch2;
+	}
+
+	if (nl80211_chan_width_to_mhz(chandef.width) >= 40) {
+		pri40_freq = cfg80211_chandef_primary(&chandef,
+						      NL80211_CHAN_WIDTH_40, NULL);
+		if (pri40_freq > 0)
+			req.roc.sco = chan->center_freq < pri40_freq ?
+				       IEEE80211_HT_PARAM_CHA_SEC_ABOVE :
+				       IEEE80211_HT_PARAM_CHA_SEC_BELOW;
+	}
 
 	switch (chan->band) {
 	case NL80211_BAND_6GHZ:
@@ -1578,8 +2221,7 @@ int mt7925_mcu_set_roc(struct mt792x_phy *phy, struct mt792x_bss_conf *mconf,
 				 &req, sizeof(req), true);
 }
 
-int mt7925_mcu_abort_roc(struct mt792x_phy *phy, struct mt792x_bss_conf *mconf,
-			 u8 token_id)
+int mt7925_mcu_abort_roc(struct mt792x_phy *phy, u8 bss_idx, u8 token_id)
 {
 	struct mt792x_dev *dev = phy->dev;
 	struct {
@@ -1599,8 +2241,8 @@ int mt7925_mcu_abort_roc(struct mt792x_phy *phy, struct mt792x_bss_conf *mconf,
 			.tag = cpu_to_le16(UNI_ROC_ABORT),
 			.len = cpu_to_le16(sizeof(struct roc_abort_tlv)),
 			.tokenid = token_id,
-			.bss_idx = mconf->mt76.idx,
-			.dbdcband = 0xff, /* auto*/
+			.bss_idx = bss_idx,
+			.dbdcband = MT792x_BAND_AUTO,
 		},
 	};
 
@@ -1768,12 +2410,14 @@ mt7925_mcu_set_bss_pm(struct mt792x_dev *dev,
 }
 
 static void
-mt7925_mcu_sta_he_tlv(struct sk_buff *skb, struct ieee80211_link_sta *link_sta)
+mt7925_mcu_sta_he_tlv(struct sk_buff *skb, struct ieee80211_bss_conf *link_conf,
+		      struct ieee80211_link_sta *link_sta)
 {
 	if (!link_sta->he_cap.has_he)
 		return;
 
-	mt76_connac_mcu_sta_he_tlv_v2(skb, link_sta->sta);
+	mt76_connac_mcu_sta_he_tlv_v2(skb, link_sta,
+				      mt76_connac_mcu_he_ldpc(link_conf));
 }
 
 static void
@@ -1810,8 +2454,8 @@ mt7925_mcu_sta_eht_tlv(struct sk_buff *skb, struct ieee80211_link_sta *link_sta)
 
 	eht = (struct sta_rec_eht *)tlv;
 	eht->tid_bitmap = 0xff;
-	eht->mac_cap = cpu_to_le16(*(u16 *)elem->mac_cap_info);
-	eht->phy_cap = cpu_to_le64(*(u64 *)elem->phy_cap_info);
+	eht->mac_cap = cpu_to_le16(get_unaligned_le16(elem->mac_cap_info));
+	eht->phy_cap = cpu_to_le64(get_unaligned_le64(elem->phy_cap_info));
 	eht->phy_cap_ext = cpu_to_le64(elem->phy_cap_info[8]);
 
 	if (link_sta->bandwidth == IEEE80211_STA_RX_BW_20)
@@ -1822,23 +2466,30 @@ mt7925_mcu_sta_eht_tlv(struct sk_buff *skb, struct ieee80211_link_sta *link_sta)
 }
 
 static void
-mt7925_mcu_sta_ht_tlv(struct sk_buff *skb, struct ieee80211_link_sta *link_sta)
+mt7925_mcu_sta_ht_tlv(struct sk_buff *skb, struct ieee80211_bss_conf *link_conf,
+		      struct ieee80211_link_sta *link_sta)
 {
+	u16 cap = link_sta->ht_cap.cap;
 	struct sta_rec_ht *ht;
 	struct tlv *tlv;
 
 	if (!link_sta->ht_cap.ht_supported)
 		return;
 
+	if (!mt76_connac_mcu_ht_ldpc(link_conf))
+		cap &= ~IEEE80211_HT_CAP_LDPC_CODING;
+
 	tlv = mt76_connac_mcu_add_tlv(skb, STA_REC_HT, sizeof(*ht));
 
 	ht = (struct sta_rec_ht *)tlv;
-	ht->ht_cap = cpu_to_le16(link_sta->ht_cap.cap);
+	ht->ht_cap = cpu_to_le16(cap);
 }
 
 static void
-mt7925_mcu_sta_vht_tlv(struct sk_buff *skb, struct ieee80211_link_sta *link_sta)
+mt7925_mcu_sta_vht_tlv(struct sk_buff *skb, struct ieee80211_bss_conf *link_conf,
+		       struct ieee80211_link_sta *link_sta)
 {
+	u32 cap = link_sta->vht_cap.cap;
 	struct sta_rec_vht *vht;
 	struct tlv *tlv;
 
@@ -1846,10 +2497,13 @@ mt7925_mcu_sta_vht_tlv(struct sk_buff *skb, struct ieee80211_link_sta *link_sta)
 	if (!link_sta->he_6ghz_capa.capa && !link_sta->vht_cap.vht_supported)
 		return;
 
+	if (!mt76_connac_mcu_vht_ldpc(link_conf))
+		cap &= ~IEEE80211_VHT_CAP_RXLDPC;
+
 	tlv = mt76_connac_mcu_add_tlv(skb, STA_REC_VHT, sizeof(*vht));
 
 	vht = (struct sta_rec_vht *)tlv;
-	vht->vht_cap = cpu_to_le32(link_sta->vht_cap.cap);
+	vht->vht_cap = cpu_to_le32(cap);
 	vht->vht_rx_mcs_map = link_sta->vht_cap.vht_mcs.rx_mcs_map;
 	vht->vht_tx_mcs_map = link_sta->vht_cap.vht_mcs.tx_mcs_map;
 }
@@ -1892,18 +2546,45 @@ mt7925_mcu_sta_amsdu_tlv(struct sk_buff *skb,
 	}
 }
 
+/* Convert the basic rates of a BSS, indexes into the mac80211 rate table of
+ * the band, to the firmware rate set. fw_rates[] lists the rates of the
+ * firmware rate set bits in order, in units of 100 kbps.
+ */
+static u16
+mt7925_mcu_basic_rate_set(struct ieee80211_supported_band *sband,
+			  u32 basic_rates)
+{
+	static const u16 fw_rates[] = {
+		10, 20, 55, 110, 220, 330,		/* CCK */
+		60, 90, 120, 180, 240, 360, 480, 540,	/* OFDM */
+	};
+	unsigned long basic = basic_rates;
+	u16 rate_set = 0;
+	int i, j;
+
+	for_each_set_bit(i, &basic, sband->n_bitrates)
+		for (j = 0; j < ARRAY_SIZE(fw_rates); j++)
+			if (sband->bitrates[i].bitrate == fw_rates[j])
+				rate_set |= BIT(j);
+
+	return rate_set;
+}
+
 static void
 mt7925_mcu_sta_phy_tlv(struct sk_buff *skb,
 		       struct ieee80211_vif *vif,
 		       struct ieee80211_link_sta *link_sta)
 {
 	struct mt792x_vif *mvif = (struct mt792x_vif *)vif->drv_priv;
+	struct wiphy *wiphy = mvif->phy->mt76->hw->wiphy;
 	struct ieee80211_bss_conf *link_conf;
 	struct cfg80211_chan_def *chandef;
 	struct mt792x_bss_conf *mconf;
 	struct sta_rec_phy *phy;
+	enum nl80211_band band;
 	struct tlv *tlv;
 	u8 af = 0, mm = 0;
+	u16 basic_rate;
 
 	link_conf = mt792x_vif_to_bss_conf(vif, link_sta->link_id);
 	mconf = mt792x_vif_to_link(mvif, link_sta->link_id);
@@ -1914,11 +2595,9 @@ mt7925_mcu_sta_phy_tlv(struct sk_buff *skb,
 	phy = (struct sta_rec_phy *)tlv;
 
 	if (mt7925_vif_is_nan(vif)) {
-		enum nl80211_band band = chandef->chan ? chandef->chan->band
-						       : NL80211_BAND_2GHZ;
 		phy->phy_type = PHY_TYPE_BIT_OFDM | PHY_TYPE_BIT_ERP;
 		phy->phy_type |= mt76_connac_get_phy_mode_v2(mvif->phy->mt76, vif,
-							     band,
+							     NL80211_BAND_5GHZ,
 							     link_sta);
 	} else {
 		phy->phy_type = mt76_connac_get_phy_mode_v2(mvif->phy->mt76, vif,
@@ -1926,7 +2605,18 @@ mt7925_mcu_sta_phy_tlv(struct sk_buff *skb,
 							    link_sta);
 	}
 
-	phy->basic_rate = cpu_to_le16((u16)link_conf->basic_rates);
+	/* A NAN vif has no channel or BSS basic rates; its basic rates are set
+	 * by mt7925_nan_update_phy_setting(), so leave the field at 0 here.
+	 */
+	if (!mt7925_vif_is_nan(vif)) {
+		band = chandef->chan->band;
+		basic_rate = mt7925_mcu_basic_rate_set(wiphy->bands[band],
+						       link_conf->basic_rates);
+		if (!basic_rate)
+			basic_rate = band == NL80211_BAND_2GHZ ?
+				     HR_DSSS_ERP_BASIC_RATE : OFDM_BASIC_RATE;
+		phy->basic_rate = cpu_to_le16(basic_rate);
+	}
 	if (link_sta->ht_cap.ht_supported) {
 		af = link_sta->ht_cap.ampdu_factor;
 		mm = link_sta->ht_cap.ampdu_density;
@@ -1957,16 +2647,7 @@ mt7925_mcu_sta_state_v2_tlv(struct mt76_phy *mphy, struct sk_buff *skb,
 			    struct ieee80211_vif *vif,
 			    u8 rcpi, u8 sta_state)
 {
-	struct sta_rec_state_v2 {
-		__le16 tag;
-		__le16 len;
-		u8 state;
-		u8 rsv[3];
-		__le32 flags;
-		u8 vht_opmode;
-		u8 action;
-		u8 rsv2[2];
-	} __packed * state;
+	struct sta_rec_state_v2 *state;
 	struct tlv *tlv;
 
 	tlv = mt76_connac_mcu_add_tlv(skb, STA_REC_STATE, sizeof(*state));
@@ -2003,7 +2684,11 @@ mt7925_mcu_sta_rate_ctrl_tlv(struct sk_buff *skb,
 	ra_info = (struct sta_rec_ra_info *)tlv;
 
 	if (mt7925_vif_is_nan(vif))
-		band = chandef->chan ? chandef->chan->band : NL80211_BAND_2GHZ;
+		/* NAN is OFDM-only per spec; borrow the 5 GHz band lookup to
+		 * avoid PHY_TYPE_BIT_HR_DSSS/CCK bits being added to phy_type.
+		 * NAN interfaces have no chanctx, so chandef->chan is always NULL.
+		 */
+		band = NL80211_BAND_5GHZ;
 	else
 		band = chandef->chan->band;
 
@@ -2050,7 +2735,7 @@ mt7925_mcu_sta_eht_mld_tlv(struct sk_buff *skb,
 		  (ext_capa->eml_capabilities & (IEEE80211_EML_CAP_EML_PADDING_DELAY |
 						IEEE80211_EML_CAP_EML_TRANSITION_DELAY));
 
-	if (eml_cap & IEEE80211_EML_CAP_EMLSR_SUPP) {
+	if (mt7925_mlo_is_emlsr(mvif->phy, vif)) {
 		eht_mld->eml_cap[0] = u16_get_bits(eml_cap, GENMASK(7, 0));
 		eht_mld->eml_cap[1] = u16_get_bits(eml_cap, GENMASK(15, 8));
 	} else {
@@ -2061,48 +2746,60 @@ mt7925_mcu_sta_eht_mld_tlv(struct sk_buff *skb,
 static void
 mt7925_mcu_sta_mld_tlv(struct sk_buff *skb,
 		       struct ieee80211_vif *vif,
-		       struct ieee80211_sta *sta,
-		       struct mt792x_bss_conf *mconf,
-		       struct mt792x_link_sta *mlink)
+		       struct ieee80211_sta *sta)
 {
 	struct mt792x_vif *mvif = (struct mt792x_vif *)vif->drv_priv;
 	struct mt792x_sta *msta = (struct mt792x_sta *)sta->drv_priv;
 	struct mt792x_dev *dev = mvif->phy->dev;
-	struct mt792x_bss_conf *mconf_pri;
+	unsigned long valid = mvif->valid_links;
+	struct mt792x_link_sta *pri_mlink;
+	struct mt792x_bss_conf *mconf;
+	unsigned int link_id, cnt = 0;
 	struct sta_rec_mld *mld;
 	struct tlv *tlv;
-	u8 cnt = 0;
-
-	/* Primary link always uses driver's deflink WCID. */
-	mconf_pri = (msta->deflink_id != IEEE80211_LINK_UNSPECIFIED) ?
-		    mt792x_vif_to_link(mvif, msta->deflink_id) : NULL;
-
-	/* If caller is operating on deflink, reuse its mconf as primary. */
-	if (!mconf_pri && mlink == &msta->deflink)
-		mconf_pri = mconf;
-
-	if (!mconf_pri) {
-		dev_warn_ratelimited(dev->mt76.dev,
-				     "mt7925: MLD_TLV_LINK skip (no primary mconf) sta=%pM\n",
-			sta->addr);
-		return;
-	}
 
 	tlv = mt76_connac_mcu_add_tlv(skb, STA_REC_MLD, sizeof(*mld));
 	mld = (struct sta_rec_mld *)tlv;
 	memcpy(mld->mac_addr, sta->addr, ETH_ALEN);
 
-	mld->primary_id = cpu_to_le16(msta->deflink.wcid.idx);
-	mld->wlan_id = cpu_to_le16(msta->deflink.wcid.idx);
+	/* primary_id is the wcid of the primary link */
+	pri_mlink = mt792x_sta_to_link(msta, msta->deflink_id);
+	if (!pri_mlink)
+		pri_mlink = &msta->deflink;
 
-	/* Always encode primary link first. */
-	mld->link[cnt].wlan_id = cpu_to_le16(msta->deflink.wcid.idx);
-	mld->link[cnt++].bss_idx = mconf_pri->mt76.idx;
+	mld->primary_id = cpu_to_le16(pri_mlink->wcid.idx);
+	/* secondary defaults to primary for a single link */
+	mld->secondary_id = cpu_to_le16(pri_mlink->wcid.idx);
+	mld->wlan_id = cpu_to_le16(pri_mlink->wcid.idx);
 
-	/* Optionally encode the currently-updated secondary link. */
-	if (mlink && mlink != &msta->deflink && mconf) {
-		mld->secondary_id = cpu_to_le16(mlink->wcid.idx);
-		mld->link[cnt].wlan_id = cpu_to_le16(mlink->wcid.idx);
+	/* Describe every link, primary first; firmware ignores an MLD TLV
+	 * with link_num == 1.
+	 */
+	mconf = mt792x_vif_to_link(mvif, msta->deflink_id);
+	mld->link[cnt].wlan_id = cpu_to_le16(pri_mlink->wcid.idx);
+	mld->link[cnt++].bss_idx = mconf->mt76.idx;
+
+	for_each_set_bit(link_id, &valid, IEEE80211_MLD_MAX_NUM_LINKS) {
+		struct mt792x_link_sta *mlink_i;
+
+		if (cnt == ARRAY_SIZE(mld->link))
+			break;
+
+		if (link_id == msta->deflink_id)
+			continue;
+
+		mlink_i = mt792x_sta_to_link(msta, link_id);
+		if (!mlink_i || mlink_i == pri_mlink)
+			continue;
+
+		mconf = mt76_dereference(mvif->link_conf[link_id], &dev->mt76);
+		if (!mconf)
+			continue;
+
+		if (cnt == 1)
+			mld->secondary_id = cpu_to_le16(mlink_i->wcid.idx);
+
+		mld->link[cnt].wlan_id = cpu_to_le16(mlink_i->wcid.idx);
 		mld->link[cnt++].bss_idx = mconf->mt76.idx;
 	}
 
@@ -2125,6 +2822,7 @@ mt7925_mcu_sta_cmd(struct mt76_phy *phy,
 		   struct mt76_sta_cmd_info *info)
 {
 	struct mt792x_vif *mvif = (struct mt792x_vif *)info->vif->drv_priv;
+	struct ieee80211_bss_conf *link_conf;
 	struct mt76_dev *dev = phy->dev;
 	struct mt792x_bss_conf *mconf;
 	struct mt792x_link_sta *mlink;
@@ -2143,15 +2841,18 @@ mt7925_mcu_sta_cmd(struct mt76_phy *phy,
 				    CONN_STATE_DISCONNECT;
 
 	if (info->enable && info->link_sta) {
+		link_conf = mt792x_vif_to_bss_conf(info->vif,
+						   info->link_sta->link_id);
+
 		mt76_connac_mcu_sta_basic_tlv(dev, skb, info->link_conf,
 					      info->link_sta,
 					      conn_state, info->newly);
 		mt7925_mcu_sta_phy_tlv(skb, info->vif, info->link_sta);
-		mt7925_mcu_sta_ht_tlv(skb, info->link_sta);
-		mt7925_mcu_sta_vht_tlv(skb, info->link_sta);
+		mt7925_mcu_sta_ht_tlv(skb, link_conf, info->link_sta);
+		mt7925_mcu_sta_vht_tlv(skb, link_conf, info->link_sta);
 		mt76_connac_mcu_sta_uapsd(skb, info->vif, info->link_sta->sta);
 		mt7925_mcu_sta_amsdu_tlv(skb, info->vif, info->link_sta, mlink);
-		mt7925_mcu_sta_he_tlv(skb, info->link_sta);
+		mt7925_mcu_sta_he_tlv(skb, link_conf, info->link_sta);
 		mt7925_mcu_sta_he_6g_tlv(skb, info->link_sta);
 		mt7925_mcu_sta_eht_tlv(skb, info->link_sta);
 		mt7925_mcu_sta_rate_ctrl_tlv(skb, info->vif,
@@ -2160,10 +2861,11 @@ mt7925_mcu_sta_cmd(struct mt76_phy *phy,
 					    info->vif, info->rcpi,
 					    info->state);
 
-		if (info->state != MT76_STA_INFO_STATE_NONE) {
+		/* A non-MLD vif needs no MLD TLVs */
+		if (info->state != MT76_STA_INFO_STATE_NONE &&
+		    ieee80211_vif_is_mld(info->vif)) {
 			mt7925_mcu_sta_mld_tlv(skb, info->vif,
-					       info->link_sta->sta,
-					       mconf, mlink);
+					       info->link_sta->sta);
 
 			mt7925_mcu_sta_eht_mld_tlv(skb, info->vif, info->link_sta->sta);
 		}
@@ -2254,6 +2956,10 @@ int mt7925_get_txpwr_info(struct mt792x_dev *dev, u8 band_idx, struct mt7925_txp
 					&req, sizeof(req), true, &skb);
 	if (ret)
 		return ret;
+	if (skb->len < sizeof(*event)) {
+		dev_kfree_skb(skb);
+		return -EINVAL;
+	}
 
 	event = (struct mt7925_txpwr_event *)skb->data;
 	memcpy(txpwr, &event->txpwr, sizeof(event->txpwr));
@@ -2263,11 +2969,9 @@ int mt7925_get_txpwr_info(struct mt792x_dev *dev, u8 band_idx, struct mt7925_txp
 	return 0;
 }
 
-int mt7925_mcu_set_sniffer(struct mt792x_dev *dev, struct ieee80211_vif *vif,
-			   bool enable)
+int mt7925_mcu_set_band_sniffer(struct mt792x_dev *dev, u8 band_idx,
+				bool enable)
 {
-	struct mt792x_vif *mvif = (struct mt792x_vif *)vif->drv_priv;
-	struct ieee80211_chanctx_conf *ctx = mvif->bss_conf.mt76.ctx;
 	struct {
 		struct {
 			u8 band_idx;
@@ -2281,7 +2985,7 @@ int mt7925_mcu_set_sniffer(struct mt792x_dev *dev, struct ieee80211_vif *vif,
 		} __packed enable;
 	} __packed req = {
 		.hdr = {
-			.band_idx = 0,
+			.band_idx = band_idx,
 		},
 		.enable = {
 			.tag = cpu_to_le16(UNI_SNIFFER_ENABLE),
@@ -2290,17 +2994,30 @@ int mt7925_mcu_set_sniffer(struct mt792x_dev *dev, struct ieee80211_vif *vif,
 		},
 	};
 
+	return mt76_mcu_send_msg(&dev->mt76, MCU_UNI_CMD(SNIFFER), &req, sizeof(req),
+				 true);
+}
+
+int mt7925_mcu_set_sniffer(struct mt792x_dev *dev, struct ieee80211_vif *vif,
+			   bool enable)
+{
+	struct mt792x_vif *mvif = (struct mt792x_vif *)vif->drv_priv;
+	struct ieee80211_chanctx_conf *ctx = mvif->bss_conf.mt76.ctx;
+	u8 band_idx = 0;
+
 	if (is_mt7927(&dev->mt76)) {
 		struct ieee80211_channel *chan;
 
 		chan = ctx ? ctx->def.chan : mvif->phy->mt76->chandef.chan;
 
 		if (chan)
-			req.hdr.band_idx = mt7927_band_idx(chan->band);
+			band_idx = mt7927_band_idx(chan->band);
+
+		if (enable && vif->type == NL80211_IFTYPE_MONITOR)
+			mt7927_monitor_band_set(dev, mvif, band_idx);
 	}
 
-	return mt76_mcu_send_msg(&dev->mt76, MCU_UNI_CMD(SNIFFER), &req, sizeof(req),
-				 true);
+	return mt7925_mcu_set_band_sniffer(dev, band_idx, enable);
 }
 
 int mt7925_mcu_config_sniffer(struct mt792x_vif *vif,
@@ -2354,7 +3071,7 @@ int mt7925_mcu_config_sniffer(struct mt792x_vif *vif,
 			.len = cpu_to_le16(sizeof(req.tlv)),
 			.control_ch = chandef->chan->hw_value,
 			.center_ch = ieee80211_frequency_to_channel(freq1),
-			.drop_err = 1,
+			.drop_err = !(vif->phy->rxfilter & MT7925_FILTER_FCSFAIL),
 		},
 	};
 
@@ -2370,9 +3087,9 @@ int mt7925_mcu_config_sniffer(struct mt792x_vif *vif,
 		req.tlv.center_ch2 = ieee80211_frequency_to_channel(freq2);
 
 	if (req.tlv.control_ch < req.tlv.center_ch)
-		req.tlv.sco = 1; /* SCA */
+		req.tlv.sco = IEEE80211_HT_PARAM_CHA_SEC_ABOVE;
 	else if (req.tlv.control_ch > req.tlv.center_ch)
-		req.tlv.sco = 3; /* SCB */
+		req.tlv.sco = IEEE80211_HT_PARAM_CHA_SEC_BELOW;
 
 	return mt76_mcu_send_msg(mphy->dev, MCU_UNI_CMD(SNIFFER),
 				 &req, sizeof(req), true);
@@ -2392,10 +3109,13 @@ mt7925_mcu_uni_add_beacon_offload(struct mt792x_dev *dev,
 			u8 pad[3];
 		} __packed hdr;
 		struct bcn_content_tlv {
+			/* DW 0 */
 			__le16 tag;
 			__le16 len;
+			/* DW 1 */
 			__le16 tim_ie_pos;
 			__le16 csa_ie_pos;
+			/* DW 2 */
 			__le16 bcc_ie_pos;
 			/* 0: disable beacon offload
 			 * 1: enable beacon offload
@@ -2406,8 +3126,9 @@ mt7925_mcu_uni_add_beacon_offload(struct mt792x_dev *dev,
 			 * 1: only cap field IE
 			 */
 			u8 type;
+			/* DW 3~130 */
 			__le16 pkt_len;
-			u8 pkt[512];
+			u8 pkt[510];
 		} __packed beacon_tlv;
 	} req = {
 		.hdr = {
@@ -2440,7 +3161,7 @@ mt7925_mcu_uni_add_beacon_offload(struct mt792x_dev *dev,
 		return -EINVAL;
 	}
 
-	if (skb->len > 512) {
+	if (skb->len > sizeof(req.beacon_tlv.pkt)) {
 		dev_err(dev->mt76.dev, "beacon size limit exceed\n");
 		dev_kfree_skb(skb);
 		return -EINVAL;
@@ -2491,7 +3212,7 @@ void mt7925_mcu_bss_rlm_tlv(struct sk_buff *skb, struct mt76_phy *phy,
 	req->ht_op_info = 4; /* set HT 40M allowed */
 	req->rx_streams = hweight8(phy->antenna_mask);
 	req->center_chan2 = 0;
-	req->sco = 0;
+	req->sco = IEEE80211_HT_PARAM_CHA_SEC_NONE;
 	req->band = 1;
 
 	switch (band) {
@@ -2541,9 +3262,9 @@ void mt7925_mcu_bss_rlm_tlv(struct sk_buff *skb, struct mt76_phy *phy,
 	}
 
 	if (req->control_channel < req->center_chan)
-		req->sco = 1; /* SCA */
+		req->sco = IEEE80211_HT_PARAM_CHA_SEC_ABOVE;
 	else if (req->control_channel > req->center_chan)
-		req->sco = 3; /* SCB */
+		req->sco = IEEE80211_HT_PARAM_CHA_SEC_BELOW;
 }
 
 static struct sk_buff *
@@ -2739,7 +3460,7 @@ mt7925_mcu_bss_basic_tlv(struct sk_buff *skb,
 	basic_req->bcn_interval = cpu_to_le16(link_conf->beacon_int);
 	basic_req->dtim_period = link_conf->dtim_period;
 	basic_req->bmc_tx_wlan_idx = cpu_to_le16(bmc_tx_wlan_idx);
-	basic_req->link_idx = mconf->mt76.idx;
+	basic_req->link_idx = mconf->mt76.link_idx;
 	basic_req->sta_idx = cpu_to_le16(sta_wlan_idx);
 	basic_req->omac_idx = mconf->mt76.omac_idx;
 	basic_req->band_idx = mconf->mt76.band_idx;
@@ -2847,7 +3568,7 @@ mt7925_mcu_bss_bmc_tlv(struct sk_buff *skb, struct mt792x_phy *phy,
 	bmc = (struct bss_rate_tlv *)tlv;
 
 	if (mt7925_vif_is_nan(vif))
-		band = chandef->chan ? chandef->chan->band : NL80211_BAND_2GHZ;
+		band = NL80211_BAND_5GHZ;
 	else
 		band = chandef->chan->band;
 
@@ -2863,18 +3584,21 @@ mt7925_mcu_bss_bmc_tlv(struct sk_buff *skb, struct mt792x_phy *phy,
 
 static void
 mt7925_mcu_bss_mld_tlv(struct sk_buff *skb,
-		       struct ieee80211_bss_conf *link_conf)
+		       struct ieee80211_bss_conf *link_conf, bool enable)
 {
 	struct ieee80211_vif *vif = link_conf->vif;
 	struct mt792x_bss_conf *mconf = mt792x_link_conf_to_mconf(link_conf);
 	struct mt792x_vif *mvif = (struct mt792x_vif *)link_conf->vif->drv_priv;
 	struct mt792x_phy *phy = mvif->phy;
 	struct bss_mld_tlv *mld;
+	bool is_mld, is_hybrid;
 	struct tlv *tlv;
-	bool is_mld;
 
-	is_mld = ieee80211_vif_is_mld(link_conf->vif) ||
-		 (hweight16(mvif->valid_links) > 1);
+	/* deactivate drops the MLD and its OM remap */
+	is_mld = enable && (ieee80211_vif_is_mld(link_conf->vif) ||
+			    (hweight16(mvif->valid_links) > 1));
+	is_hybrid = enable &&
+		    mt7925_mlo_is_3_links_hybrid(phy, mvif->valid_links);
 
 	tlv = mt76_connac_mcu_add_tlv(skb, UNI_BSS_INFO_MLD, sizeof(*mld));
 	mld = (struct bss_mld_tlv *)tlv;
@@ -2883,14 +3607,24 @@ mt7925_mcu_bss_mld_tlv(struct sk_buff *skb,
 	/* apply the index of the primary link */
 	mld->group_mld_id = is_mld ? mvif->bss_conf.mt76.idx : 0xff;
 	mld->own_mld_id = mconf->mt76.idx + 32;
-	mld->remap_idx = 0xff;
+	/* Hybrid MLO remaps every link's TX OWN_MAC to the primary link OMAC;
+	 * derive it here from the current valid_links so the deflink (added
+	 * before the MLD existed) is covered too, and cache it for the TX path.
+	 */
+	mld->remap_idx = is_hybrid ? mvif->bss_conf.mt76.omac_idx :
+				     MT792x_OM_REMAP_IDX_NONE;
+	WRITE_ONCE(mconf->om_remap_idx, mld->remap_idx);
 
-	if (phy->chip_cap & MT792x_CHIP_CAP_MLO_EML_EN) {
-		mld->eml_enable = !!(link_conf->vif->cfg.eml_cap &
-				     IEEE80211_EML_CAP_EMLSR_SUPP);
-	} else {
+	/* enable hybrid MLO in firmware */
+	mld->hybrid_mode = is_hybrid;
+
+	/* single active link, STR is not supported */
+	mld->max_link_num = 0;
+
+	if (mt7925_mlo_is_emlsr(phy, vif))
+		mld->eml_enable = mt7925_emlsr_oui_allowed(phy, link_conf);
+	else
 		mld->eml_enable = 0;
-	}
 
 	memcpy(mld->mac_addr, vif->addr, ETH_ALEN);
 }
@@ -2927,15 +3661,19 @@ mt7925_mcu_bss_mbssid_tlv(struct sk_buff *skb, struct ieee80211_bss_conf *link_c
 
 static void
 mt7925_mcu_bss_he_tlv(struct sk_buff *skb, struct ieee80211_bss_conf *link_conf,
-		      struct mt792x_phy *phy)
+		      struct ieee80211_chanctx_conf *ctx, struct mt792x_phy *phy)
 {
 #define DEFAULT_HE_PE_DURATION		4
 #define DEFAULT_HE_DURATION_RTS_THRES	1023
+	struct cfg80211_chan_def *chandef = ctx ? &ctx->def :
+						  &link_conf->chanreq.oper;
 	const struct ieee80211_sta_he_cap *cap;
+	struct ieee80211_supported_band *sband;
 	struct bss_info_uni_he *he;
 	struct tlv *tlv;
 
-	cap = mt76_connac_get_he_phy_cap(phy->mt76, link_conf->vif);
+	sband = phy->mt76->hw->wiphy->bands[chandef->chan->band];
+	cap = ieee80211_get_he_iftype_cap(sband, link_conf->vif->type);
 	if (!cap)
 		return;
 
@@ -3004,62 +3742,6 @@ int mt7925_mcu_set_timing(struct mt792x_phy *phy,
 				     MCU_UNI_CMD(BSS_INFO_UPDATE), true);
 }
 
-void mt7925_mcu_del_dev(struct mt76_dev *mdev,
-			struct ieee80211_vif *vif)
-{
-	struct mt76_vif_link *mvif = (struct mt76_vif_link *)vif->drv_priv;
-	struct {
-		struct {
-			u8 omac_idx;
-			u8 band_idx;
-			__le16 pad;
-		} __packed hdr;
-		struct req_tlv {
-			__le16 tag;
-			__le16 len;
-			u8 active;
-			u8 link_idx; /* hw link idx */
-			u8 omac_addr[ETH_ALEN];
-		} __packed tlv;
-	} dev_req = {
-		.tlv = {
-			.tag = cpu_to_le16(DEV_INFO_ACTIVE),
-			.len = cpu_to_le16(sizeof(struct req_tlv)),
-			.active = true,
-		},
-	};
-	struct {
-		struct {
-			u8 bss_idx;
-			u8 pad[3];
-		} __packed hdr;
-		struct mt76_connac_bss_basic_tlv basic;
-	} basic_req = {
-		.basic = {
-			.tag = cpu_to_le16(UNI_BSS_INFO_BASIC),
-			.len = cpu_to_le16(sizeof(struct mt76_connac_bss_basic_tlv)),
-			.active = true,
-			.conn_state = 1,
-		},
-	};
-
-	dev_req.hdr.omac_idx = mvif->omac_idx;
-	dev_req.hdr.band_idx = mvif->band_idx;
-
-	basic_req.hdr.bss_idx = mvif->idx;
-	basic_req.basic.omac_idx = mvif->omac_idx;
-	basic_req.basic.band_idx = mvif->band_idx;
-	basic_req.basic.link_idx = mvif->link_idx;
-
-	mt76_mcu_send_msg(mdev, MCU_UNI_CMD(BSS_INFO_UPDATE),
-			  &basic_req, sizeof(basic_req), true);
-
-	/* recovery omac address for the legacy interface */
-	memcpy(dev_req.tlv.omac_addr, vif->addr, ETH_ALEN);
-	mt76_mcu_send_msg(mdev, MCU_UNI_CMD(DEV_INFO_UPDATE),
-			  &dev_req, sizeof(dev_req), true);
-}
-
 int mt7925_mcu_add_bss_info_sta(struct mt792x_phy *phy,
 				struct ieee80211_chanctx_conf *ctx,
 				struct ieee80211_bss_conf *link_conf,
@@ -3084,11 +3766,11 @@ int mt7925_mcu_add_bss_info_sta(struct mt792x_phy *phy,
 	mt7925_mcu_bss_sec_tlv(skb, link_conf);
 	mt7925_mcu_bss_bmc_tlv(skb, phy, ctx, link_conf);
 	mt7925_mcu_bss_qos_tlv(skb, link_conf);
-	mt7925_mcu_bss_mld_tlv(skb, link_conf);
+	mt7925_mcu_bss_mld_tlv(skb, link_conf, enable);
 	mt7925_mcu_bss_ifs_tlv(skb, link_conf);
 
 	if (link_conf->he_support) {
-		mt7925_mcu_bss_he_tlv(skb, link_conf, phy);
+		mt7925_mcu_bss_he_tlv(skb, link_conf, ctx, phy);
 		mt7925_mcu_bss_color_tlv(skb, link_conf, enable);
 	}
 
@@ -3126,7 +3808,31 @@ int mt7925_mcu_add_bss_info(struct mt792x_phy *phy,
 	}
 
 	return mt7925_mcu_add_bss_info_sta(phy, ctx, link_conf, link_sta,
-					   mlink_bc->wcid.idx, mlink->wcid.idx, enable);
+					   mconf->bmc_valid ? mconf->bmc.wcid.idx :
+							      mlink_bc->wcid.idx,
+					   mlink->wcid.idx, enable);
+}
+
+/* Update only the SEC (cipher) tag of an active BSS, without re-pushing the
+ * whole BSS_INFO. The firmware processes BSS_INFO TLVs independently, so a
+ * SEC-only update leaves the rest untouched. Used by the set_key path.
+ */
+int mt7925_mcu_add_bss_sec(struct mt792x_phy *phy,
+			   struct ieee80211_bss_conf *link_conf)
+{
+	struct mt792x_bss_conf *mconf = mt792x_link_conf_to_mconf(link_conf);
+	struct mt792x_dev *dev = phy->dev;
+	struct sk_buff *skb;
+
+	skb = __mt7925_mcu_alloc_bss_req(&dev->mt76, &mconf->mt76,
+					 MT7925_BSS_UPDATE_MAX_SIZE);
+	if (IS_ERR(skb))
+		return PTR_ERR(skb);
+
+	mt7925_mcu_bss_sec_tlv(skb, link_conf);
+
+	return mt76_mcu_skb_send_msg(&dev->mt76, skb,
+				     MCU_UNI_CMD(BSS_INFO_UPDATE), true);
 }
 
 int mt7925_mcu_set_dbdc(struct mt76_phy *phy, bool enable)
@@ -3159,56 +3865,97 @@ int mt7925_mcu_set_dbdc(struct mt76_phy *phy, bool enable)
 }
 EXPORT_SYMBOL_GPL(mt7925_mcu_set_dbdc);
 
+static u32
+mt7925_mcu_scan_ie_tlv_len(struct mt76_dev *mdev, u32 ies_len)
+{
+	u32 len = sizeof(struct scan_ie_tlv) + ies_len;
+
+	if (is_mt7928(mdev))
+		len = ALIGN(len, 4);
+
+	return len;
+}
+
+static u32
+mt7925_mcu_scan_ies_len(struct mt76_dev *mdev,
+			struct ieee80211_scan_ies *scan_ies)
+{
+	enum nl80211_band i;
+	u32 len = 0;
+
+	if (scan_ies->common_ie_len)
+		len += mt7925_mcu_scan_ie_tlv_len(mdev, scan_ies->common_ie_len);
+
+	for (i = 0; i <= NL80211_BAND_6GHZ; i++) {
+		if (i == NL80211_BAND_60GHZ || !scan_ies->len[i])
+			continue;
+
+		len += mt7925_mcu_scan_ie_tlv_len(mdev, scan_ies->len[i]);
+	}
+
+	return len;
+}
+
+static void
+mt7925_mcu_add_scan_ie_tlv(struct mt76_dev *mdev, struct sk_buff *skb,
+			   u8 band, const u8 *ies, u32 ies_len)
+{
+	u32 alloc_len = mt7925_mcu_scan_ie_tlv_len(mdev, ies_len);
+	struct scan_ie_tlv *ie;
+	struct tlv *tlv;
+
+	if (alloc_len > skb_tailroom(skb))
+		return;
+
+	tlv = mt76_connac_mcu_add_tlv(skb, UNI_SCAN_IE, alloc_len);
+	ie = (struct scan_ie_tlv *)tlv;
+
+	memcpy(ie->ies, ies, ies_len);
+	ie->ies_len = cpu_to_le16(ies_len);
+	ie->band = band;
+}
+
 static void
 mt7925_mcu_build_scan_ie_tlv(struct mt76_dev *mdev,
 			     struct sk_buff *skb,
 			     struct ieee80211_scan_ies *scan_ies)
 {
-	u32 max_len = sizeof(struct scan_ie_tlv) + MT76_CONNAC_SCAN_IE_LEN;
-	u32 ies_len, alloc_len;
-	struct scan_ie_tlv *ie;
 	enum nl80211_band i;
-	struct tlv *tlv;
-	const u8 *ies;
+
+	/* The firmware appends a TLV without a band to the probe requests
+	 * of every band.
+	 */
+	if (scan_ies->common_ie_len)
+		mt7925_mcu_add_scan_ie_tlv(mdev, skb, 0, scan_ies->common_ies,
+					   scan_ies->common_ie_len);
 
 	for (i = 0; i <= NL80211_BAND_6GHZ; i++) {
+		u8 band;
+
 		if (i == NL80211_BAND_60GHZ)
 			continue;
 
-		ies = scan_ies->ies[i];
-		ies_len = scan_ies->len[i];
-
-		if (!ies || !ies_len)
+		if (!scan_ies->ies[i] || !scan_ies->len[i])
 			continue;
 
-		if (is_mt7928(mdev))
-			alloc_len = ALIGN(sizeof(*ie) + ies_len, 4);
-		else
-			alloc_len = sizeof(*ie) + ies_len;
-
-		if (alloc_len > max_len)
-			return;
-
-		tlv = mt76_connac_mcu_add_tlv(skb, UNI_SCAN_IE,
-					      alloc_len);
-		ie = (struct scan_ie_tlv *)tlv;
-
-		memcpy(ie->ies, ies, ies_len);
-		ie->ies_len = cpu_to_le16(ies_len);
+		/* The firmware keeps the length of a per-band set in a byte */
+		if (scan_ies->len[i] > U8_MAX)
+			continue;
 
 		switch (i) {
 		case NL80211_BAND_2GHZ:
-			ie->band = 1;
+			band = 1;
 			break;
 		case NL80211_BAND_6GHZ:
-			ie->band = 3;
+			band = 3;
 			break;
 		default:
-			ie->band = 2;
+			band = 2;
 			break;
 		}
 
-		max_len -= alloc_len;
+		mt7925_mcu_add_scan_ie_tlv(mdev, skb, band, scan_ies->ies[i],
+					   scan_ies->len[i]);
 	}
 }
 
@@ -3227,7 +3974,6 @@ int mt7925_mcu_hw_scan(struct mt76_phy *phy, struct ieee80211_vif *vif,
 	struct scan_ssid_tlv *ssid;
 	struct scan_bssid_tlv *bssid;
 	struct scan_chan_info_tlv *chan_info;
-	struct scan_ie_tlv *ie;
 	struct scan_misc_tlv *misc;
 	struct tlv *tlv;
 	int max_len;
@@ -3237,8 +3983,8 @@ int mt7925_mcu_hw_scan(struct mt76_phy *phy, struct ieee80211_vif *vif,
 
 	max_len = sizeof(*hdr) + sizeof(*req) + sizeof(*ssid) +
 		  sizeof(*bssid) * MT7925_RNR_SCAN_MAX_BSSIDS +
-		  sizeof(*chan_info) + sizeof(*misc) + sizeof(*ie) +
-		  MT76_CONNAC_SCAN_IE_LEN;
+		  sizeof(*chan_info) + sizeof(*misc) +
+		  mt7925_mcu_scan_ies_len(mdev, &scan_req->ies);
 
 	skb = mt76_mcu_msg_alloc(mdev, NULL, max_len);
 	if (!skb)
@@ -3255,6 +4001,9 @@ int mt7925_mcu_hw_scan(struct mt76_phy *phy, struct ieee80211_vif *vif,
 	req = (struct scan_req_tlv *)tlv;
 	req->scan_type = sreq->n_ssids ? 1 : 0;
 	req->probe_req_num = sreq->n_ssids ? 2 : 0;
+	req->channel_min_dwell_time =
+		cpu_to_le16(mt76_connac_mcu_scan_dwell(sreq));
+	req->channel_dwell_time = req->channel_min_dwell_time;
 
 	tlv = mt76_connac_mcu_add_tlv(skb, UNI_SCAN_SSID, sizeof(*ssid));
 	ssid = (struct scan_ssid_tlv *)tlv;
@@ -3358,15 +4107,14 @@ int mt7925_mcu_sched_scan_req(struct mt76_phy *phy,
 	struct scan_sched_req *req;
 	struct scan_ssid_tlv *ssid;
 	struct scan_chan_info_tlv *chan_info;
-	struct scan_ie_tlv *ie;
 	struct scan_sched_ssid_match_sets *match;
 	struct sk_buff *skb;
 	struct tlv *tlv;
 	int i, max_len;
 
 	max_len = sizeof(*hdr) + sizeof(*req) + sizeof(*ssid) +
-		  sizeof(*chan_info) + sizeof(*ie) +
-		  sizeof(*match);
+		  sizeof(*chan_info) + sizeof(*match) +
+		  mt7925_mcu_scan_ies_len(mdev, ies);
 
 	skb = mt76_mcu_msg_alloc(mdev, NULL, max_len);
 	if (!skb)
@@ -3649,6 +4397,7 @@ __mt7925_mcu_set_clc(struct mt792x_dev *dev, u8 *alpha2,
 		.idx = idx,
 		.env = env_cap,
 	};
+	u32 seg_len, seg_offset;
 	int ret, valid_cnt = 0;
 	u8 *pos, *last_pos;
 
@@ -3672,15 +4421,17 @@ __mt7925_mcu_set_clc(struct mt792x_dev *dev, u8 *alpha2,
 		memcpy(req.alpha2, rule->alpha2, 2);
 		memcpy(req.type, rule->type, 2);
 
-		req.size = cpu_to_le16(seg->len);
-		req.len = cpu_to_le16(sizeof(req) + seg->len - 4);
+		seg_len = le32_to_cpu(seg->len);
+		seg_offset = le32_to_cpu(seg->offset);
+		req.size = cpu_to_le16(seg_len);
+		req.len = cpu_to_le16(sizeof(req) + seg_len - 4);
 		dev->phy.clc_chan_conf = clc->ver == 1 ? 0xff : rule->flag;
 		skb = __mt76_mcu_msg_alloc(&dev->mt76, &req,
 					   le16_to_cpu(req.size) + sizeof(req),
 					   sizeof(req), GFP_KERNEL);
 		if (!skb)
 			return -ENOMEM;
-		skb_put_data(skb, clc->data + seg->offset, seg->len);
+		skb_put_data(skb, clc->data + seg_offset, seg_len);
 
 		ret = mt76_mcu_skb_send_msg(&dev->mt76, skb,
 					    MCU_UNI_CMD(SET_POWER_LIMIT),
@@ -3924,7 +4675,8 @@ mt7925_mcu_rate_txpower_band(struct mt76_phy *phy,
 		112, 114, 116, 118, 120, 122, 124,
 		126, 128, 132, 134, 136, 138, 140,
 		142, 144, 149, 151, 153, 155, 157,
-		159, 161, 165, 167
+		159, 161, 163, 165, 167, 169, 173,
+		175, 177
 	};
 	static const u8 chan_list_6ghz[] = {
 		  1,   3,   5,   7,   9,  11,  13,
@@ -3983,7 +4735,7 @@ mt7925_mcu_rate_txpower_band(struct mt76_phy *phy,
 		int j, msg_len, num_ch;
 		struct sk_buff *skb;
 
-		num_ch = i == batch_size - 1 ? n_chan % batch_len : batch_len;
+		num_ch = min(batch_len, n_chan - idx);
 		msg_len = sizeof(*tx_power_tlv) + num_ch * sku_len;
 		skb = mt76_mcu_msg_alloc(dev, NULL, msg_len);
 		if (!skb) {
@@ -4103,6 +4855,10 @@ int mt7925_mcu_wf_rf_pin_ctrl(struct mt792x_phy *phy)
 					&req, sizeof(req), true, &skb);
 	if (ret)
 		return ret;
+	if (skb->len < sizeof(struct tlv) + sizeof(*status)) {
+		dev_kfree_skb(skb);
+		return -EINVAL;
+	}
 
 	skb_pull(skb, sizeof(struct tlv));
 	status = (struct mt7925_radio_status_event *)skb->data;
@@ -4171,4 +4927,22 @@ int mt7925_mcu_set_rssimonitor(struct mt792x_dev *dev, struct ieee80211_vif *vif
 
 	return mt76_mcu_send_msg(&dev->mt76, MCU_UNI_CMD(RSSI_MONITOR), &req,
 				 sizeof(req), false);
+}
+
+int mt7925_mcu_set_hybrid_mlo_ctrl(struct mt792x_dev *dev,
+				   const struct mt7925_hybrid_mlo_ctrl *ctrl)
+{
+	struct {
+		u8 rsv[4];
+		__le16 tag;
+		__le16 len;
+		struct mt7925_hybrid_mlo_ctrl ctrl;
+	} __packed req = {
+		.tag = cpu_to_le16(UNI_CMD_HYBRID_MLO_ALG_CTRL),
+		.len = cpu_to_le16(sizeof(req) - offsetof(typeof(req), tag)),
+		.ctrl = *ctrl,
+	};
+
+	return mt76_mcu_send_msg(&dev->mt76, MCU_UNI_CMD(HYBRID_MLO), &req,
+				 sizeof(req), true);
 }

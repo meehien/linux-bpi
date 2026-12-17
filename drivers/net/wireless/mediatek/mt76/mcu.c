@@ -58,8 +58,12 @@ int mt76_mcu_send_and_get_msg(struct mt76_dev *dev, int cmd, const void *data,
 {
 	struct sk_buff *skb;
 
+	if (ret_skb)
+		*ret_skb = NULL;
+
 	if (dev->mcu_ops->mcu_send_msg)
-		return dev->mcu_ops->mcu_send_msg(dev, cmd, data, len, wait_resp);
+		return dev->mcu_ops->mcu_send_msg(dev, mt76_mcu_cmd_strip(cmd),
+						  data, len, wait_resp);
 
 	skb = mt76_mcu_msg_alloc(dev, data, len);
 	if (!skb)
@@ -73,21 +77,32 @@ int mt76_mcu_skb_send_and_get_msg(struct mt76_dev *dev, struct sk_buff *skb,
 				  int cmd, bool wait_resp,
 				  struct sk_buff **ret_skb)
 {
+	bool read = cmd >= 0 && (cmd & MT76_MCU_CMD_READ);
 	unsigned int retry = 0;
 	struct sk_buff *orig_skb = NULL;
 	unsigned long expires;
+	bool lost = false;
 	int ret, seq;
+
+	cmd = mt76_mcu_cmd_strip(cmd);
 
 	if (ret_skb)
 		*ret_skb = NULL;
 
 	mutex_lock(&dev->mcu.mutex);
 
-	if ((mt76_is_mmio(dev) && atomic_read(&dev->bus_hung)) ||
+	if (((mt76_is_mmio(dev) || mt76_is_usb(dev)) &&
+	     atomic_read(&dev->bus_hung)) ||
 	    (mt76_is_sdio(dev) && test_bit(MT76_RESET, &dev->phy.state) &&
 	    atomic_read(&dev->bus_hung))) {
 		orig_skb = skb;
 		ret = -EIO;
+		goto out;
+	}
+
+	if (test_bit(MT76_MCU_RESET, &dev->phy.state)) {
+		orig_skb = skb;
+		ret = -ESHUTDOWN;
 		goto out;
 	}
 
@@ -115,7 +130,9 @@ retry:
 
 	do {
 		skb = mt76_mcu_get_response(dev, expires);
-		if (!skb && !test_bit(MT76_MCU_RESET, &dev->phy.state) &&
+		lost = !skb;
+		if (!skb && read &&
+		    !test_bit(MT76_MCU_RESET, &dev->phy.state) &&
 		    orig_skb && retry++ < dev->mcu_ops->max_retry) {
 			dev_err(dev->dev, "Retry message %08x (seq %d)\n",
 				cmd, seq);
@@ -132,6 +149,10 @@ retry:
 
 
 out:
+	if (!read && (lost || ret == -ESHUTDOWN) &&
+	    dev->mcu_ops->mcu_cmd_lost)
+		dev->mcu_ops->mcu_cmd_lost(dev, cmd);
+
 	dev_kfree_skb(orig_skb);
 	mutex_unlock(&dev->mcu.mutex);
 

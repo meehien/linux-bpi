@@ -134,8 +134,7 @@ void mt76_connac_pm_dequeue_skbs(struct mt76_phy *phy,
 			continue;
 
 		if (wcid && wcid->sta)
-			sta = container_of((void *)wcid, struct ieee80211_sta,
-					   drv_priv);
+			sta = wcid_to_sta(wcid);
 
 		mt76_tx(phy, sta, wcid, pm->tx_q[i].skb);
 		pm->tx_q[i].skb = NULL;
@@ -408,7 +407,7 @@ mt76_connac2_mac_write_txwi_8023(__le32 *txwi, struct sk_buff *skb,
 
 static void
 mt76_connac2_mac_write_txwi_80211(struct mt76_dev *dev, __le32 *txwi,
-				  struct sk_buff *skb,
+				  struct sk_buff *skb, struct mt76_wcid *wcid,
 				  struct ieee80211_key_conf *key)
 {
 	struct ieee80211_hdr *hdr = (struct ieee80211_hdr *)skb->data;
@@ -450,15 +449,28 @@ mt76_connac2_mac_write_txwi_80211(struct mt76_dev *dev, __le32 *txwi,
 	      FIELD_PREP(MT_TXD2_SUB_TYPE, fc_stype) |
 	      FIELD_PREP(MT_TXD2_MULTICAST, multicast);
 
-	if (key && multicast && ieee80211_is_robust_mgmt_frame(skb) &&
-	    key->cipher == WLAN_CIPHER_SUITE_AES_CMAC) {
+	if (key && multicast && !wcid->sta &&
+	    ieee80211_is_robust_mgmt_frame(skb) &&
+	    !ieee80211_is_group_privacy_action(skb)) {
 		val |= MT_TXD2_BIP;
 		txwi[3] &= ~cpu_to_le32(MT_TXD3_PROTECT_FRAME);
 	}
 
 	if (!ieee80211_is_data(fc) || multicast ||
-	    info->flags & IEEE80211_TX_CTL_USE_MINRATE)
+	    info->flags & IEEE80211_TX_CTL_USE_MINRATE ||
+	    (info->flags & IEEE80211_TX_CTL_INJECTED &&
+	     info->control.rates[0].idx >= 0 &&
+	     info->control.rates[0].count))
 		val |= MT_TXD2_FIX_RATE;
+
+	/* An injected frame that asks for no ack is sent the way group
+	 * addressed frames are: once, without RTS protection. A unicast
+	 * one is otherwise protected with RTS to the empty peer address of
+	 * the interface's station entry, which nobody answers.
+	 */
+	if ((info->flags & IEEE80211_TX_CTL_INJECTED) &&
+	    (info->flags & IEEE80211_TX_CTL_NO_ACK))
+		val |= MT_TXD2_MULTICAST;
 
 	if (ieee80211_has_morefrags(fc) && ieee80211_is_first_frag(sc))
 		val |= FIELD_PREP(MT_TXD2_FRAG, MT_TX_FRAG_FIRST);
@@ -589,7 +601,7 @@ void mt76_connac2_mac_write_txwi(struct mt76_dev *dev, __le32 *txwi,
 	if (is_8023)
 		mt76_connac2_mac_write_txwi_8023(txwi, skb, wcid);
 	else
-		mt76_connac2_mac_write_txwi_80211(dev, txwi, skb, key);
+		mt76_connac2_mac_write_txwi_80211(dev, txwi, skb, wcid, key);
 
 	if (txwi[2] & cpu_to_le32(MT_TXD2_FIX_RATE)) {
 		/* Fixed rata is available just for 802.11 txd */
@@ -600,6 +612,84 @@ void mt76_connac2_mac_write_txwi(struct mt76_dev *dev, __le32 *txwi,
 							vif ? &vif->bss_conf : NULL,
 							beacon, multicast);
 		u32 val = MT_TXD6_FIXED_BW;
+		u8 spe_idx = mt76_connac_spe_idx(mphy->antenna_mask);
+
+		/* Honour an injected HT/VHT rate and bandwidth from radiotap:
+		 * connac otherwise transmits at the basic rate picked by
+		 * mt76_connac2_mac_tx_rate_val(), so monitor injection cannot
+		 * select the modulation or channel width.
+		 */
+		if (info->control.rates[0].idx >= 0 &&
+		    (info->control.rates[0].flags &
+		     (IEEE80211_TX_RC_MCS | IEEE80211_TX_RC_VHT_MCS))) {
+			struct ieee80211_tx_rate *tr = &info->control.rates[0];
+			u8 mode, mcs, nss = 0, bw = 0;
+
+			if (tr->flags & IEEE80211_TX_RC_VHT_MCS) {
+				mode = MT_PHY_TYPE_VHT;
+				mcs = ieee80211_rate_get_vht_mcs(tr);
+				nss = ieee80211_rate_get_vht_nss(tr) - 1;
+			} else {
+				mode = MT_PHY_TYPE_HT;
+				/* the HT rate index encodes NSS in its upper
+				 * bits, so pass it whole, as mt7615 does
+				 */
+				mcs = tr->idx;
+				nss = tr->idx >> 3;
+			}
+
+			if (tr->flags & IEEE80211_TX_RC_80_MHZ_WIDTH)
+				bw = 2;
+			else if (tr->flags & IEEE80211_TX_RC_40_MHZ_WIDTH)
+				bw = 1;
+			else if (tr->flags & IEEE80211_TX_RC_160_MHZ_WIDTH)
+				bw = 3;
+
+			rate = FIELD_PREP(MT_TX_RATE_MODE, mode) |
+			       FIELD_PREP(MT_TX_RATE_IDX, mcs) |
+			       FIELD_PREP(MT_TX_RATE_NSS, nss);
+			val = MT_TXD6_FIXED_BW | FIELD_PREP(MT_TXD6_BW, bw);
+		} else if ((info->flags & IEEE80211_TX_CTL_INJECTED) &&
+			   info->control.rates[0].idx >= 0 &&
+			   info->control.rates[0].count) {
+			/* An injected legacy rate indexes the bitrate table
+			 * of the band the frame goes out on; without one,
+			 * mac80211 has put its lowest rate here. The injected
+			 * rate flag cannot be used: it shares space with the
+			 * tx status area, which is cleared before this point.
+			 */
+			struct ieee80211_supported_band *sband;
+			int idx = info->control.rates[0].idx;
+
+			sband = mphy->hw->wiphy->bands[info->band];
+			if (sband && idx < sband->n_bitrates) {
+				u16 hw_value = sband->bitrates[idx].hw_value;
+
+				rate = FIELD_PREP(MT_TX_RATE_MODE, hw_value >> 8) |
+				       FIELD_PREP(MT_TX_RATE_IDX,
+						  hw_value & GENMASK(7, 0));
+			}
+		}
+
+		/* short GI, LDPC and STBC requested through radiotap */
+		if ((info->flags & IEEE80211_TX_CTL_INJECTED) &&
+		    FIELD_GET(MT_TX_RATE_MODE, rate) >= MT_PHY_TYPE_HT) {
+			if (info->control.rates[0].flags &
+			    IEEE80211_TX_RC_SHORT_GI)
+				val |= FIELD_PREP(MT_TXD6_SGI, 1);
+
+			if (info->flags & IEEE80211_TX_CTL_LDPC)
+				val |= MT_TXD6_LDPC;
+
+			/* STBC spreads one stream over two chains, and the
+			 * rate counts the streams on air, as tx status does
+			 */
+			if ((info->flags & IEEE80211_TX_CTL_STBC) &&
+			    !FIELD_GET(MT_TX_RATE_NSS, rate) &&
+			    hweight8(mphy->antenna_mask) > 1)
+				rate |= MT_TX_RATE_STBC |
+					FIELD_PREP(MT_TX_RATE_NSS, 1);
+		}
 
 		/* hardware won't add HTC for mgmt/ctrl frame */
 		txwi[2] |= cpu_to_le32(MT_TXD2_HTC_VLD);
@@ -608,18 +698,37 @@ void mt76_connac2_mac_write_txwi(struct mt76_dev *dev, __le32 *txwi,
 		txwi[6] |= cpu_to_le32(val);
 		txwi[3] |= cpu_to_le32(MT_TXD3_BA_DISABLE);
 
-		if (!is_connac2(dev)) {
-			u8 spe_idx = mt76_connac_spe_idx(mphy->antenna_mask);
-
-			if (!spe_idx)
-				spe_idx = 24 + phy_idx;
-			txwi[7] |= cpu_to_le32(FIELD_PREP(MT_TXD7_SPE_IDX, spe_idx));
-		}
+		/* Fixed-rate frames (all mgmt, so auth/assoc req too) otherwise
+		 * carry spe_idx 0 and TX 1SS 1T on WF0. Fill spe_idx like the
+		 * other connac generations do, but do NOT touch
+		 * MT_TXD6_SPE_ID_IDX: on connac2 setting it points HW at the
+		 * WTBL and the index below is ignored.
+		 *
+		 * spe_idx 0 is also a valid single-path index (WF0), so only
+		 * take the duplicate fallback when a second path exists.
+		 */
+		if (!spe_idx && hweight8(mphy->antenna_mask) > 1)
+			spe_idx = 24 + phy_idx;
+		txwi[7] |= cpu_to_le32(FIELD_PREP(MT_TXD7_SPE_IDX, spe_idx));
 
 		txwi[7] &= ~cpu_to_le32(MT_TXD7_HW_AMSDU);
 	}
 }
 EXPORT_SYMBOL_GPL(mt76_connac2_mac_write_txwi);
+
+static void mt76_connac2_tx_ba_start(struct ieee80211_sta *sta, u8 tid)
+{
+	struct mt76_wcid *wcid = (struct mt76_wcid *)sta->drv_priv;
+
+	if (!(sta->deflink.ht_cap.ht_supported || sta->deflink.he_cap.has_he))
+		return;
+
+	if (test_and_set_bit(tid, &wcid->ampdu_state))
+		return;
+
+	if (ieee80211_start_tx_ba_session(sta, tid, 0))
+		clear_bit(tid, &wcid->ampdu_state);
+}
 
 bool mt76_connac2_mac_fill_txs(struct mt76_dev *dev, struct mt76_wcid *wcid,
 			       __le32 *txs_data)
@@ -634,7 +743,7 @@ bool mt76_connac2_mac_fill_txs(struct mt76_dev *dev, struct mt76_wcid *wcid,
 	txs = le32_to_cpu(txs_data[0]);
 
 	/* PPDU based reporting */
-	if (mtk_wed_device_active(&dev->mmio.wed) &&
+	if (mt76_is_mmio(dev) && mtk_wed_device_active(&dev->mmio.wed) &&
 	    FIELD_GET(MT_TXS0_TXS_FORMAT, txs) > 1) {
 		stats->tx_bytes +=
 			le32_get_bits(txs_data[5], MT_TXS5_MPDU_TX_BYTE) -
@@ -653,6 +762,7 @@ bool mt76_connac2_mac_fill_txs(struct mt76_dev *dev, struct mt76_wcid *wcid,
 			tid = FIELD_GET(MT_TXS0_TID, txs);
 
 			ieee80211_refresh_tx_agg_session_timer(sta, tid);
+			mt76_connac2_tx_ba_start(sta, tid);
 		}
 	}
 
@@ -832,9 +942,7 @@ mt76_connac2_mac_decode_he_mu_radiotap(struct mt76_dev *dev, struct sk_buff *skb
 {
 	struct mt76_rx_status *status = (struct mt76_rx_status *)skb->cb;
 	static struct ieee80211_radiotap_he_mu mu_known = {
-		.flags1 = HE_BITS(MU_FLAGS1_SIG_B_MCS_KNOWN) |
-			  HE_BITS(MU_FLAGS1_SIG_B_DCM_KNOWN) |
-			  HE_BITS(MU_FLAGS1_CH1_RU_KNOWN) |
+		.flags1 = HE_BITS(MU_FLAGS1_CH1_RU_KNOWN) |
 			  HE_BITS(MU_FLAGS1_SIG_B_SYMS_USERS_KNOWN),
 		.flags2 = HE_BITS(MU_FLAGS2_BW_FROM_SIG_A_BW_KNOWN),
 	};
@@ -851,10 +959,6 @@ mt76_connac2_mac_decode_he_mu_radiotap(struct mt76_dev *dev, struct sk_buff *skb
 	memcpy(he_mu, &mu_known, sizeof(mu_known));
 
 #define MU_PREP(f, v)	le16_encode_bits(v, IEEE80211_RADIOTAP_HE_MU_##f)
-
-	he_mu->flags1 |= MU_PREP(FLAGS1_SIG_B_MCS, status->rate_idx);
-	if (status->he_dcm)
-		he_mu->flags1 |= MU_PREP(FLAGS1_SIG_B_DCM, status->he_dcm);
 
 	he_mu->flags2 |= MU_PREP(FLAGS2_BW_FROM_SIG_A_BW, status->bw) |
 			 MU_PREP(FLAGS2_SIG_B_SYMS_USERS,
@@ -971,6 +1075,9 @@ int mt76_connac2_reverse_frag0_hdr_trans(struct ieee80211_vif *vif,
 	struct ieee80211_hdr hdr;
 	u16 frame_control;
 
+	if (skb_headlen(skb) < hdr_offset + sizeof(*eth_hdr))
+		return -EINVAL;
+
 	if (le32_get_bits(rxd[3], MT_RXD3_NORMAL_ADDR_TYPE) !=
 	    MT_RXD3_NORMAL_U2M)
 		return -EINVAL;
@@ -1035,6 +1142,59 @@ int mt76_connac2_reverse_frag0_hdr_trans(struct ieee80211_vif *vif,
 	return 0;
 }
 EXPORT_SYMBOL_GPL(mt76_connac2_reverse_frag0_hdr_trans);
+
+static u8 mt76_connac_chan_to_chfreq(struct ieee80211_channel *chan)
+{
+	int ch = ieee80211_frequency_to_channel(chan->center_freq);
+
+	if (chan->band == NL80211_BAND_6GHZ)
+		return ((ch - 1) >> 2) + 181;
+
+	return ch;
+}
+
+static bool
+mt76_connac_phy_has_freq(struct mt76_phy *mphy, u8 band, u16 freq)
+{
+	struct ieee80211_supported_band *sband;
+	int i;
+
+	switch (band) {
+	case NL80211_BAND_2GHZ:
+		sband = &mphy->sband_2g.sband;
+		break;
+	case NL80211_BAND_5GHZ:
+		sband = &mphy->sband_5g.sband;
+		break;
+	case NL80211_BAND_6GHZ:
+		sband = &mphy->sband_6g.sband;
+		break;
+	default:
+		return false;
+	}
+
+	for (i = 0; i < sband->n_channels; i++)
+		if (sband->channels[i].center_freq == freq)
+			return true;
+
+	return false;
+}
+
+void mt76_connac_get_rx_freq_info(struct mt76_phy *mphy,
+				  struct mt76_rx_status *status, u8 chfreq)
+{
+	struct ieee80211_channel *chan = mphy->chandef.chan;
+
+	if (chfreq && chfreq != mt76_connac_chan_to_chfreq(chan)) {
+		mt76_connac_get_status_freq_info(status, chfreq);
+		if (mt76_connac_phy_has_freq(mphy, status->band, status->freq))
+			return;
+	}
+
+	status->freq = chan->center_freq;
+	status->band = chan->band;
+}
+EXPORT_SYMBOL_GPL(mt76_connac_get_rx_freq_info);
 
 int mt76_connac2_mac_fill_rx_rate(struct mt76_dev *dev,
 				  struct mt76_rx_status *status,
@@ -1147,12 +1307,10 @@ EXPORT_SYMBOL_GPL(mt76_connac2_mac_fill_rx_rate);
 
 void mt76_connac2_tx_check_aggr(struct ieee80211_sta *sta, __le32 *txwi)
 {
-	struct mt76_wcid *wcid;
 	u16 fc, tid;
 	u32 val;
 
-	if (!sta ||
-	    !(sta->deflink.ht_cap.ht_supported || sta->deflink.he_cap.has_he))
+	if (!sta)
 		return;
 
 	tid = le32_get_bits(txwi[1], MT_TXD1_TID);
@@ -1163,11 +1321,7 @@ void mt76_connac2_tx_check_aggr(struct ieee80211_sta *sta, __le32 *txwi)
 	if (unlikely(fc != (IEEE80211_FTYPE_DATA | IEEE80211_STYPE_QOS_DATA)))
 		return;
 
-	wcid = (struct mt76_wcid *)sta->drv_priv;
-	if (!test_and_set_bit(tid, &wcid->ampdu_state)) {
-		if (ieee80211_start_tx_ba_session(sta, tid, 0))
-			clear_bit(tid, &wcid->ampdu_state);
-	}
+	mt76_connac2_tx_ba_start(sta, tid);
 }
 EXPORT_SYMBOL_GPL(mt76_connac2_tx_check_aggr);
 

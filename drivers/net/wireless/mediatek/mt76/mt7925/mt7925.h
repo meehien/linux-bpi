@@ -7,6 +7,11 @@
 #include "../mt792x.h"
 #include "regs.h"
 
+#define MT7925_FILTER_FCSFAIL		BIT(2)
+#define MT7925_FILTER_CONTROL		BIT(5)
+#define MT7925_FILTER_OTHER_BSS	BIT(6)
+#define MT7925_FILTER_ENABLE		BIT(31)
+
 #define MT7925_BEACON_RATES_TBL		25
 
 #define MT7925_TX_RING_SIZE		2048
@@ -25,6 +30,9 @@
 #define MT7925_SKU_RATE_NUM		161
 #define MT7925_SKU_MAX_DELTA_IDX	MT7925_SKU_RATE_NUM
 #define MT7925_SKU_TABLE_SIZE		(MT7925_SKU_RATE_NUM + 1)
+
+/* NAN unicast mgmt TXD MAX_TX_TIME, units of 64 TU: 46 is about 3 s */
+#define NAN_MGMT_MAX_TX_TIME		46
 
 #define MCU_UNI_EVENT_ROC  0x27
 
@@ -58,12 +66,29 @@ enum {
 enum mt7925_roc_req {
 	MT7925_ROC_REQ_JOIN,
 	MT7925_ROC_REQ_ROC,
-	MT7925_ROC_REQ_SUB_LINK,
+	MT7925_ROC_REQ_OFFCHNL_TX = 2,
+	MT7925_ROC_REQ_GO_START_BSS = 3,
+	MT7925_ROC_REQ_DFS_CAC = 4,
 	MT7925_ROC_REQ_MLSR_AG = 10,
 	MT7925_ROC_REQ_MLSR_AA,
+	MT7925_ROC_REQ_HYBRID = 12,	/* CH_REQ_TYPE_HYBRID_MLO_MLSR_JOIN, 3-link */
+	MT7925_ROC_REQ_EMLSR = 13,	/* CH_REQ_TYPE_MLO_EMLSR_JOIN, needs FW support */
 	MT7925_ROC_REQ_NUM
 };
 
+#define MT7925_SAP_CHNL_HOLD_TIME_MS		200
+#define MT7925_P2P_CHNL_HOLD_TIME_MS		3000
+#define MT7925_P2P_GC_JOIN_CH_REQ_INTERVAL_MS	4000
+
+/* MLO links of a station: 2 for MLSR/EMLSR, 3 for hybrid */
+#define MT7925_MLO_MAX_LINKS		2
+#define MT7925_MLO_MAX_HYBRID_LINKS	3
+
+/* roc_acquire_tlv extra_info bits */
+enum {
+	MT7925_ROC_EXTRA_INFO_MULTI_LINK,	/* BIT(0): MLO channel request */
+	MT7925_ROC_EXTRA_INFO_EMLSR,		/* BIT(1): unused by FW, kept for parity */
+};
 enum {
 	UNI_EVENT_ROC_GRANT = 0,
 	UNI_EVENT_ROC_GRANT_SUB_LINK = 4,
@@ -102,6 +127,29 @@ struct mt7925_uni_beacon_loss_event {
 		u8 pad[3];
 	} __packed hdr;
 	struct mt7925_beacon_loss_tlv beacon_loss;
+} __packed;
+
+/* STA_REC event: MLO link state */
+#define MT7925_STAREC_TAG_MLO_LINK_STATE	0x27
+
+/* link_state values */
+#define MT7925_MLO_LINK_STATE_ACTIVE		0
+#define MT7925_MLO_LINK_STATE_INACTIVE		1
+
+struct mt7925_starec_mlo_link_state_tlv {
+	__le16 tag;
+	__le16 len;
+	u8 link_state;
+	u8 reason;
+	u8 pad[2];
+} __packed;
+
+struct mt7925_uni_starec_event {
+	struct {
+		__le16 wlan_idx;
+		u8 pad[2];
+	} __packed hdr;
+	u8 tlv[];
 } __packed;
 
 struct mt7925_uni_rssi_monitor_event {
@@ -165,7 +213,7 @@ enum {
 };
 
 struct mt7925_clc_rule_v2 {
-	u32 flag;
+	__le32 flag;
 	u8 alpha2[2];
 	u8 rsv[10];
 } __packed;
@@ -181,8 +229,8 @@ struct mt7925_clc_rule {
 struct mt7925_clc_segment {
 	u8 idx;
 	u8 rsv1[3];
-	u32 offset;
-	u32 len;
+	__le32 offset;
+	__le32 len;
 	u8 rsv2[4];
 } __packed;
 
@@ -272,6 +320,25 @@ static inline u8 mt7927_band_idx(enum nl80211_band band)
 	}
 }
 
+/* Three or more links run as hybrid MLO, one link per band */
+static inline bool
+mt7925_mlo_is_3_links_hybrid(struct mt792x_phy *phy, u16 links)
+{
+	return (phy->chip_cap & BIT_ULL(MT792x_CHIP_CAP_MLO_HYBRID_EN)) &&
+	       hweight16(links) >= 3;
+}
+
+/* EMLSR runs on two links with an EMLSR capable AP */
+static inline bool
+mt7925_mlo_is_emlsr(struct mt792x_phy *phy, struct ieee80211_vif *vif)
+{
+	struct mt792x_vif *mvif = (struct mt792x_vif *)vif->drv_priv;
+
+	return (phy->chip_cap & BIT_ULL(MT792x_CHIP_CAP_MLO_EML_EN)) &&
+	       (vif->cfg.eml_cap & IEEE80211_EML_CAP_EMLSR_SUPP) &&
+	       hweight16(mvif->valid_links) < 3;
+}
+
 extern const struct ieee80211_ops mt7925_ops;
 
 int __mt7925_start(struct mt792x_phy *phy);
@@ -294,7 +361,6 @@ int mt7925_mcu_get_rx_rate(struct mt792x_phy *phy, struct ieee80211_vif *vif,
 			   struct ieee80211_sta *sta, struct rate_info *rate);
 int mt7925_mcu_fw_log_2_host(struct mt792x_dev *dev, u8 ctrl);
 void mt7925_mcu_rx_event(struct mt792x_dev *dev, struct sk_buff *skb);
-int mt7925_mcu_chip_config(struct mt792x_dev *dev, const char *cmd);
 int mt7925_mcu_set_rxfilter(struct mt792x_dev *dev, u32 fif,
 			    u8 bit_op, u32 bit_map);
 
@@ -302,11 +368,13 @@ int mt7925_mac_init(struct mt792x_dev *dev);
 int mt7925_mac_sta_add(struct mt76_dev *mdev, struct ieee80211_vif *vif,
 		       struct ieee80211_sta *sta);
 bool mt7925_mac_wtbl_update(struct mt792x_dev *dev, int idx, u32 mask);
+void mt7928_mac_clear_tx_airtime_work(struct work_struct *work);
 int mt7925_mac_sta_event(struct mt76_dev *mdev, struct ieee80211_vif *vif,
 			 struct ieee80211_sta *sta, enum mt76_sta_event ev);
 void mt7925_mac_sta_remove(struct mt76_dev *mdev, struct ieee80211_vif *vif,
 			   struct ieee80211_sta *sta);
 void mt7925_mac_reset_work(struct work_struct *work);
+void mt7925_mac_reset_vif_work(struct wiphy *wiphy, struct wiphy_work *work);
 int mt7925e_tx_prepare_skb(struct mt76_dev *mdev, void *txwi_ptr,
 			   enum mt76_txq_id qid, struct mt76_wcid *wcid,
 			   struct ieee80211_sta *sta,
@@ -353,20 +421,29 @@ int mt7925_mcu_parse_response(struct mt76_dev *mdev, int cmd,
 
 int mt7925e_mac_reset(struct mt792x_dev *dev);
 int mt7925e_mcu_init(struct mt792x_dev *dev);
+void mt7925e_axidma_cal_cache_init(struct mt792x_dev *dev);
 void mt7925_mac_add_txs(struct mt792x_dev *dev, void *data);
 void mt7928_mac_add_txs_msg(struct mt792x_dev *dev, void *evt);
 void mt7925_set_runtime_pm(struct mt792x_dev *dev);
+void mt7925_monitor_rearm(struct mt792x_dev *dev);
+void mt7925_sched_scan_dev_release(struct mt792x_dev *dev,
+				   struct ieee80211_vif *vif);
+void mt7927_monitor_band_set(struct mt792x_dev *dev, struct mt792x_vif *mvif,
+			     u8 band_idx);
 void mt7925_mcu_set_suspend_iter(void *priv, u8 *mac,
 				 struct ieee80211_vif *vif);
 void mt7925_connac_mcu_set_suspend_iter(void *priv, u8 *mac,
 					struct ieee80211_vif *vif);
 void mt7925_set_ipv6_ns_work(struct work_struct *work);
+void mt7925_nan_deferred_work(struct work_struct *work);
 
+int mt7925_mcu_set_band_sniffer(struct mt792x_dev *dev, u8 band_idx,
+				bool enable);
 int mt7925_mcu_set_sniffer(struct mt792x_dev *dev, struct ieee80211_vif *vif,
 			   bool enable);
 int mt7925_mcu_config_sniffer(struct mt792x_vif *vif,
 			      struct ieee80211_chanctx_conf *ctx);
-int mt7925_mcu_get_temperature(struct mt792x_phy *phy);
+int mt7925_mcu_get_temperature(struct mt792x_phy *phy, int *temp);
 
 int mt7925_usb_sdio_tx_prepare_skb(struct mt76_dev *mdev, void *txwi_ptr,
 				   enum mt76_txq_id qid, struct mt76_wcid *wcid,
@@ -391,8 +468,7 @@ int mt7925_mcu_set_mlo_roc(struct mt792x_phy *phy, struct mt792x_bss_conf *mconf
 int mt7925_mcu_set_roc(struct mt792x_phy *phy, struct mt792x_bss_conf *mconf,
 		       struct ieee80211_channel *chan, int duration,
 		       enum mt7925_roc_req type, u8 token_id);
-int mt7925_mcu_abort_roc(struct mt792x_phy *phy, struct mt792x_bss_conf *mconf,
-			 u8 token_id);
+int mt7925_mcu_abort_roc(struct mt792x_phy *phy, u8 bss_idx, u8 token_id);
 void mt7925_roc_abort_sync(struct mt792x_dev *dev);
 int mt7925_mcu_fill_message(struct mt76_dev *mdev, struct sk_buff *skb,
 			    int cmd, int *wait_seq);
@@ -406,6 +482,9 @@ int mt7925_mcu_wtbl_update_hdr_trans(struct mt792x_dev *dev,
 				     struct ieee80211_vif *vif,
 				     struct mt792x_bss_conf *mconf,
 				     struct mt792x_link_sta *mlink);
+int mt7925_mcu_sta_clear_tx_airtime(struct mt792x_dev *dev,
+				    struct mt792x_bss_conf *mconf,
+				    struct mt792x_link_sta *mlink);
 int mt7925_mcu_wf_rf_pin_ctrl(struct mt792x_phy *phy);
 
 int mt7925_testmode_cmd(struct ieee80211_hw *hw, struct ieee80211_vif *vif,

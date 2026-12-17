@@ -13,8 +13,13 @@
 #include <linux/leds.h>
 #include <linux/usb.h>
 #include <linux/average.h>
+#if (IS_BUILTIN(CONFIG_NET_AIROHA_NPU) || IS_MODULE(CONFIG_NET_AIROHA_NPU))
 #include <linux/soc/airoha/airoha_offload.h>
+#else
+#include "airoha_offload.h"
+#endif
 #include <linux/soc/mediatek/mtk_wed.h>
+#include <net/netlink.h>
 #include <net/mac80211.h>
 #include <net/page_pool/helpers.h>
 #include "util.h"
@@ -25,9 +30,13 @@
 #define MT_SKB_HEAD_LEN		256
 
 #define MT_MAX_NON_AQL_PKT	16
+#define MT_PS_TX_LIMIT		8
 #define MT_TXQ_FREE_THR		32
 
 #define MT76_TOKEN_FREE_THR	64
+
+#define MT76_WED_WDS_MIN	256
+#define MT76_WED_WDS_MAX	272
 
 #define MT_QFLAG_WED_RING	GENMASK(1, 0)
 #define MT_QFLAG_WED_TYPE	GENMASK(4, 2)
@@ -249,6 +258,7 @@ struct mt76_queue {
 	int ndesc;
 	int queued;
 	int buf_size;
+	int pending;
 	bool stopped;
 	bool blocked;
 
@@ -267,6 +277,17 @@ struct mt76_queue {
 	struct page_pool *page_pool;
 };
 
+/* cmd flag of a command that changes no firmware state; the core strips it
+ * before it calls an mcu_ops function
+ */
+#define MT76_MCU_CMD_READ	BIT(30)
+
+/* mt7603 uses negative command ids, do not mask them */
+static inline int mt76_mcu_cmd_strip(int cmd)
+{
+	return cmd < 0 ? cmd : cmd & ~MT76_MCU_CMD_READ;
+}
+
 struct mt76_mcu_ops {
 	unsigned int max_retry;
 	u32 headroom;
@@ -280,6 +301,7 @@ struct mt76_mcu_ops {
 				int cmd, int *seq);
 	int (*mcu_parse_response)(struct mt76_dev *dev, int cmd,
 				  struct sk_buff *skb, int seq);
+	void (*mcu_cmd_lost)(struct mt76_dev *dev, int cmd);
 	u32 (*mcu_rr)(struct mt76_dev *dev, u32 offset);
 	void (*mcu_wr)(struct mt76_dev *dev, u32 offset, u32 val);
 	int (*mcu_wr_rp)(struct mt76_dev *dev, u32 base,
@@ -337,6 +359,7 @@ enum mt76_phy_type {
 	MT_PHY_TYPE_EHT_TRIG,
 	MT_PHY_TYPE_EHT_MU,
 	__MT_PHY_TYPE_MAX,
+	MT_PHY_TYPE_UNKNOWN = 0xff,
 };
 
 struct mt76_sta_stats {
@@ -362,6 +385,7 @@ enum mt76_wcid_flags {
 	MT_WCID_FLAG_4ADDR,
 	MT_WCID_FLAG_HDR_TRANS,
 	MT_WCID_FLAG_TDLS_PEER,
+	MT_WCID_FLAG_TX_HOLD,
 };
 
 #define MT76_N_WCIDS 1088
@@ -377,11 +401,34 @@ DECLARE_EWMA(signal, 10, 8);
 #define MT_WCID_TX_INFO_TXPWR_ADJ	GENMASK(25, 18)
 #define MT_WCID_TX_INFO_SET		BIT(31)
 
+struct mt76_rx_group_pn {
+	u8 key_mask;
+	u8 pn[4][IEEE80211_NUM_TIDS][6];
+};
+
+#define MT76_RX_MGMT_PN_EARLY_MS	200
+
+/* a PN above the counter from a frame that the driver marks as misrouted,
+ * 0 in a free entry
+ */
+struct mt76_rx_pn_early {
+	u64 pn;
+	u64 stamp;
+};
+
+struct mt76_rx_mgmt_pn {
+	struct mt76_rx_pn_early early[2];
+	bool enabled;
+};
+
 struct mt76_wcid {
 	struct mt76_rx_tid __rcu *aggr[IEEE80211_NUM_TIDS];
 
 	atomic_t non_aql_packets;
+	atomic_t tx_inflight;
 	unsigned long flags;
+	/* jiffies of the power save enter, 0 while awake */
+	unsigned long ps_start;
 
 	struct ewma_signal rssi;
 	int inactive_count;
@@ -397,13 +444,17 @@ struct mt76_wcid {
 	u8 sta:1;
 	u8 sta_disabled:1;
 	u8 amsdu:1;
+	u8 nan_dw:1;
 	u8 phy_idx:2;
 	u8 link_id:4;
 	bool link_valid;
 
 	u8 rx_check_pn;
 	u8 rx_key_pn[IEEE80211_NUM_TIDS + 1][6];
+	struct mt76_rx_mgmt_pn rx_mgmt_pn;
+	struct mt76_rx_group_pn *rx_group_pn;
 	u16 cipher;
+	u16 tx_inflight_limit;
 
 	u32 tx_info;
 	bool sw_iv;
@@ -472,7 +523,7 @@ struct mt76_rx_tid {
 
 	u8 started:1, stopped:1, timer_pending:1;
 
-	struct sk_buff *reorder_buf[] __counted_by(size);
+	struct sk_buff *reorder_buf[];
 };
 
 #define MT_TX_CB_DMA_DONE		BIT(0)
@@ -540,6 +591,14 @@ struct mt76_hw_cap {
 #define MT_DRV_AMSDU_OFFLOAD		BIT(5)
 #define MT_DRV_IGNORE_TXS_FAILED	BIT(6)
 #define MT_DRV_HW_PS_BUFFERING		BIT(7)
+#define MT_DRV_KEEP_REPLAYED_STA	BIT(8)
+#define MT_DRV_TX_INFLIGHT_LIMIT	BIT(9)
+#define MT_DRV_RX_MGMT_PN_EARLY		BIT(10)
+
+/* tx_prepare_skb returns it for a frame that the driver does not send. The
+ * queue frees the frame as for an error, and the TX burst goes on.
+ */
+#define MT76_TX_DROPPED		(-ECANCELED)
 
 struct mt76_driver_ops {
 	u32 drv_flags;
@@ -668,6 +727,11 @@ struct mt76_usb {
 
 	struct mt76_worker status_worker;
 	struct mt76_worker rx_worker;
+	struct timer_list rx_retry;
+	unsigned long rx_retry_mask;	/* the queues the timer has to run */
+	unsigned long rx_retry_delay[__MT_RXQ_MAX];	/* in jiffies */
+	struct mutex rx_mutex;	/* RX stop and resume; protects rx_stopped */
+	bool rx_stopped;
 
 	struct work_struct stat_work;
 
@@ -700,6 +764,16 @@ struct mt76_sdio {
 	struct sdio_func *func;
 	void *intr_data;
 	u8 hw_ver;
+
+	/*
+	 * RX enhance mode (CONNAC1): the chip appends the next interrupt
+	 * status (intr_size bytes, after 4 bytes of zero padding) to every
+	 * RX data read, saving a separate status read while frames stream.
+	 */
+	bool rx_enhance;
+	bool intr_pending;
+	u16 intr_size;
+	void *intr_next;
 	wait_queue_head_t wait;
 
 	int pse_mcu_quota_max;
@@ -745,6 +819,7 @@ struct mt76_rx_status {
 
 	u8 phy_idx:2;
 	u8 aggr:1;
+	u8 no_flow_learn:1;
 	u8 qos_ctl;
 	u16 seqno;
 
@@ -764,10 +839,10 @@ struct mt76_rx_status {
 		} eht;
 	};
 
-	u8 amsdu:1, first_amsdu:1, last_amsdu:1;
+	u8 amsdu:1, first_amsdu:1, last_amsdu:1, skip_pn_check:1, group:1,
+	   key_id:2, misrouted:1;
 	u8 rate_idx;
 	u8 nss:5, band:3;
-	s8 signal;
 	u8 chains;
 	s8 chain_signal[IEEE80211_MAX_CHAINS];
 };
@@ -825,6 +900,34 @@ struct mt76_testmode_data {
 	} rx_stats;
 };
 
+enum mt76_cntdwn_type {
+	MT76_CNTDWN_NONE,
+	MT76_CNTDWN_CSA,
+	MT76_CNTDWN_BCC,
+};
+
+#define MT76_CNTDWN_FINISHED	0
+#define MT76_CNTDWN_PHASE_LOST	1
+#define MT76_CNTDWN_LATE_END	2
+#define MT76_CNTDWN_LATE_UPLOAD	3
+
+/* A beacon countdown that the firmware runs: the count of its start, the
+ * passes before the current phase, the boot time of the phase and the time
+ * from the last pre-TBTT pass before it, at which passes the firmware counts
+ * down, and the passes that the counter of mac80211 followed
+ */
+struct mt76_cntdwn {
+	u64 start;
+	u32 pass_us;
+	u32 bi_us;
+	u16 passed;
+	u8 type;
+	u8 count;
+	u8 synced;
+	bool wait;
+	unsigned long state;
+};
+
 struct mt76_vif_link {
 	u8 idx;
 	u8 link_idx;
@@ -836,18 +939,19 @@ struct mt76_vif_link {
 	u8 basic_rates_idx;
 	u8 mcast_rates_idx;
 	u8 beacon_rates_idx;
+	u8 bmc_wcid; /* 0: bmc shares the vif wcid */
 	bool offchannel;
 	unsigned long beacon_mon_last;
 	u16 beacon_mon_interval;
 	struct ieee80211_chanctx_conf *ctx;
 	struct mt76_wcid *wcid;
 	struct mt76_vif_data *mvif;
+	struct mt76_rx_group_pn rx_group_pn;
 	struct rcu_head rcu_head;
 };
 
 struct mt76_vif_data {
 	struct mt76_vif_link __rcu *link[IEEE80211_MLD_MAX_NUM_LINKS];
-	struct mt76_vif_link __rcu *offchannel_link;
 
 	struct mt76_phy *roc_phy;
 	u16 valid_links;
@@ -863,7 +967,6 @@ struct mt76_phy {
 	unsigned int num_sta;
 	u8 band_idx;
 
-	spinlock_t tx_lock;
 	struct list_head tx_list;
 	struct mt76_queue *q_tx[__MT_TXQ_MAX];
 
@@ -873,11 +976,24 @@ struct mt76_phy {
 	struct cfg80211_chan_def main_chandef;
 	bool offchannel;
 	bool radar_enabled;
-	bool no_active_monitor;
 
-	struct delayed_work roc_work;
+	struct wiphy_delayed_work roc_work;
 	struct ieee80211_vif *roc_vif;
-	struct mt76_vif_link *roc_link;
+	struct mt76_vif_link __rcu *roc_link;
+
+	struct {
+		struct ieee80211_vif *vif;
+		struct mt76_vif_link *mlink;
+	} kept_link;
+
+	struct wiphy_delayed_work scan_work;
+	struct {
+		struct ieee80211_channel *chan;
+		struct mt76_vif_link *mlink;
+		int chan_idx;
+		bool beacon_wait;
+		bool beacon_received;
+	} scan;
 
 	struct mt76_chanctx *chanctx;
 
@@ -906,9 +1022,11 @@ struct mt76_phy {
 	u8 mac_work_count;
 
 	struct {
+		spinlock_t lock;
 		struct sk_buff *head;
 		struct sk_buff **tail;
 		u16 seqno;
+		u16 wcid_idx;
 	} rx_amsdu[__MT_RXQ_MAX];
 
 	struct mt76_freq_range_power *frp;
@@ -968,6 +1086,8 @@ struct mt76_dev {
 
 	struct mt76_worker tx_worker;
 	struct napi_struct tx_napi;
+	/* protects the tx_list of every phy */
+	spinlock_t tx_lock;
 
 	spinlock_t token_lock;
 	struct idr token;
@@ -1015,17 +1135,12 @@ struct mt76_dev {
 
 	u32 rxfilter;
 
-	struct delayed_work scan_work;
 	spinlock_t scan_lock;
 	struct {
-		struct cfg80211_scan_request *req;
-		struct ieee80211_channel *chan;
+		struct ieee80211_scan_request *req;
 		struct ieee80211_vif *vif;
-		struct mt76_vif_link *mlink;
-		struct mt76_phy *phy;
-		int chan_idx;
-		bool beacon_wait;
-		bool beacon_received;
+		unsigned long phy_mask;
+		bool aborted;
 	} scan;
 
 #ifdef CONFIG_NL80211_TESTMODE
@@ -1075,8 +1190,8 @@ struct mt76_mib_stats {
 
 	u32 tx_ampdu_cnt;
 	u32 tx_stop_q_empty_cnt;
-	u32 tx_mpdu_attempts_cnt;
-	u32 tx_mpdu_success_cnt;
+	u64 tx_mpdu_attempts_cnt;
+	u64 tx_mpdu_success_cnt;
 	u32 tx_pkt_ebf_cnt;
 	u32 tx_pkt_ibf_cnt;
 
@@ -1105,8 +1220,8 @@ struct mt76_mib_stats {
 	u32 rx_vec_queue_overflow_drop_cnt;
 	u32 rx_ba_cnt;
 
-	u32 tx_amsdu[8];
-	u32 tx_amsdu_cnt;
+	u64 tx_amsdu[8];
+	u64 tx_amsdu_cnt;
 
 	/* mcu_muru_stats */
 	u32 dl_cck_cnt;
@@ -1252,6 +1367,9 @@ int mt76_wed_net_setup_tc(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 			  void *type_data);
 #ifdef CONFIG_NET_MEDIATEK_SOC_WED
 u32 mt76_wed_init_rx_buf(struct mtk_wed_device *wed, int size);
+int mt76_wed_flow_prio(struct mtk_wed_device *wed, u16 idx,
+		       const struct cfg80211_flow_info *info, int dscp,
+		       u8 *prio);
 int mt76_wed_offload_enable(struct mtk_wed_device *wed);
 int mt76_wed_dma_setup(struct mt76_dev *dev, struct mt76_queue *q, bool reset);
 #else
@@ -1398,6 +1516,11 @@ mt76_phy_hw(struct mt76_dev *dev, u8 phy_idx)
 	return mt76_dev_phy(dev, phy_idx)->hw;
 }
 
+static inline bool mt76_phy_scanning(struct mt76_phy *phy)
+{
+	return test_bit(phy->band_idx, &phy->dev->scan.phy_mask);
+}
+
 static inline u8 *
 mt76_get_txwi_ptr(struct mt76_dev *dev, struct mt76_txwi_cache *t)
 {
@@ -1424,6 +1547,22 @@ mtxq_to_txq(struct mt76_txq *mtxq)
 	void *ptr = mtxq;
 
 	return container_of(ptr, struct ieee80211_txq, drv_priv);
+}
+
+static inline void
+mt76_sta_txq_wcid_set(struct ieee80211_sta *sta, u16 idx)
+{
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(sta->txq); i++) {
+		struct mt76_txq *mtxq;
+
+		if (!sta->txq[i])
+			continue;
+
+		mtxq = (struct mt76_txq *)sta->txq[i]->drv_priv;
+		mtxq->wcid = idx;
+	}
 }
 
 /* peer-wide state uses the wcid of the primary link */
@@ -1464,6 +1603,9 @@ static inline void *mt76_skb_get_hdr(struct sk_buff *skb)
 	BUILD_BUG_ON(sizeof(struct ieee80211_radiotap_he_mu) % 4);
 
 	mstat = *((struct mt76_rx_status *)skb->cb);
+
+	if (mstat.flag & RX_FLAG_RADIOTAP_TLV_AT_END)
+		return skb_mac_header(skb);
 
 	if (mstat.flag & RX_FLAG_RADIOTAP_HE)
 		data += sizeof(struct ieee80211_radiotap_he);
@@ -1542,7 +1684,9 @@ void mt76_stop_tx_queues(struct mt76_phy *phy, struct ieee80211_sta *sta,
 void mt76_tx_check_agg_ssn(struct ieee80211_sta *sta, struct sk_buff *skb);
 void mt76_txq_schedule(struct mt76_phy *phy, enum mt76_txq_id qid);
 void mt76_txq_schedule_all(struct mt76_phy *phy);
+void mt76_txq_return_all(struct mt76_phy *phy);
 void mt76_txq_schedule_pending(struct mt76_phy *phy);
+void mt76_txq_purge_pending(struct mt76_phy *phy);
 void mt76_tx_worker_run(struct mt76_dev *dev);
 void mt76_tx_worker(struct mt76_worker *w);
 void mt76_release_buffered_frames(struct ieee80211_hw *hw,
@@ -1552,9 +1696,15 @@ void mt76_release_buffered_frames(struct ieee80211_hw *hw,
 				  bool more_data);
 void mt76_sta_ps_transition(struct mt76_dev *dev, struct mt76_wcid *wcid,
 			    bool ps);
+void mt76_wcid_tx_limit_set(struct mt76_dev *dev, struct mt76_wcid *wcid,
+			    u16 limit);
+void mt76_wcid_tx_hold_set(struct mt76_dev *dev, struct mt76_wcid *wcid,
+			   bool hold);
 bool mt76_has_tx_pending(struct mt76_phy *phy);
 int mt76_update_channel(struct mt76_phy *phy);
 void mt76_update_survey(struct mt76_phy *phy);
+void mt76_phy_chandef_set(struct mt76_phy *phy,
+			  struct cfg80211_chan_def *chandef);
 void mt76_update_survey_active_time(struct mt76_phy *phy, ktime_t time);
 int mt76_get_survey(struct ieee80211_hw *hw, int idx,
 		    struct survey_info *survey);
@@ -1564,6 +1714,57 @@ void mt76_set_stream_caps(struct mt76_phy *phy, bool vht);
 int mt76_rx_aggr_start(struct mt76_dev *dev, struct mt76_wcid *wcid, u8 tid,
 		       u16 ssn, u16 size);
 void mt76_rx_aggr_stop(struct mt76_dev *dev, struct mt76_wcid *wcid, u8 tid);
+
+static inline bool
+mt76_key_has_rx_pn(struct ieee80211_key_conf *key)
+{
+	switch (key->cipher) {
+	case WLAN_CIPHER_SUITE_CCMP:
+	case WLAN_CIPHER_SUITE_CCMP_256:
+	case WLAN_CIPHER_SUITE_GCMP:
+	case WLAN_CIPHER_SUITE_GCMP_256:
+		return true;
+	default:
+		return false;
+	}
+}
+
+static inline void
+mt76_wcid_key_link_setup(struct mt76_wcid *wcid,
+			 struct ieee80211_key_conf *key)
+{
+	/* the RX PN state of a group key is kept in the vif link */
+	if (key && !(key->flags & IEEE80211_KEY_FLAG_PAIRWISE))
+		return;
+
+	wcid->rx_check_pn = key && mt76_key_has_rx_pn(key);
+}
+
+static inline void
+mt76_wcid_rx_group_pn_set(struct mt76_wcid *wcid, struct ieee80211_vif *vif,
+			  struct mt76_rx_group_pn *group_pn)
+{
+	wcid->rx_group_pn = vif->type == NL80211_IFTYPE_STATION ? group_pn : NULL;
+}
+
+static inline struct mt76_wcid *
+mt76_rx_group_wcid(struct mt76_wcid *wcid)
+{
+	if (!wcid || wcid->sta || !wcid->rx_group_pn)
+		return NULL;
+
+	return wcid;
+}
+
+static inline void
+mt76_rx_group_pn_reset(struct mt76_rx_group_pn *group_pn)
+{
+	memset(group_pn->pn, 0, sizeof(group_pn->pn));
+
+	/* the firmware can renew the GTK in suspend under another key id */
+	if (group_pn->key_mask)
+		group_pn->key_mask |= GENMASK(3, 1);
+}
 
 void mt76_wcid_key_setup(struct mt76_dev *dev, struct mt76_wcid *wcid,
 			 struct ieee80211_key_conf *key);
@@ -1613,6 +1814,22 @@ int mt76_get_sar_power(struct mt76_phy *phy,
 void mt76_csa_check(struct mt76_dev *dev);
 void mt76_csa_finish(struct mt76_dev *dev);
 
+u8 mt76_cntdwn_type(struct ieee80211_bss_conf *link_conf);
+void mt76_cntdwn_clear(struct mt76_cntdwn *cd);
+bool mt76_cntdwn_begins(const struct mt76_cntdwn *cd, u8 type);
+void mt76_cntdwn_start(struct mt76_cntdwn *cd, u8 type, u8 count, u32 bi_us,
+		       u32 lead_us, u64 tsf, u64 now);
+void mt76_cntdwn_reset(struct mt76_cntdwn *cd);
+void mt76_cntdwn_rephase(struct mt76_cntdwn *cd, u32 lead_us, u64 tsf, u64 now);
+unsigned int mt76_cntdwn_passes(const struct mt76_cntdwn *cd, u64 now);
+int mt76_cntdwn_left(const struct mt76_cntdwn *cd, u64 now);
+u64 mt76_cntdwn_wait(const struct mt76_cntdwn *cd, u64 now);
+void mt76_cntdwn_defer(struct hrtimer *timer, struct mt76_cntdwn *cd, u64 at);
+void mt76_cntdwn_counter_sync(struct ieee80211_vif *vif, unsigned int link_id,
+			      struct mt76_cntdwn *cd, unsigned int passes);
+bool mt76_cntdwn_finish_take(struct mt76_cntdwn *cd);
+bool mt76_cntdwn_late_take(struct mt76_cntdwn *cd);
+
 int mt76_get_antenna(struct ieee80211_hw *hw, int radio_idx, u32 *tx_ant,
 		     u32 *rx_ant);
 int mt76_set_tim(struct ieee80211_hw *hw, struct ieee80211_sta *sta, bool set);
@@ -1623,7 +1840,7 @@ int mt76_get_rate(struct mt76_dev *dev,
 int mt76_hw_scan(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 		 struct ieee80211_scan_request *hw_req);
 void mt76_cancel_hw_scan(struct ieee80211_hw *hw, struct ieee80211_vif *vif);
-void mt76_scan_rx_beacon(struct mt76_dev *dev, struct ieee80211_channel *chan);
+void mt76_scan_rx_beacon(struct mt76_phy *phy, struct ieee80211_channel *chan);
 void mt76_rx_beacon(struct mt76_phy *phy, struct sk_buff *skb);
 void mt76_beacon_mon_check(struct mt76_phy *phy);
 void mt76_sw_scan(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
@@ -1662,7 +1879,7 @@ int mt76_testmode_dump(struct ieee80211_hw *hw, struct sk_buff *skb,
 int mt76_testmode_set_state(struct mt76_phy *phy, enum mt76_testmode_state state);
 int mt76_testmode_alloc_skb(struct mt76_phy *phy, u32 len);
 
-#if IS_ENABLED(CONFIG_MT76_NPU)
+#ifdef CONFIG_MT76_NPU
 void mt76_npu_check_ppe(struct mt76_dev *dev, struct sk_buff *skb,
 			u32 info);
 int mt76_npu_dma_add_buf(struct mt76_phy *phy, struct mt76_queue *q,
@@ -1787,6 +2004,7 @@ static inline void mt76_testmode_reset(struct mt76_phy *phy, bool disable)
 #endif
 }
 
+extern const struct nla_policy mt76_tm_policy[NUM_MT76_TM_ATTRS];
 
 /* internal */
 static inline struct ieee80211_hw *
@@ -1810,6 +2028,7 @@ void mt76_rx_complete(struct mt76_dev *dev, struct sk_buff_head *frames,
 void mt76_rx_poll_complete(struct mt76_dev *dev, enum mt76_rxq_id q,
 			   struct napi_struct *napi);
 void mt76_rx_aggr_reorder(struct sk_buff *skb, struct sk_buff_head *frames);
+void mt76_check_ccmp_pn(struct sk_buff *skb);
 void mt76_testmode_tx_pending(struct mt76_phy *phy);
 void mt76_queue_tx_complete(struct mt76_dev *dev, struct mt76_queue *q,
 			    struct mt76_queue_entry *e);
@@ -1829,15 +2048,20 @@ mt76_offchannel_chandef(struct mt76_phy *phy, struct ieee80211_channel *chan,
 }
 int mt76_set_channel(struct mt76_phy *phy, struct cfg80211_chan_def *chandef,
 		     bool offchannel);
-void mt76_scan_work(struct work_struct *work);
+void mt76_scan_work(struct wiphy *wiphy, struct wiphy_work *work);
 void mt76_abort_scan(struct mt76_dev *dev);
-void mt76_roc_complete_work(struct work_struct *work);
+void mt76_roc_complete_work(struct wiphy *wiphy, struct wiphy_work *work);
 void mt76_roc_complete(struct mt76_phy *phy);
 void mt76_abort_roc(struct mt76_phy *phy);
 struct mt76_vif_link *mt76_get_vif_phy_link(struct mt76_phy *phy,
 					    struct ieee80211_vif *vif);
 void mt76_put_vif_phy_link(struct mt76_phy *phy, struct ieee80211_vif *vif,
 			   struct mt76_vif_link *mlink);
+void mt76_release_vif_phy_link(struct mt76_phy *phy, struct ieee80211_vif *vif,
+			       struct mt76_vif_link *mlink);
+void mt76_put_kept_link(struct mt76_phy *phy);
+void mt76_put_kept_links(struct mt76_dev *dev);
+bool mt76_phy_csa_active(struct mt76_phy *phy);
 void mt76_offchannel_notify(struct mt76_phy *phy, bool offchannel);
 
 /* usb */
@@ -2059,6 +2283,8 @@ mt76_token_release(struct mt76_dev *dev, int token, bool *wake);
 int mt76_token_consume(struct mt76_dev *dev, struct mt76_txwi_cache **ptxwi);
 void __mt76_set_tx_blocked(struct mt76_dev *dev, bool blocked);
 struct mt76_txwi_cache *mt76_rx_token_release(struct mt76_dev *dev, int token);
+struct mt76_txwi_cache *
+mt76_rx_token_release_addr(struct mt76_dev *dev, int token, u32 addr);
 int mt76_rx_token_consume(struct mt76_dev *dev, void *ptr,
 			  struct mt76_txwi_cache *r, dma_addr_t phys);
 int mt76_create_page_pool(struct mt76_dev *dev, struct mt76_queue *q);
@@ -2066,8 +2292,7 @@ static inline void mt76_put_page_pool_buf(void *buf, bool allow_direct)
 {
 	struct page *page = virt_to_head_page(buf);
 
-	page_pool_put_full_page(pp_page_to_nmdesc(page)->pp, page,
-				allow_direct);
+	page_pool_put_full_page(page->pp, page, allow_direct);
 }
 
 static inline void *
@@ -2129,6 +2354,9 @@ mt76_vif_init(struct ieee80211_vif *vif, struct mt76_vif_data *mvif)
 
 void mt76_vif_cleanup(struct mt76_dev *dev, struct ieee80211_vif *vif);
 u16 mt76_select_links(struct ieee80211_vif *vif, int max_active_links);
+enum ieee80211_neg_ttlm_res
+mt76_can_neg_ttlm(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+		  struct ieee80211_neg_ttlm *neg_ttlm);
 
 static inline struct mt76_vif_link *
 mt76_vif_link(struct mt76_dev *dev, struct ieee80211_vif *vif, int link_id)
@@ -2158,15 +2386,45 @@ mt76_vif_conf_link(struct mt76_dev *dev, struct ieee80211_vif *vif,
 	return mt76_dereference(mvif->link[link_conf->link_id], dev);
 }
 
+static inline void
+mt76_vif_link_ctx_set(struct mt76_vif_link *mlink,
+		      struct ieee80211_chanctx_conf *conf)
+{
+	if (conf && mlink->beacon_mon_interval)
+		WRITE_ONCE(mlink->beacon_mon_last, jiffies);
+
+	/* pairs with smp_load_acquire() in mt76_vif_link_phy() */
+	smp_store_release(&mlink->ctx, conf);
+}
+
+static inline void
+mt76_vif_link_beacon_mon_start(struct mt76_vif_link *mlink, u16 beacon_int)
+{
+	u16 interval = msecs_to_jiffies(ieee80211_tu_to_usec(beacon_int) / 1000);
+
+	WRITE_ONCE(mlink->beacon_mon_last, jiffies);
+	/* pairs with smp_load_acquire() in mt76_beacon_mon_iter() */
+	smp_store_release(&mlink->beacon_mon_interval, interval);
+}
+
+static inline void
+mt76_vif_link_beacon_mon_stop(struct mt76_vif_link *mlink)
+{
+	WRITE_ONCE(mlink->beacon_mon_interval, 0);
+}
+
 static inline struct mt76_phy *
 mt76_vif_link_phy(struct mt76_vif_link *mlink)
 {
+	struct ieee80211_chanctx_conf *conf;
 	struct mt76_chanctx *ctx;
 
-	if (!mlink->ctx)
+	/* pairs with smp_store_release() in mt76_vif_link_ctx_set() */
+	conf = smp_load_acquire(&mlink->ctx);
+	if (!conf)
 		return NULL;
 
-	ctx = (struct mt76_chanctx *)mlink->ctx->drv_priv;
+	ctx = (struct mt76_chanctx *)conf->drv_priv;
 
 	return ctx->phy;
 }

@@ -28,6 +28,21 @@ bool mt7921_regd_clc_supported(struct mt792x_dev *dev)
 	return true;
 }
 
+static bool
+mt7921_regd_dt_has_channel(struct device_node *band_np,
+			   struct ieee80211_channel *ch)
+{
+	struct device_node *chan_np;
+
+	if (!band_np)
+		return false;
+
+	chan_np = mt76_find_channel_node(band_np, ch);
+	of_node_put(chan_np);
+
+	return !!chan_np;
+}
+
 static void
 mt7921_regd_channel_update(struct wiphy *wiphy, struct mt792x_dev *dev)
 {
@@ -43,14 +58,14 @@ mt7921_regd_channel_update(struct wiphy *wiphy, struct mt792x_dev *dev)
 
 	sband = wiphy->bands[NL80211_BAND_5GHZ];
 	if (!sband)
-		return;
+		goto out;
 
 	band_np = np ? of_get_child_by_name(np, "txpower-5g") : NULL;
 	for (i = 0; i < sband->n_channels; i++) {
 		ch = &sband->channels[i];
 		cfreq = ch->center_freq;
 
-		if (np && (!band_np || !mt76_find_channel_node(band_np, ch))) {
+		if (np && !mt7921_regd_dt_has_channel(band_np, ch)) {
 			ch->flags |= IEEE80211_CHAN_DISABLED;
 			continue;
 		}
@@ -59,17 +74,18 @@ mt7921_regd_channel_update(struct wiphy *wiphy, struct mt792x_dev *dev)
 		if (IS_UNII_INVALID(0, 5845, 5925))
 			ch->flags |= IEEE80211_CHAN_DISABLED;
 	}
+	of_node_put(band_np);
 
 	sband = wiphy->bands[NL80211_BAND_6GHZ];
 	if (!sband)
-		return;
+		goto out;
 
 	band_np = np ? of_get_child_by_name(np, "txpower-6g") : NULL;
 	for (i = 0; i < sband->n_channels; i++) {
 		ch = &sband->channels[i];
 		cfreq = ch->center_freq;
 
-		if (np && (!band_np || !mt76_find_channel_node(band_np, ch))) {
+		if (np && !mt7921_regd_dt_has_channel(band_np, ch)) {
 			ch->flags |= IEEE80211_CHAN_DISABLED;
 			continue;
 		}
@@ -81,6 +97,10 @@ mt7921_regd_channel_update(struct wiphy *wiphy, struct mt792x_dev *dev)
 		    IS_UNII_INVALID(4, 6875, 7125))
 			ch->flags |= IEEE80211_CHAN_DISABLED;
 	}
+	of_node_put(band_np);
+
+out:
+	of_node_put(np);
 }
 
 int __mt7921_mcu_regd_update(struct mt792x_dev *dev, u8 *alpha2,
@@ -137,6 +157,31 @@ void mt7921_regd_notifier(struct wiphy *wiphy,
 	struct mt792x_dev *dev = mt792x_hw_dev(hw);
 	struct mt76_connac_pm *pm = &dev->pm;
 	struct mt76_dev *mdev = &dev->mt76;
+
+	/* cfg80211 has applied the regdomain passed to
+	 * regulatory_set_wiphy_regd(), so the channel state is valid now.
+	 * Redo the firmware update, unless the regdomain is not the one
+	 * requested last (world fallback, or a newer request is pending).
+	 */
+	if (req->initiator == NL80211_REGDOM_SET_BY_DRIVER &&
+	    MT7921_REGD_SUPPORTED(&dev->phy)) {
+		if (memcmp(req->alpha2, mdev->alpha2, 2) ||
+		    dev->hw_full_reset ||
+		    !test_bit(MT76_STATE_MCU_RUNNING, &dev->mphy.state))
+			return;
+
+		/* only the PCIe resume path sends the update */
+		if (pm->suspended) {
+			if (mt76_is_mmio(mdev))
+				dev->regd_change = true;
+			return;
+		}
+
+		dev->regd_change = true;
+		mt7921_mcu_regd_update(dev, mdev->alpha2, ENVIRON_ANY);
+
+		return;
+	}
 
 	if (req->initiator == NL80211_REGDOM_SET_BY_USER &&
 	    !dev->regd_user)
@@ -289,7 +334,7 @@ int mt7921_regd_update(struct mt792x_phy *phy, char *alpha2)
 		goto err;
 	}
 
-	regd = kzalloc_flex(*regd, reg_rules, num_of_rules);
+	regd = kzalloc(struct_size(regd, reg_rules, num_of_rules), GFP_KERNEL);
 	if (!regd) {
 		ret = -ENOMEM;
 		goto err;
@@ -372,7 +417,7 @@ int mt7921_regd_change(struct mt792x_phy *phy, char *alpha2)
 
 	if (MT7921_REGD_SUPPORTED(phy))
 		return mt7921_regd_update(phy, alpha2);
-	else if (phy->chip_cap & MT792x_CHIP_CAP_11D_EN)
+	else if (phy->chip_cap & BIT_ULL(MT792x_CHIP_CAP_11D_EN))
 		return regulatory_hint(wiphy, alpha2);
 	else
 		return mt7921_mcu_set_clc(dev, alpha2, ENVIRON_INDOOR);
@@ -389,7 +434,7 @@ int mt7921_regd_init(struct mt792x_phy *phy)
 		wiphy->regulatory_flags |= REGULATORY_WIPHY_SELF_MANAGED |
 					   REGULATORY_DISABLE_BEACON_HINTS;
 		return mt7921_regd_update(phy, "00");
-	} else if (phy->chip_cap & MT792x_CHIP_CAP_11D_EN)
+	} else if (phy->chip_cap & BIT_ULL(MT792x_CHIP_CAP_11D_EN))
 		wiphy->regulatory_flags |= REGULATORY_COUNTRY_IE_IGNORE |
 					   REGULATORY_DISABLE_BEACON_HINTS;
 	else
