@@ -4814,15 +4814,20 @@ static int phylink_sfp_module_insert(void *upstream,
 			      PHY_INTERFACE_MODE_MAX))
 		return -EAGAIN;
 
-	phy_interface_copy(pl->sfp_module_interfaces, caps->interfaces);
 	phy_interface_copy(pl->sfp_interfaces, caps->interfaces);
 	linkmode_copy(pl->sfp_support, caps->link_modes);
 	pl->sfp_may_have_phy = caps->may_have_phy;
 	pl->sfp_port = caps->port;
 
-	/* If this module may have a PHY connecting later, defer until later */
+	/* If this module may have a PHY connecting later, defer until later.
+	 * Its interfaces are set when it starts: until then the link still
+	 * has the interface from before the module, which a major config must
+	 * not check against it.
+	 */
 	if (pl->sfp_may_have_phy)
 		return 0;
+
+	phy_interface_copy(pl->sfp_module_interfaces, caps->interfaces);
 
 	ret = phylink_sfp_config_optical(pl);
 	if (ret) {
