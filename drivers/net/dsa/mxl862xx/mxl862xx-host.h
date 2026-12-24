@@ -18,6 +18,8 @@ int mxl862xx_api_wrap(struct mxl862xx_priv *priv, u16 cmd, void *data, u16 size,
 #define MXL862XX_API_READ_QUIET(dev, cmd, data) \
 	mxl862xx_api_wrap(dev, cmd, &(data), sizeof((data)), true, true)
 
+void mxl862xx_cmd_log_copy(struct mxl862xx_priv *priv,
+			   struct mxl862xx_cmd_log *log);
 int mxl862xx_reset(struct mxl862xx_priv *priv);
 int mxl862xx_smdio_read(struct mxl862xx_priv *priv, u32 addr);
 int mxl862xx_smdio_write(struct mxl862xx_priv *priv, u32 addr, u16 val);

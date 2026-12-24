@@ -13,6 +13,7 @@
 #include <linux/iopoll.h>
 #include <linux/limits.h>
 #include <linux/sched.h>
+#include <linux/sched/clock.h>
 #include <linux/unaligned.h>
 #include <net/dsa.h>
 #include "mxl862xx.h"
@@ -345,6 +346,29 @@ bool mxl862xx_api_gated(struct mxl862xx_priv *priv)
 	return gated;
 }
 
+/* Called with the MDIO bus lock held */
+static void mxl862xx_cmd_log_add(struct mxl862xx_priv *priv, u16 cmd,
+				 const void *data, u16 size, int ret)
+{
+	struct mxl862xx_cmd_log *log = &priv->cmd_log;
+	struct mxl862xx_cmd_log_entry *e;
+
+	e = &log->entry[log->count++ % MXL862XX_CMD_LOG_LEN];
+	e->time = local_clock();
+	e->cmd = cmd;
+	e->ret = ret;
+	e->len = min_t(u16, size, sizeof(e->data));
+	memcpy(e->data, data, e->len);
+}
+
+void mxl862xx_cmd_log_copy(struct mxl862xx_priv *priv,
+			   struct mxl862xx_cmd_log *log)
+{
+	mutex_lock_nested(&priv->mdiodev->bus->mdio_lock, MDIO_MUTEX_NESTED);
+	*log = priv->cmd_log;
+	mutex_unlock(&priv->mdiodev->bus->mdio_lock);
+}
+
 int mxl862xx_api_wrap(struct mxl862xx_priv *priv, u16 cmd, void *_data,
 		      u16 size, bool read, bool quiet)
 {
@@ -456,6 +480,8 @@ int mxl862xx_api_wrap(struct mxl862xx_priv *priv, u16 cmd, void *_data,
 	}
 
 	ret = mxl862xx_send_cmd(priv, cmd, size, quiet);
+	if (!read && cmd != INT_GPHY_WRITE)
+		mxl862xx_cmd_log_add(priv, cmd, _data, size, ret);
 	if (ret < 0 || !read)
 		goto out;
 
