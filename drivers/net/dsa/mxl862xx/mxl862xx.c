@@ -19,6 +19,7 @@
 #include <linux/of_mdio.h>
 #include <linux/phy.h>
 #include <linux/phylink.h>
+#include <linux/sched/clock.h>
 #include <linux/dsa/8021q.h>
 #include <net/dsa.h>
 
@@ -4540,6 +4541,189 @@ static void mxl862xx_stats_poll(struct dsa_switch *ds, int port)
 	spin_unlock_bh(&priv->ports[port].stats_lock);
 }
 
+/* The switch can lose a static MAC table entry without a command from the
+ * driver. When that is the bridge's own address, all traffic to the host is
+ * flooded out of every port. One own address is looked up per interval, in
+ * turn; the rest here runs only after one is found missing.
+ *
+ * Only addresses the DSA core has on the CPU port are written, under the lock
+ * it changes them with, so nothing it removed or moved comes back.
+ */
+#define MXL862XX_HOST_FDB_CHECK_INTERVAL	(2 * HZ)
+#define MXL862XX_HOST_FDB_REPORT_INTERVAL	(60 * HZ)
+#define MXL862XX_MAC_TABLE_PRINT_MAX		16384
+
+static bool mxl862xx_fdb_is_own(const struct dsa_mac_addr *a)
+{
+	return a->db.type == DSA_DB_BRIDGE &&
+	       ether_addr_equal(a->addr, a->db.bridge.dev->dev_addr);
+}
+
+/* Returns 1 when the switch lost the entry, 0 when not, and a negative errno
+ * when it did not answer. A station's address found in another form has moved
+ * to a port and is left alone, the bridge's own address cannot move.
+ */
+static int mxl862xx_host_fdb_lost(struct dsa_switch *ds,
+				  const struct dsa_mac_addr *a,
+				  struct mxl862xx_mac_table_query *q)
+{
+	struct mxl862xx_priv *priv = ds->priv;
+	int fid, ret;
+
+	fid = mxl862xx_get_fid(ds, a->db);
+	if (fid < 0)
+		return fid;
+
+	memset(q, 0, sizeof(*q));
+	ether_addr_copy(q->mac, a->addr);
+	q->fid = cpu_to_le16(fid);
+	q->tci = cpu_to_le16(FIELD_PREP(MXL862XX_TCI_VLAN_ID, a->vid));
+
+	ret = MXL862XX_API_READ_QUIET(priv, MXL862XX_MAC_TABLEENTRYQUERY, *q);
+	if (ret < 0)
+		return ret;
+
+	return !q->found || (mxl862xx_fdb_is_own(a) && !q->static_entry);
+}
+
+static void mxl862xx_host_fdb_restore(struct dsa_switch *ds, int port,
+				      const struct dsa_mac_addr *a,
+				      const struct mxl862xx_mac_table_query *q)
+{
+	int ret = mxl862xx_port_fdb_add(ds, port, a->addr, a->vid, a->db);
+
+	dev_warn_ratelimited(ds->dev,
+			     "host address %pM vid %u lost by the switch (found %u static %u port %08x), written again: %d\n",
+			     a->addr, a->vid, q->found, q->static_entry,
+			     le32_to_cpu(q->port_id), ret);
+}
+
+/* What the driver told the switch: with no command for the entry since it was
+ * last seen, the switch lost it by itself.
+ */
+static void mxl862xx_cmd_log_print(struct dsa_switch *ds,
+				   const struct mxl862xx_cmd_log *log, u64 seen)
+{
+	unsigned int i = 0, after = 0;
+	struct timespec64 ts;
+
+	if (log->count > MXL862XX_CMD_LOG_LEN)
+		i = log->count - MXL862XX_CMD_LOG_LEN;
+
+	for (; i != log->count; i++) {
+		const struct mxl862xx_cmd_log_entry *e =
+			&log->entry[i % MXL862XX_CMD_LOG_LEN];
+
+		after += e->time > seen;
+		ts = ns_to_timespec64(e->time);
+		dev_warn(ds->dev, "  [%lld.%06ld] cmd %04x ret %d %*ph\n",
+			 (s64)ts.tv_sec, ts.tv_nsec / NSEC_PER_USEC, e->cmd,
+			 e->ret, e->len, e->data);
+	}
+	ts = ns_to_timespec64(seen);
+	dev_warn(ds->dev, "  last seen at [%lld.%06ld], %u of these commands came later\n",
+		 (s64)ts.tv_sec, ts.tv_nsec / NSEC_PER_USEC, after);
+}
+
+/* How full the table is and where the switch has the address now */
+static void mxl862xx_mac_table_print(struct dsa_switch *ds, const u8 *addr)
+{
+	struct mxl862xx_mac_table_read e = { .initial = 1 };
+	struct mxl862xx_priv *priv = ds->priv;
+	unsigned int n = 0, n_static = 0;
+
+	while (!test_bit(MXL862XX_FLAG_WORK_STOPPED, &priv->flags) &&
+	       n < MXL862XX_MAC_TABLE_PRINT_MAX) {
+		if (MXL862XX_API_READ_QUIET(priv, MXL862XX_MAC_TABLEENTRYREAD,
+					    e) < 0 || e.last)
+			break;
+		n++;
+		n_static += !!e.static_entry;
+		if (ether_addr_equal(e.mac, addr))
+			dev_warn(ds->dev, "  now: vid %u fid %u static %u port %08x\n",
+				 (u32)FIELD_GET(MXL862XX_TCI_VLAN_ID,
+						le16_to_cpu(e.tci)),
+				 le16_to_cpu(e.fid), e.static_entry,
+				 le32_to_cpu(e.port_id));
+		memset(&e, 0, sizeof(e));
+	}
+	dev_warn(ds->dev, "  table: %u entries, %u static\n", n, n_static);
+}
+
+static void mxl862xx_host_fdb_check(struct dsa_switch *ds,
+				    struct dsa_port *cpu_dp)
+{
+	struct mxl862xx_priv *priv = ds->priv;
+	struct dsa_mac_addr *a, *own = NULL, *first = NULL;
+	struct mxl862xx_cmd_log *log = NULL;
+	struct mxl862xx_host_fdb_seen *seen;
+	struct mxl862xx_mac_table_query q;
+	unsigned int n = 0;
+	u8 addr[ETH_ALEN];
+	u64 last;
+	int lost;
+
+	mutex_lock(&cpu_dp->addr_lists_lock);
+
+	list_for_each_entry(a, &cpu_dp->fdbs, list) {
+		if (!mxl862xx_fdb_is_own(a))
+			continue;
+		if (!first)
+			first = a;
+		if (n++ == priv->host_fdb_next) {
+			own = a;
+			break;
+		}
+	}
+	if (!own) {
+		priv->host_fdb_next = 0;
+		own = first;
+	}
+	if (!own)
+		goto unlock;
+
+	seen = &priv->host_fdb_seen[priv->host_fdb_next++];
+	priv->host_fdb_next %= ARRAY_SIZE(priv->host_fdb_seen);
+
+	lost = mxl862xx_host_fdb_lost(ds, own, &q);
+	if (!lost) {
+		seen->vid = own->vid;
+		seen->time = local_clock();
+	}
+	if (lost <= 0)
+		goto unlock;
+
+	last = seen->vid == own->vid ? seen->time : 0;
+	ether_addr_copy(addr, own->addr);
+
+	/* The writes below go into the log too, so take the copy first */
+	if (!priv->host_fdb_report ||
+	    time_after(jiffies, priv->host_fdb_report)) {
+		priv->host_fdb_report = (jiffies +
+					 MXL862XX_HOST_FDB_REPORT_INTERVAL) ?: 1;
+		log = kmalloc_obj(*log);
+		if (log)
+			mxl862xx_cmd_log_copy(priv, log);
+	}
+
+	mxl862xx_host_fdb_restore(ds, cpu_dp->index, own, &q);
+
+	/* This entry alone, or others with it? */
+	list_for_each_entry(a, &cpu_dp->fdbs, list)
+		if (a != own && a->db.type == DSA_DB_BRIDGE &&
+		    mxl862xx_host_fdb_lost(ds, a, &q) > 0)
+			mxl862xx_host_fdb_restore(ds, cpu_dp->index, a, &q);
+
+unlock:
+	mutex_unlock(&cpu_dp->addr_lists_lock);
+
+	if (log) {
+		mxl862xx_cmd_log_print(ds, log, last);
+		mxl862xx_mac_table_print(ds, addr);
+		kfree(log);
+	}
+}
+
 static void mxl862xx_stats_work_fn(struct work_struct *work)
 {
 	struct mxl862xx_priv *priv =
@@ -4549,6 +4733,14 @@ static void mxl862xx_stats_work_fn(struct work_struct *work)
 
 	dsa_switch_for_each_available_port(dp, ds)
 		mxl862xx_stats_poll(ds, dp->index);
+
+	/* get_stats64 runs this work early, so the check has its own interval */
+	if (time_after_eq(jiffies, priv->host_fdb_check)) {
+		priv->host_fdb_check = jiffies +
+				       MXL862XX_HOST_FDB_CHECK_INTERVAL;
+		dsa_switch_for_each_cpu_port(dp, ds)
+			mxl862xx_host_fdb_check(ds, dp);
+	}
 
 	if (!test_bit(MXL862XX_FLAG_WORK_STOPPED, &priv->flags))
 		schedule_delayed_work(&priv->stats_work,

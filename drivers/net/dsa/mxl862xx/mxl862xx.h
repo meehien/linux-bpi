@@ -336,6 +336,30 @@ struct mxl862xx_fw_version {
 			 (priv)->fw_version.revision) >= \
 	 MXL862XX_FW_VER(maj, min, rev))
 
+/* The last commands that changed the switch, printed when it lost a host
+ * address. The data covers a whole MAC table command.
+ */
+#define MXL862XX_CMD_LOG_LEN		32
+#define MXL862XX_CMD_LOG_DATA		48
+
+/**
+ * struct mxl862xx_cmd_log - commands sent to the firmware
+ * @count: number of commands so far, the next one goes to entry
+ *         @count % MXL862XX_CMD_LOG_LEN
+ * @entry: time (local_clock(), as in the kernel log), result, command and
+ *         the first bytes of its data
+ */
+struct mxl862xx_cmd_log {
+	unsigned int count;
+	struct mxl862xx_cmd_log_entry {
+		u64 time;
+		int ret;
+		u16 cmd;
+		u8 len;
+		u8 data[MXL862XX_CMD_LOG_DATA];
+	} entry[MXL862XX_CMD_LOG_LEN];
+};
+
 /* Bit indices for struct mxl862xx_priv::flags */
 #define MXL862XX_FLAG_CRC_ERR		0
 #define MXL862XX_FLAG_WORK_STOPPED	1
@@ -427,6 +451,13 @@ struct mxl862xx_fw_version {
  *                      session is active; used to detect monitor port conflicts
  * @stats_work:         periodic work item that polls RMON hardware counters
  *                      and accumulates them into 64-bit per-port stats
+ * @cmd_log:            last commands that changed the switch. Protected by the
+ *                      MDIO bus lock.
+ * @host_fdb_check:     when to look up the next own address (jiffies); this and
+ *                      the fields below are only used by @stats_work
+ * @host_fdb_report:    no full report of a lost address before this (jiffies)
+ * @host_fdb_next:      which of the bridges' own addresses is next
+ * @host_fdb_seen:      VLAN and time of the last good lookup of each of them
  */
 struct mxl862xx_priv {
 	struct dsa_switch *ds;
@@ -460,6 +491,14 @@ struct mxl862xx_priv {
 	u8 trunk_hash;
 	int mirror_dest;
 	struct delayed_work stats_work;
+	struct mxl862xx_cmd_log cmd_log;
+	unsigned long host_fdb_check;
+	unsigned long host_fdb_report;
+	unsigned int host_fdb_next;
+	struct mxl862xx_host_fdb_seen {
+		u16 vid;
+		u64 time;
+	} host_fdb_seen[16];
 };
 
 int mxl862xx_wait_ready(struct dsa_switch *ds);
