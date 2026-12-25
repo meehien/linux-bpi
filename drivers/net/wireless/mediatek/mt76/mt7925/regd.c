@@ -34,7 +34,7 @@ void mt7925_regd_be_ctrl(struct mt792x_dev *dev, u8 *alpha2)
 	struct mt7925_clc *clc;
 	bool old = dev->has_eht, new = true;
 	u32 mtcl_conf = mt792x_acpi_get_mtcl_conf(&dev->phy, alpha2);
-	u8 *pos;
+	u8 *pos, *last_pos;
 
 	if (mtcl_conf != MT792X_ACPI_MTCL_INVALID &&
 	    (((mtcl_conf >> 4) & 0x3) == 0)) {
@@ -47,8 +47,9 @@ void mt7925_regd_be_ctrl(struct mt792x_dev *dev, u8 *alpha2)
 
 	clc = (struct mt7925_clc *)phy->clc[MT792x_CLC_BE_CTRL];
 	pos = clc->data;
+	last_pos = pos + le32_to_cpu(clc->len) - sizeof(*clc);
 
-	while (1) {
+	while (pos + sizeof(*rule) <= last_pos) {
 		rule = (struct mt7925_clc_rule_v2 *)pos;
 
 		if (rule->alpha2[0] == alpha2[0] &&
@@ -58,7 +59,7 @@ void mt7925_regd_be_ctrl(struct mt792x_dev *dev, u8 *alpha2)
 		}
 
 		/* Check the last one */
-		if (rule->flag & BIT(0))
+		if (le32_to_cpu(rule->flag) & BIT(0))
 			break;
 
 		pos += sizeof(*rule);
@@ -336,7 +337,7 @@ int mt7925_regd_update(struct mt792x_phy *phy, char *alpha2)
 		goto err;
 	}
 
-	regd = kzalloc_flex(*regd, reg_rules, num_of_rules);
+	regd = kzalloc(struct_size(regd, reg_rules, num_of_rules), GFP_KERNEL);
 	if (!regd) {
 		ret = -ENOMEM;
 		goto err;
@@ -450,7 +451,7 @@ int mt7925_regd_change(struct mt792x_phy *phy, char *alpha2)
 
 	if (MT7925_REGD_SUPPORTED(phy)) {
 		return mt7925_regd_update(phy, alpha2);
-	} else if (phy->chip_cap & MT792x_CHIP_CAP_11D_EN) {
+	} else if (phy->chip_cap & BIT_ULL(MT792x_CHIP_CAP_11D_EN)) {
 		return regulatory_hint(wiphy, alpha2);
 	} else {
 		return mt7925_mcu_set_clc(dev, alpha2, ENVIRON_INDOOR);
@@ -469,7 +470,7 @@ int mt7925_regd_init(struct mt792x_phy *phy)
 		wiphy->regulatory_flags |= REGULATORY_WIPHY_SELF_MANAGED |
 					   REGULATORY_DISABLE_BEACON_HINTS;
 		return mt7925_regd_update(phy, "00");
-	} else if (phy->chip_cap & MT792x_CHIP_CAP_11D_EN) {
+	} else if (phy->chip_cap & BIT_ULL(MT792x_CHIP_CAP_11D_EN)) {
 		wiphy->regulatory_flags |= REGULATORY_COUNTRY_IE_IGNORE |
 					   REGULATORY_DISABLE_BEACON_HINTS;
 	} else {

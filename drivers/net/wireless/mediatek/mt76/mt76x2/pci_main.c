@@ -49,6 +49,8 @@ int mt76x2e_set_channel(struct mt76_phy *phy)
 
 	tasklet_enable(&dev->dfs_pd.dfs_tasklet);
 	tasklet_enable(&dev->mt76.pre_tbtt_tasklet);
+	ieee80211_queue_delayed_work(mt76_hw(dev), &dev->mphy.mac_work,
+				     MT_MAC_WORK_INTERVAL);
 
 	return 0;
 }
@@ -88,7 +90,7 @@ mt76x2_config(struct ieee80211_hw *hw, int radio_idx, u32 changed)
 	mutex_unlock(&dev->mt76.mutex);
 
 	if (changed & IEEE80211_CONF_CHANGE_CHANNEL)
-		mt76_update_channel(&dev->mphy);
+		mt76x02_change_channel(dev);
 
 	return 0;
 }
@@ -153,5 +155,6 @@ const struct ieee80211_ops mt76x2_ops = {
 	.set_rts_threshold = mt76x02_set_rts_threshold,
 	.reconfig_complete = mt76x02_reconfig_complete,
 	.set_sar_specs = mt76x2_set_sar_specs,
+	.can_aggregate_in_amsdu = mt76x02_can_aggregate_in_amsdu,
 };
 

@@ -10,6 +10,7 @@
 
 #define MT_VEND_REQ_MAX_RETRY	10
 #define MT_VEND_REQ_TOUT_MS	300
+#define MT76U_RX_RETRY_MAX	(HZ / 8)
 
 static bool disable_usb_sg;
 module_param_named(disable_usb_sg, disable_usb_sg, bool, 0644);
@@ -35,9 +36,15 @@ int __mt76u_vendor_request(struct mt76_dev *dev, u8 req, u8 req_type,
 
 		ret = usb_control_msg(udev, pipe, req, req_type, val,
 				      offset, buf, len, MT_VEND_REQ_TOUT_MS);
-		if (ret == -ENODEV || ret == -EPROTO)
-			set_bit(MT76_REMOVED, &dev->phy.state);
-		if (ret >= 0 || ret == -ENODEV || ret == -EPROTO)
+		if (ret == -ENODEV || ret == -EPROTO) {
+			if (!test_and_set_bit(MT76_REMOVED, &dev->phy.state) &&
+			    ret == -EPROTO)
+				dev_info(dev->dev,
+					 "vendor request req:%02x off:%04x: %d, device marked removed\n",
+					 req, offset, ret);
+			return ret;
+		}
+		if (ret >= 0)
 			return ret;
 		usleep_range(5000, 10000);
 	}
@@ -333,6 +340,18 @@ mt76u_set_endpoints(struct usb_interface *intf,
 	return 0;
 }
 
+/* The USB core maps the buffers for the host controller: no zone limit */
+static void *mt76u_rx_get_buf(struct mt76_queue *q, u32 *offset)
+{
+	struct page *page;
+
+	page = page_pool_dev_alloc_frag(q->page_pool, offset, q->buf_size);
+	if (!page)
+		return NULL;
+
+	return page_address(page) + *offset;
+}
+
 static int
 mt76u_fill_rx_sg(struct mt76_dev *dev, struct mt76_queue *q, struct urb *urb,
 		 int nsgs)
@@ -341,9 +360,9 @@ mt76u_fill_rx_sg(struct mt76_dev *dev, struct mt76_queue *q, struct urb *urb,
 
 	for (i = 0; i < nsgs; i++) {
 		void *data;
-		int offset;
+		u32 offset;
 
-		data = mt76_get_page_pool_buf(q, &offset, q->buf_size);
+		data = mt76u_rx_get_buf(q, &offset);
 		if (!data)
 			break;
 
@@ -361,7 +380,8 @@ mt76u_fill_rx_sg(struct mt76_dev *dev, struct mt76_queue *q, struct urb *urb,
 
 	urb->num_sgs = max_t(int, i, urb->num_sgs);
 	urb->transfer_buffer_length = urb->num_sgs * q->buf_size;
-	sg_init_marker(urb->sg, urb->num_sgs);
+	if (urb->num_sgs)
+		sg_init_marker(urb->sg, urb->num_sgs);
 
 	return i ? : -ENOMEM;
 }
@@ -371,13 +391,13 @@ mt76u_refill_rx(struct mt76_dev *dev, struct mt76_queue *q,
 		struct urb *urb, int nsgs)
 {
 	enum mt76_rxq_id qid = q - &dev->q_rx[MT_RXQ_MAIN];
-	int offset;
+	u32 offset;
 
 	if (qid == MT_RXQ_MAIN && dev->usb.sg_en)
 		return mt76u_fill_rx_sg(dev, q, urb, nsgs);
 
 	urb->transfer_buffer_length = q->buf_size;
-	urb->transfer_buffer = mt76_get_page_pool_buf(q, &offset, q->buf_size);
+	urb->transfer_buffer = mt76u_rx_get_buf(q, &offset);
 
 	return urb->transfer_buffer ? 0 : -ENOMEM;
 }
@@ -476,7 +496,7 @@ mt76u_get_rx_entry_len(struct mt76_dev *dev, u8 *data,
 
 	dma_len = get_unaligned_le16(data);
 	if (dev->drv->drv_flags & MT_DRV_RX_DMA_HDR)
-		return dma_len;
+		return min_t(u32, dma_len, data_len);
 
 	min_len = MT_DMA_HDR_LEN + MT_RX_RXWI_LEN + MT_FCE_INFO_LEN;
 	if (data_len < min_len || !dma_len ||
@@ -525,48 +545,104 @@ mt76u_build_rx_skb(struct mt76_dev *dev, void *data,
 	return skb;
 }
 
+/* Get the buffers that replace the ones a frame is about to take */
 static int
-mt76u_process_rx_entry(struct mt76_dev *dev, struct urb *urb,
-		       int buf_size)
+mt76u_rx_get_bufs(struct mt76_queue *q, void **bufs, int nbufs)
+{
+	u32 offset;
+	int i;
+
+	for (i = 0; i < nbufs; i++) {
+		bufs[i] = mt76u_rx_get_buf(q, &offset);
+		if (!bufs[i])
+			goto error;
+	}
+
+	return 0;
+
+error:
+	while (i--)
+		mt76_put_page_pool_buf(bufs[i], false);
+
+	return -ENOMEM;
+}
+
+static void
+mt76u_rx_set_bufs(struct mt76_queue *q, struct urb *urb, void **bufs,
+		  int nbufs)
+{
+	int i;
+
+	if (!urb->num_sgs) {
+		urb->transfer_buffer = bufs[0];
+		return;
+	}
+
+	for (i = 0; i < nbufs; i++) {
+		struct page *page = virt_to_head_page(bufs[i]);
+
+		sg_set_page(&urb->sg[i], page, q->buf_size,
+			    bufs[i] - page_address(page));
+	}
+}
+
+static void
+mt76u_process_rx_entry(struct mt76_dev *dev, struct mt76_queue *q,
+		       struct urb *urb)
 {
 	u8 *data = urb->num_sgs ? sg_virt(&urb->sg[0]) : urb->transfer_buffer;
 	int data_len = urb->num_sgs ? urb->sg[0].length : urb->actual_length;
 	int len, nsgs = 1, head_room, drv_flags = dev->drv->drv_flags;
+	void *bufs[MT_RX_SG_MAX_SIZE];
+	int i, rem;
 	struct sk_buff *skb;
 
 	if (!test_bit(MT76_STATE_INITIALIZED, &dev->phy.state))
-		return 0;
+		return;
+
+	if (!urb->actual_length)
+		return;
 
 	len = mt76u_get_rx_entry_len(dev, data, urb->actual_length);
 	if (len < 0)
-		return 0;
+		return;
 
 	head_room = drv_flags & MT_DRV_RX_DMA_HDR ? 0 : MT_DMA_HDR_LEN;
 	data_len = min_t(int, len, data_len - head_room);
 
 	if (len == data_len &&
 	    dev->drv->rx_check && !dev->drv->rx_check(dev, data, data_len))
-		return 0;
+		return;
 
-	skb = mt76u_build_rx_skb(dev, data, data_len, buf_size);
-	if (!skb)
-		return 0;
+	/* The skb takes the buffers that hold the frame. Get the new ones
+	 * first: with no memory, drop the frame and keep the URB's buffers.
+	 */
+	for (rem = len - data_len; rem > 0 && nsgs < urb->num_sgs; nsgs++)
+		rem -= min_t(int, rem, urb->sg[nsgs].length);
 
-	len -= data_len;
-	while (len > 0 && nsgs < urb->num_sgs) {
-		data_len = min_t(int, len, urb->sg[nsgs].length);
-		skb_add_rx_frag(skb, skb_shinfo(skb)->nr_frags,
-				sg_page(&urb->sg[nsgs]),
-				urb->sg[nsgs].offset, data_len,
-				buf_size);
-		len -= data_len;
-		nsgs++;
+	if (mt76u_rx_get_bufs(q, bufs, nsgs))
+		return;
+
+	skb = mt76u_build_rx_skb(dev, data, data_len, q->buf_size);
+	if (!skb) {
+		for (i = 0; i < nsgs; i++)
+			mt76_put_page_pool_buf(bufs[i], false);
+		return;
 	}
 
-	skb_mark_for_recycle(skb);
-	dev->drv->rx_skb(dev, MT_RXQ_MAIN, skb, NULL);
+	len -= data_len;
+	for (i = 1; i < nsgs; i++) {
+		data_len = min_t(int, len, urb->sg[i].length);
+		skb_add_rx_frag(skb, skb_shinfo(skb)->nr_frags,
+				sg_page(&urb->sg[i]), urb->sg[i].offset,
+				data_len, q->buf_size);
+		len -= data_len;
+	}
 
-	return nsgs;
+	mt76u_rx_set_bufs(q, urb, bufs, nsgs);
+
+	skb_mark_for_recycle(skb);
+	dev->drv->rx_skb(dev, q - dev->q_rx, skb, NULL);
 }
 
 static void mt76u_complete_rx(struct urb *urb)
@@ -619,25 +695,80 @@ mt76u_submit_rx_buf(struct mt76_dev *dev, enum mt76_rxq_id qid,
 	return usb_submit_urb(urb, GFP_ATOMIC);
 }
 
+/* Run only the queue that had a submit refused: the other one may not be set
+ * up yet, and it has nothing to do.
+ */
+static void mt76u_rx_retry(struct timer_list *t)
+{
+	struct mt76_usb *usb = timer_container_of(usb, t, rx_retry);
+	struct mt76_dev *dev = container_of(usb, struct mt76_dev, usb);
+
+	if (test_and_clear_bit(MT_RXQ_MAIN, &usb->rx_retry_mask))
+		napi_schedule(&dev->napi[MT_RXQ_MAIN]);
+	if (test_and_clear_bit(MT_RXQ_MCU, &usb->rx_retry_mask))
+		mt76_worker_schedule(&usb->rx_worker);
+}
+
+/* q->head waits for a URB that was not submitted, so it has to go out before
+ * the ones behind it. Put it back at the tail with nothing left to parse; the
+ * next completion runs the queue again, or the timer when the error is one
+ * that can go away.
+ */
+static void
+mt76u_requeue_rx_entry(struct mt76_dev *dev, struct mt76_queue *q,
+		       struct urb *urb, int err)
+{
+	unsigned long flags;
+
+	/* -EPERM: the URB is poisoned; -ENODEV: the device is gone */
+	if (err != -EPERM && err != -ENODEV)
+		dev_err_ratelimited(dev->dev, "rx urb submit failed: %d\n",
+				    err);
+
+	urb->actual_length = 0;
+
+	spin_lock_irqsave(&q->lock, flags);
+	q->tail = (q->tail + q->ndesc - 1) % q->ndesc;
+	q->queued++;
+	spin_unlock_irqrestore(&q->lock, flags);
+
+	if (err == -ENOMEM || err == -EAGAIN) {
+		int qid = q - &dev->q_rx[MT_RXQ_MAIN];
+		unsigned long delay = dev->usb.rx_retry_delay[qid];
+
+		/* The next tick, then twice as long each time the first submit
+		 * after a run of the timer is refused. A submit refused while
+		 * the timer is still pending for this queue does not make the
+		 * wait longer.
+		 */
+		if (!test_and_set_bit(qid, &dev->usb.rx_retry_mask) || !delay) {
+			delay = clamp_t(unsigned long, 2 * delay, 1,
+					MT76U_RX_RETRY_MAX);
+			dev->usb.rx_retry_delay[qid] = delay;
+		}
+
+		timer_reduce(&dev->usb.rx_retry, jiffies + delay);
+	}
+}
+
 static void
 mt76u_process_rx_queue(struct mt76_dev *dev, struct mt76_queue *q)
 {
-	int qid = q - &dev->q_rx[MT_RXQ_MAIN];
+	int err, qid = q - &dev->q_rx[MT_RXQ_MAIN];
 	struct urb *urb;
-	int err, count;
 
 	while (true) {
 		urb = mt76u_get_next_rx_entry(q);
 		if (!urb)
 			break;
 
-		count = mt76u_process_rx_entry(dev, urb, q->buf_size);
-		if (count > 0) {
-			err = mt76u_refill_rx(dev, q, urb, count);
-			if (err < 0)
-				break;
+		mt76u_process_rx_entry(dev, q, urb);
+		err = mt76u_submit_rx_buf(dev, qid, urb);
+		if (err) {
+			mt76u_requeue_rx_entry(dev, q, urb, err);
+			break;
 		}
-		mt76u_submit_rx_buf(dev, qid, urb);
+		dev->usb.rx_retry_delay[qid] = 0;
 	}
 }
 
@@ -671,6 +802,11 @@ static void mt76u_rx_worker(struct mt76_worker *w)
 			continue;
 
 		mt76u_process_rx_queue(dev, &dev->q_rx[i]);
+
+		/* The NAPI poll takes frames off the main queue's list only */
+		local_bh_disable();
+		mt76_rx_poll_complete(dev, i, NULL);
+		local_bh_enable();
 	}
 	rcu_read_unlock();
 }
@@ -706,9 +842,14 @@ mt76u_alloc_rx_queue(struct mt76_dev *dev, enum mt76_rxq_id qid)
 		return err;
 
 	spin_lock_init(&q->lock);
-	q->entry = devm_kzalloc_objs(dev->dev, *q->entry, MT_NUM_RX_ENTRIES);
-	if (!q->entry)
+	q->entry = devm_kcalloc(dev->dev,
+				MT_NUM_RX_ENTRIES, sizeof(*q->entry),
+				GFP_KERNEL);
+	if (!q->entry) {
+		page_pool_destroy(q->page_pool);
+		q->page_pool = NULL;
 		return -ENOMEM;
+	}
 
 	q->ndesc = MT_NUM_RX_ENTRIES;
 	q->buf_size = PAGE_SIZE;
@@ -754,11 +895,14 @@ static void mt76u_free_rx(struct mt76_dev *dev)
 		mt76u_free_rx_queue(dev, &dev->q_rx[i]);
 }
 
-void mt76u_stop_rx(struct mt76_dev *dev)
+/* Poison every RX URB, shut the retry timer down, then wait for any poll
+ * they may have started
+ */
+static void mt76u_poison_rx(struct mt76_dev *dev)
 {
 	int i;
 
-	mt76_worker_disable(&dev->usb.rx_worker);
+	lockdep_assert_held(&dev->usb.rx_mutex);
 
 	mt76_for_each_q_rx(dev, i) {
 		struct mt76_queue *q = &dev->q_rx[i];
@@ -769,33 +913,78 @@ void mt76u_stop_rx(struct mt76_dev *dev)
 	}
 
 	/* The MAIN queue napi stays enabled for the device lifetime. The URBs
-	 * are now poisoned, so mt76u_complete_rx() can no longer reschedule it;
-	 * just drain any in-flight poll before the caller frees or resets.
+	 * are now poisoned, so mt76u_complete_rx() can no longer reschedule it,
+	 * and after the shutdown the retry timer cannot either, nor can a poll
+	 * arm the timer again; just drain any in-flight poll before the caller
+	 * frees or resets.
 	 */
+	timer_shutdown_sync(&dev->usb.rx_retry);
 	if (dev->napi_dev)
 		napi_synchronize(&dev->napi[MT_RXQ_MAIN]);
+}
+
+static void __mt76u_stop_rx(struct mt76_dev *dev)
+{
+	if (dev->usb.rx_stopped)
+		return;
+
+	mt76_worker_disable(&dev->usb.rx_worker);
+	mt76u_poison_rx(dev);
+	dev->usb.rx_stopped = true;
+}
+
+void mt76u_stop_rx(struct mt76_dev *dev)
+{
+	mutex_lock(&dev->usb.rx_mutex);
+	__mt76u_stop_rx(dev);
+	mutex_unlock(&dev->usb.rx_mutex);
 }
 EXPORT_SYMBOL_GPL(mt76u_stop_rx);
 
 int mt76u_resume_rx(struct mt76_dev *dev)
 {
-	int i;
+	int i, err = 0;
 
+	mutex_lock(&dev->usb.rx_mutex);
+
+	/* RX is not always stopped here: after a failed suspend, the USB core
+	 * has flushed the URBs with no stop before it, and the reset work may
+	 * have resumed RX since. Stop it, so that every URB is poisoned once
+	 * and goes out again below.
+	 */
+	__mt76u_stop_rx(dev);
+
+	/* The timer is shut down here; the backoff starts over too */
+	dev->usb.rx_retry_mask = 0;
+	memset(dev->usb.rx_retry_delay, 0, sizeof(dev->usb.rx_retry_delay));
+	timer_setup(&dev->usb.rx_retry, mt76u_rx_retry, 0);
+
+	/* Unpoison every queue first, so that a failed submit leaves the
+	 * poison counts equal
+	 */
 	mt76_for_each_q_rx(dev, i) {
 		struct mt76_queue *q = &dev->q_rx[i];
-		int err, j;
+		int j;
 
 		for (j = 0; j < q->ndesc; j++)
 			usb_unpoison_urb(q->entry[j].urb);
-
-		err = mt76u_submit_rx_buffers(dev, i);
-		if (err < 0)
-			return err;
 	}
 
-	mt76_worker_enable(&dev->usb.rx_worker);
+	mt76_for_each_q_rx(dev, i) {
+		err = mt76u_submit_rx_buffers(dev, i);
+		if (err < 0) {
+			/* Leave RX stopped for the next resume */
+			mt76u_poison_rx(dev);
+			goto out;
+		}
+	}
 
-	return 0;
+	dev->usb.rx_stopped = false;
+	mt76_worker_enable(&dev->usb.rx_worker);
+out:
+	mutex_unlock(&dev->usb.rx_mutex);
+
+	return err;
 }
 EXPORT_SYMBOL_GPL(mt76u_resume_rx);
 
@@ -1011,7 +1200,7 @@ static int mt76u_alloc_tx(struct mt76_dev *dev)
 		struct mt76_queue *q;
 		int j, err;
 
-		q = devm_kzalloc_obj(dev->dev, *q);
+		q = devm_kzalloc(dev->dev, sizeof(*q), GFP_KERNEL);
 		if (!q)
 			return -ENOMEM;
 
@@ -1019,8 +1208,9 @@ static int mt76u_alloc_tx(struct mt76_dev *dev)
 		mt76u_ac_to_hwq(dev, q, i);
 		dev->phy.q_tx[i] = q;
 
-		q->entry = devm_kzalloc_objs(dev->dev, *q->entry,
-					     MT_NUM_TX_ENTRIES);
+		q->entry = devm_kcalloc(dev->dev,
+					MT_NUM_TX_ENTRIES, sizeof(*q->entry),
+					GFP_KERNEL);
 		if (!q->entry)
 			return -ENOMEM;
 
@@ -1067,6 +1257,7 @@ void mt76u_stop_tx(struct mt76_dev *dev)
 	if (!ret) {
 		struct mt76_queue_entry entry;
 		struct mt76_queue *q;
+		bool park;
 		int i, j;
 
 		dev_err(dev->dev, "timed out waiting for pending tx\n");
@@ -1080,7 +1271,9 @@ void mt76u_stop_tx(struct mt76_dev *dev)
 				usb_kill_urb(q->entry[j].urb);
 		}
 
-		mt76_worker_disable(&dev->tx_worker);
+		park = !test_bit(MT76_RESET, &dev->phy.state);
+		if (park)
+			mt76_worker_disable(&dev->tx_worker);
 
 		/* On device removal we maight queue skb's, but mt76u_tx_kick()
 		 * will fail to submit urb, cleanup those skb's manually.
@@ -1097,7 +1290,8 @@ void mt76u_stop_tx(struct mt76_dev *dev)
 			}
 		}
 
-		mt76_worker_enable(&dev->tx_worker);
+		if (park)
+			mt76_worker_enable(&dev->tx_worker);
 	}
 
 	cancel_work_sync(&dev->usb.stat_work);
@@ -1152,6 +1346,8 @@ int __mt76u_init(struct mt76_dev *dev, struct usb_interface *intf,
 	int err;
 
 	INIT_WORK(&usb->stat_work, mt76u_tx_status_data);
+	timer_setup(&usb->rx_retry, mt76u_rx_retry, 0);
+	mutex_init(&usb->rx_mutex);
 
 	usb->data_len = usb_maxpacket(udev, usb_sndctrlpipe(udev, 0));
 	if (usb->data_len < 32)

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause-Clear
 /* Copyright (C) 2020 MediaTek Inc. */
 
+#include <linux/math64.h>
 #include <linux/relay.h>
 #include "mt7915.h"
 #include "eeprom.h"
@@ -196,6 +197,29 @@ static const struct file_operations mt7915_sys_recovery_ops = {
 	.open = simple_open,
 	.llseek = default_llseek,
 };
+
+static int mt7915_vow_atf_set(void *data, u64 val)
+{
+	struct mt7915_dev *dev = data;
+
+	dev->vow_atf_en = !!val;
+	mt7915_mcu_set_vow_feature_ctrl(dev);
+
+	return mt7915_mcu_set_vow_drr_ctrl(dev, NULL,
+					   VOW_DRR_CTRL_AIRTIME_DEFICIT_BOUND, 0);
+}
+
+static int mt7915_vow_atf_get(void *data, u64 *val)
+{
+	struct mt7915_dev *dev = data;
+
+	*val = dev->vow_atf_en;
+
+	return 0;
+}
+
+DEFINE_DEBUGFS_ATTRIBUTE(fops_vow_atf, mt7915_vow_atf_get, mt7915_vow_atf_set,
+			 "%lld\n");
 
 static int
 mt7915_radar_trigger(void *data, u64 val)
@@ -495,50 +519,11 @@ static int
 mt7915_fw_debug_wm_set(void *data, u64 val)
 {
 	struct mt7915_dev *dev = data;
-	enum {
-		DEBUG_TXCMD = 62,
-		DEBUG_CMD_RPT_TX,
-		DEBUG_CMD_RPT_TRIG,
-		DEBUG_SPL,
-		DEBUG_RPT_RX,
-	} debug;
-	bool tx, rx, en;
 	int ret;
 
 	dev->fw.debug_wm = val ? MCU_FW_LOG_TO_HOST : 0;
 
-	if (dev->fw.debug_bin)
-		val = 16;
-	else
-		val = dev->fw.debug_wm;
-
-	tx = dev->fw.debug_wm || (dev->fw.debug_bin & BIT(1));
-	rx = dev->fw.debug_wm || (dev->fw.debug_bin & BIT(2));
-	en = dev->fw.debug_wm || (dev->fw.debug_bin & BIT(0));
-
-	ret = mt7915_mcu_fw_log_2_host(dev, MCU_FW_LOG_WM, val);
-	if (ret)
-		goto out;
-
-	for (debug = DEBUG_TXCMD; debug <= DEBUG_RPT_RX; debug++) {
-		if (debug == DEBUG_RPT_RX)
-			val = en && rx;
-		else
-			val = en && tx;
-
-		ret = mt7915_mcu_fw_dbg_ctrl(dev, debug, val);
-		if (ret)
-			goto out;
-	}
-
-	/* WM CPU info record control */
-	mt76_clear(dev, MT_CPU_UTIL_CTRL, BIT(0));
-	mt76_wr(dev, MT_DIC_CMD_REG_CMD, BIT(2) | BIT(13) |
-		(dev->fw.debug_wm ? 0 : BIT(0)));
-	mt76_wr(dev, MT_MCU_WM_CIRQ_IRQ_MASK_CLR_ADDR, BIT(5));
-	mt76_wr(dev, MT_MCU_WM_CIRQ_IRQ_SOFT_ADDR, BIT(5));
-
-out:
+	ret = mt7915_mcu_fw_debug_set(dev, MCU_FW_LOG_WM, false);
 	if (ret)
 		dev->fw.debug_wm = 0;
 
@@ -566,13 +551,7 @@ mt7915_fw_debug_wa_set(void *data, u64 val)
 
 	dev->fw.debug_wa = val ? MCU_FW_LOG_TO_HOST : 0;
 
-	ret = mt7915_mcu_fw_log_2_host(dev, MCU_FW_LOG_WA, dev->fw.debug_wa);
-	if (ret)
-		goto out;
-
-	ret = mt7915_mcu_wa_cmd(dev, MCU_WA_PARAM_CMD(SET),
-				MCU_WA_PARAM_PDMA_RX, !!dev->fw.debug_wa, 0);
-out:
+	ret = mt7915_mcu_fw_debug_set(dev, MCU_FW_LOG_WA, false);
 	if (ret)
 		dev->fw.debug_wa = 0;
 
@@ -783,11 +762,12 @@ mt7915_tx_stats_show(struct seq_file *file, void *data)
 	/* Tx amsdu info */
 	seq_puts(file, "Tx MSDU statistics:\n");
 	for (i = 0; i < ARRAY_SIZE(mib->tx_amsdu); i++) {
-		seq_printf(file, "AMSDU pack count of %d MSDU in TXD: %8d ",
+		seq_printf(file, "AMSDU pack count of %d MSDU in TXD: %8llu ",
 			   i + 1, mib->tx_amsdu[i]);
 		if (mib->tx_amsdu_cnt)
-			seq_printf(file, "(%3d%%)\n",
-				   mib->tx_amsdu[i] * 100 / mib->tx_amsdu_cnt);
+			seq_printf(file, "(%3llu%%)\n",
+				   div64_u64(mib->tx_amsdu[i] * 100,
+					     mib->tx_amsdu_cnt));
 		else
 			seq_puts(file, "\n");
 	}
@@ -1227,11 +1207,11 @@ mt7915_twt_stats(struct seq_file *s, void *data)
 	struct mt7915_dev *dev = dev_get_drvdata(s->private);
 	struct mt7915_twt_flow *iter;
 
-	rcu_read_lock();
+	mutex_lock(&dev->mt76.mutex);
 
 	seq_puts(s, "     wcid |       id |    flags |      exp | mantissa");
 	seq_puts(s, " | duration |            tsf |\n");
-	list_for_each_entry_rcu(iter, &dev->twt_list, list)
+	list_for_each_entry(iter, &dev->twt_list, list)
 		seq_printf(s,
 			"%9d | %8d | %5c%c%c%c | %8d | %8d | %8d | %14lld |\n",
 			iter->wcid, iter->id,
@@ -1242,7 +1222,7 @@ mt7915_twt_stats(struct seq_file *s, void *data)
 			iter->exp, iter->mantissa,
 			iter->duration, iter->tsf);
 
-	rcu_read_unlock();
+	mutex_unlock(&dev->mt76.mutex);
 
 	return 0;
 }
@@ -1312,6 +1292,8 @@ int mt7915_init_debugfs(struct mt7915_phy *phy)
 	debugfs_create_devm_seqfile(dev->mt76.dev, "twt_stats", dir,
 				    mt7915_twt_stats);
 	debugfs_create_file("rf_regval", 0600, dir, dev, &fops_rf_regval);
+	if (!is_mt7915(&dev->mt76))
+		debugfs_create_file("vow_atf", 0600, dir, dev, &fops_vow_atf);
 
 	if (!dev->dbdc_support || phy->mt76->band_idx) {
 		debugfs_create_u32("dfs_hw_pattern", 0400, dir,
@@ -1396,10 +1378,10 @@ static ssize_t mt7915_sta_fixed_rate_set(struct file *file,
 	struct mt7915_dev *dev = msta->vif->phy->dev;
 	struct ieee80211_vif *vif;
 	struct sta_phy phy = {};
-	char buf[100];
+	char buf[100], bw_str[sizeof(buf)];
 	int ret;
-	u32 field;
-	u8 i, gi, he_ltf;
+	u32 field, bw;
+	u8 gi, he_ltf;
 
 	if (count >= sizeof(buf))
 		return -EINVAL;
@@ -1421,8 +1403,8 @@ static ssize_t mt7915_sta_fixed_rate_set(struct file *file,
 	 * stbc - off: 0, on: 1
 	 * he_ltf - 1xltf: 0, 2xltf: 1, 4xltf: 2
 	 */
-	if (sscanf(buf, "%hhu %hhu %hhu %hhu %hhu %hhu %hhu %hhu",
-		   &phy.type, &phy.bw, &phy.nss, &phy.mcs, &gi,
+	if (sscanf(buf, "%hhu %99s %hhu %hhu %hhu %hhu %hhu %hhu",
+		   &phy.type, bw_str, &phy.nss, &phy.mcs, &gi,
 		   &phy.ldpc, &phy.stbc, &he_ltf) != 8) {
 		dev_warn(dev->mt76.dev,
 			 "format: Mode BW NSS MCS (HE)GI LDPC STBC HE_LTF\n");
@@ -1430,16 +1412,17 @@ static ssize_t mt7915_sta_fixed_rate_set(struct file *file,
 		goto out;
 	}
 
-	phy.ldpc = (phy.bw || phy.ldpc) * GENMASK(2, 0);
-	for (i = 0; i <= phy.bw; i++) {
-		phy.sgi |= gi << (i << sta->deflink.he_cap.has_he);
-		phy.he_ltf |= he_ltf << (i << sta->deflink.he_cap.has_he);
-	}
+	if (kstrtouint(bw_str, 10, &bw) || bw > CMD_CBW_160MHZ)
+		return -EINVAL;
+
+	phy.bw = bw;
+	mt7915_mcu_sta_phy_fill(&phy, sta->deflink.he_cap.has_he, gi, he_ltf,
+				phy.bw || phy.ldpc);
 	field = RATE_PARAM_FIXED;
 
 out:
 	vif = container_of((void *)msta->vif, struct ieee80211_vif, drv_priv);
-	ret = mt7915_mcu_set_fixed_rate_ctrl(dev, vif, sta, &phy, field);
+	ret = mt7915_mcu_set_fixed_rate_ctrl(dev, vif, sta, &msta->wcid, &phy, field);
 	if (ret)
 		return -EFAULT;
 

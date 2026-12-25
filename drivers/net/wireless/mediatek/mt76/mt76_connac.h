@@ -48,6 +48,11 @@ enum rx_pkt_type {
 #define MT_TXD_LEN_MSDU_LAST		BIT(14)
 #define MT_TXD_LEN_AMSDU_LAST		BIT(15)
 
+/* TWT Flow field of a TWT Teardown frame */
+#define MT_TWT_FLOW_ID			GENMASK(2, 0)
+#define MT_TWT_FLOW_NEG_TYPE_BCAST	BIT(6)
+#define MT_TWT_FLOW_TEARDOWN_ALL	BIT(7)
+
 /* PCIE part */
 #define PCIE_AER_UNC_STATUS_OFFSET  0x204
 #define PCIE_AER_UNC_MASK_OFFSET    0x208
@@ -82,6 +87,89 @@ enum {
 	REPEATER_BSSID_START = 0x20,
 	REPEATER_BSSID_MAX = 0x3f,
 };
+
+enum vow_drr_ctrl_id {
+	VOW_DRR_CTRL_STA_ALL = 0x00,
+	VOW_DRR_CTRL_AIRTIME_DEFICIT_BOUND = 0x10,
+	VOW_DRR_CTRL_AIRTIME_QUANTUM_ALL = 0x28,
+	VOW_DRR_CTRL_STA_PAUSE = 0x30,
+};
+
+enum {
+	VOW_SEARCH_AC_FIRST,
+	VOW_SEARCH_WMM_FIRST,
+};
+
+enum {
+	VOW_SCH_TYPE_FOLLOW_POLICY,
+	VOW_SCH_TYPE_FOLLOW_HW,
+};
+
+enum {
+	VOW_SCH_POLICY_SRR, /* Shared Round-Robin */
+	VOW_SCH_POLICY_WRR, /* Weighted Round-Robin */
+};
+
+/* VOW feature control word fields. The apply mask (DW0) and the control word
+ * (DW5) share these bit positions.
+ */
+#define VOW_FEATURE_APPLY_REFILL_PERIOD		BIT(0)
+#define VOW_FEATURE_REFILL_PERIOD		GENMASK(2, 0)
+#define VOW_FEATURE_BAND1_SEARCH_RULE		BIT(4)
+#define VOW_FEATURE_BAND0_SEARCH_RULE		BIT(5)
+#define VOW_FEATURE_WATF_EN			BIT(9)
+#define VOW_FEATURE_GRP_NO_CHANGE_IN_TXOP	BIT(12)
+#define VOW_FEATURE_ATF_EN			BIT(13)
+#define VOW_FEATURE_BWC_TOKEN_REFILL_EN		BIT(14)
+#define VOW_FEATURE_BWC_EN			BIT(15)
+
+/* ATF control word (DW8) */
+#define VOW_ATF_APPLY_KEEP_QUANTUM		BIT(2)
+#define VOW_ATF_KEEP_QUANTUM			BIT(3)
+#define VOW_ATF_APPLY_VOW_CTRL			BIT(24)
+#define VOW_ATF_VOW_CTRL_VAL			BIT(25)
+#define VOW_ATF_VOW_CTRL_BIT			GENMASK(30, 26)
+
+/* Scheduler control word (DW9) */
+#define VOW_SCH_APPLY_CTRL			BIT(6)
+#define VOW_SCH_TYPE				GENMASK(8, 7)
+#define VOW_SCH_POLICY				GENMASK(10, 9)
+
+#define VOW_DRR_QUANTUM_NUM	8
+
+/* Per-level DRR airtime quantum (unit: 256us). Halved from the hardware's
+ * default assignment so that scaling down from the mac80211-provided airtime
+ * weight maps onto the available levels.
+ */
+#define VOW_DRR_QUANTUM_TABLE	{ 3, 6, 8, 10, 12, 14, 16, 18 }
+
+/* Airtime token refill period; the value is the log2 of the period in us. */
+enum {
+	VOW_REFILL_PERIOD_1US,
+	VOW_REFILL_PERIOD_2US,
+	VOW_REFILL_PERIOD_4US,
+	VOW_REFILL_PERIOD_8US,
+	VOW_REFILL_PERIOD_16US,
+	VOW_REFILL_PERIOD_32US,
+	VOW_REFILL_PERIOD_64US,
+	VOW_REFILL_PERIOD_128US,
+};
+
+/* Max airtime deficit bound (unit: 256us): generous while ATF is enabled,
+ * minimal when disabled.
+ */
+#define VOW_MAX_DEFICIT_ON	64
+#define VOW_MAX_DEFICIT_OFF	1
+
+/* Layout of the per-station DRR config value (VOW_DRR_CTRL_STA_ALL). The AC
+ * quantum fields are in hardware (LMAC) order, i.e. AC0 = BK ... AC3 = VO.
+ */
+#define VOW_DRR_STA_BSS_GRP_MASK	GENMASK(5, 0)
+#define VOW_DRR_STA_WMM_SET_MASK	GENMASK(7, 6)
+#define VOW_DRR_STA_AC0_QNTM_MASK	GENMASK(10, 8)
+#define VOW_DRR_STA_AC1_QNTM_MASK	GENMASK(14, 12)
+#define VOW_DRR_STA_AC2_QNTM_MASK	GENMASK(18, 16)
+#define VOW_DRR_STA_AC3_QNTM_MASK	GENMASK(22, 20)
 
 struct mt76_connac_reg_map {
 	u32 phys;
@@ -128,6 +216,7 @@ struct mt76_connac_coredump {
 	struct sk_buff_head msg_list;
 	struct delayed_work work;
 	unsigned long last_activity;
+	bool complete;
 };
 
 struct mt76_connac_sta_key_conf {
@@ -341,6 +430,68 @@ static inline u8 mt76_connac_lmac_mapping(u8 ac)
 	return 3 - ac;
 }
 
+static inline u8 mt76_connac_twt_teardown_mask(u8 flow)
+{
+	if (flow & MT_TWT_FLOW_TEARDOWN_ALL)
+		return GENMASK(7, 0);
+
+	if (flow & MT_TWT_FLOW_NEG_TYPE_BCAST)
+		return 0;
+
+	return BIT(FIELD_GET(MT_TWT_FLOW_ID, flow));
+}
+
+/* A station references one of the global DWRR quantum levels per AC. The
+ * mac80211 airtime weight spans a wider, finer range than the eight hardware
+ * levels, so map it onto a quantum index logarithmically: the default weight
+ * (256) gives the firmware's default levels, BK 0, BE 1, VI 2 and VO 3, and
+ * each doubling of the weight adds one level.
+ */
+static inline u8 mt76_connac_vow_dwrr_quantum(u16 weight, u8 ac)
+{
+	int idx = mt76_connac_lmac_mapping(ac) + ilog2(weight) -
+		  ilog2(IEEE80211_DEFAULT_AIRTIME_WEIGHT);
+
+	return clamp(idx, 0, VOW_DRR_QUANTUM_NUM - 1);
+}
+
+struct mt76_connac_vow_feature {
+	u16 apply;
+	u16 ctrl;
+	u32 atf_ctrl;
+	u32 sch_ctrl;
+};
+
+static inline struct mt76_connac_vow_feature
+mt76_connac_vow_feature_get(bool atf_en)
+{
+	struct mt76_connac_vow_feature f = {
+		/* apply every field this command configures */
+		.apply = VOW_FEATURE_APPLY_REFILL_PERIOD |
+			 VOW_FEATURE_BAND1_SEARCH_RULE |
+			 VOW_FEATURE_BAND0_SEARCH_RULE | VOW_FEATURE_WATF_EN |
+			 VOW_FEATURE_GRP_NO_CHANGE_IN_TXOP | VOW_FEATURE_ATF_EN |
+			 VOW_FEATURE_BWC_TOKEN_REFILL_EN | VOW_FEATURE_BWC_EN,
+		.ctrl = FIELD_PREP(VOW_FEATURE_REFILL_PERIOD, VOW_REFILL_PERIOD_32US) |
+			FIELD_PREP(VOW_FEATURE_BAND1_SEARCH_RULE, VOW_SEARCH_WMM_FIRST) |
+			FIELD_PREP(VOW_FEATURE_BAND0_SEARCH_RULE, VOW_SEARCH_WMM_FIRST) |
+			VOW_FEATURE_GRP_NO_CHANGE_IN_TXOP |
+			VOW_FEATURE_BWC_TOKEN_REFILL_EN,
+		.atf_ctrl = VOW_ATF_APPLY_KEEP_QUANTUM | VOW_ATF_KEEP_QUANTUM |
+			    VOW_ATF_APPLY_VOW_CTRL | VOW_ATF_VOW_CTRL_VAL |
+			    /* reset the DRR table when SER occurs */
+			    FIELD_PREP(VOW_ATF_VOW_CTRL_BIT, 26),
+		.sch_ctrl = VOW_SCH_APPLY_CTRL |
+			    FIELD_PREP(VOW_SCH_TYPE, VOW_SCH_TYPE_FOLLOW_POLICY) |
+			    FIELD_PREP(VOW_SCH_POLICY, VOW_SCH_POLICY_SRR),
+	};
+
+	if (atf_en)
+		f.ctrl |= VOW_FEATURE_WATF_EN | VOW_FEATURE_ATF_EN;
+
+	return f;
+}
+
 static inline void *
 mt76_connac_txwi_to_txp(struct mt76_dev *dev, struct mt76_txwi_cache *t)
 {
@@ -363,6 +514,20 @@ static inline u8 mt76_connac_spe_idx(u8 antenna_mask)
 		return 0;
 
 	return ant_to_spe[antenna_mask];
+}
+
+static inline void
+mt76_connac_get_status_freq_info(struct mt76_rx_status *status, u8 chfreq)
+{
+	if (chfreq > 180) {
+		status->band = NL80211_BAND_6GHZ;
+		chfreq = (chfreq - 181) * 4 + 1;
+	} else if (chfreq > 14) {
+		status->band = NL80211_BAND_5GHZ;
+	} else {
+		status->band = NL80211_BAND_2GHZ;
+	}
+	status->freq = ieee80211_channel_to_frequency(chfreq, status->band);
 }
 
 static inline void mt76_connac_irq_enable(struct mt76_dev *dev, u32 mask)
@@ -481,6 +646,8 @@ void mt76_connac2_mac_decode_he_radiotap(struct mt76_dev *dev,
 					 __le32 *rxv, u32 mode);
 int mt76_connac2_reverse_frag0_hdr_trans(struct ieee80211_vif *vif,
 					 struct sk_buff *skb, u16 hdr_offset);
+void mt76_connac_get_rx_freq_info(struct mt76_phy *mphy,
+				  struct mt76_rx_status *status, u8 chfreq);
 int mt76_connac2_mac_fill_rx_rate(struct mt76_dev *dev,
 				  struct mt76_rx_status *status,
 				  struct ieee80211_supported_band *sband,

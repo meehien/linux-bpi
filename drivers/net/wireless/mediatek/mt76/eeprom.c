@@ -37,7 +37,7 @@ static int mt76_get_of_eeprom_data(struct mt76_dev *dev, void *eep, int len)
 
 int mt76_get_of_data_from_mtd(struct mt76_dev *dev, void *eep, int offset, int len)
 {
-#ifdef CONFIG_MTD
+#if IS_REACHABLE(CONFIG_MTD)
 	struct device_node *np = dev->dev->of_node;
 	struct mtd_info *mtd;
 	const __be32 *list;
@@ -63,14 +63,14 @@ int mt76_get_of_data_from_mtd(struct mt76_dev *dev, void *eep, int offset, int l
 	if (!part)
 		part = np->name;
 
-	mtd = get_mtd_device_nm(part);
-	if (IS_ERR(mtd)) {
-		ret =  PTR_ERR(mtd);
+	if (size <= sizeof(*list)) {
+		ret = -EINVAL;
 		goto out_put_node;
 	}
 
-	if (size <= sizeof(*list)) {
-		ret = -EINVAL;
+	mtd = get_mtd_device_nm(part);
+	if (IS_ERR(mtd)) {
+		ret =  PTR_ERR(mtd);
 		goto out_put_node;
 	}
 
@@ -170,16 +170,72 @@ static int mt76_get_of_eeprom(struct mt76_dev *dev, void *eep, int len)
 	return mt76_get_of_data_from_nvmem(dev, eep, "eeprom", len);
 }
 
+static bool
+mt76_macaddr_taken(struct mt76_phy *phy)
+{
+	struct mt76_dev *dev = phy->dev;
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(dev->phys); i++) {
+		struct mt76_phy *other = dev->phys[i];
+
+		if (!other || other == phy)
+			continue;
+
+		if (ether_addr_equal(other->macaddr, phy->macaddr))
+			return true;
+	}
+
+	return false;
+}
+
+static void
+mt76_macaddr_deduplicate(struct mt76_phy *phy)
+{
+	int i;
+
+	if (!mt76_macaddr_taken(phy))
+		return;
+
+	phy->macaddr[0] |= 2;
+	phy->macaddr[0] ^= BIT(7);
+	if (phy->band_idx == MT_BAND2)
+		phy->macaddr[0] ^= BIT(6);
+
+	for (i = 0; i < ARRAY_SIZE(phy->dev->phys) && mt76_macaddr_taken(phy); i++)
+		phy->macaddr[5]++;
+}
+
 int
 mt76_eeprom_override(struct mt76_phy *phy)
 {
 	struct mt76_dev *dev = phy->dev;
 	struct device_node *np = dev->dev->of_node;
-	int err;
+	bool found_mac = false;
+	u32 reg;
+	int ret;
 
-	err = of_get_mac_address(np, phy->macaddr);
-	if (err == -EPROBE_DEFER)
-		return err;
+	for_each_child_of_node_scoped(np, band_np) {
+		ret = of_property_read_u32(band_np, "reg", &reg);
+		if (ret)
+			continue;
+
+		if (reg != phy->band_idx)
+			continue;
+
+		ret = of_get_mac_address(band_np, phy->macaddr);
+		if (ret == -EPROBE_DEFER)
+			return ret;
+
+		found_mac = !ret;
+		break;
+	}
+
+	if (!found_mac) {
+		ret = of_get_mac_address(np, phy->macaddr);
+		if (ret == -EPROBE_DEFER)
+			return ret;
+	}
 
 	if (!is_valid_ether_addr(phy->macaddr)) {
 		eth_random_addr(phy->macaddr);
@@ -187,6 +243,8 @@ mt76_eeprom_override(struct mt76_phy *phy)
 			 "Invalid MAC address, using random address %pM\n",
 			 phy->macaddr);
 	}
+
+	mt76_macaddr_deduplicate(phy);
 
 	return 0;
 }

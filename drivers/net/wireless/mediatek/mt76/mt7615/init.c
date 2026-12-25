@@ -21,19 +21,20 @@ static ssize_t mt7615_thermal_show_temp(struct device *dev,
 {
 	struct mt7615_dev *mdev = dev_get_drvdata(dev);
 	int temperature;
+	int ret;
 
 	if (!mt7615_wait_for_mcu_init(mdev))
 		return 0;
 
 	mt7615_mutex_acquire(mdev);
-	temperature = mt7615_mcu_get_temperature(mdev);
+	ret = mt7615_mcu_get_temperature(mdev, &temperature);
 	mt7615_mutex_release(mdev);
 
-	if (temperature < 0)
-		return temperature;
+	if (ret)
+		return ret;
 
 	/* display in millidegree celcius */
-	return sprintf(buf, "%u\n", temperature * 1000);
+	return sprintf(buf, "%d\n", temperature * 1000);
 }
 
 static SENSOR_DEVICE_ATTR(temp1_input, 0444, mt7615_thermal_show_temp,
@@ -200,6 +201,12 @@ mt7615_check_offload_capability(struct mt7615_dev *dev)
 				   WIPHY_FLAG_HAS_REMAIN_ON_CHANNEL |
 				   NL80211_FEATURE_P2P_GO_CTWIN |
 				   NL80211_FEATURE_P2P_GO_OPPPS;
+		/*
+		 * On SDIO the firmware ends a hw scan with a random source
+		 * address at once, with no results.
+		 */
+		if (mt76_is_sdio(&dev->mt76))
+			wiphy->features &= ~NL80211_FEATURE_SCAN_RANDOM_MAC_ADDR;
 	} else {
 		dev->ops->hw_scan = NULL;
 		dev->ops->cancel_hw_scan = NULL;
