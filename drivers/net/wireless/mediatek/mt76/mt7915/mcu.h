@@ -6,6 +6,11 @@
 
 #include "../mt76_connac_mcu.h"
 
+/* host flag: an L1 SER frees every template and the L1 work uploads it again */
+#define MT7915_MCU_CMD_BCN_TEMPLATE	BIT(21)
+/* host flag: the pending reset that refuses an L1 trigger takes its place */
+#define MT7915_MCU_CMD_L1_TRIGGER	BIT(22)
+
 enum {
 	MCU_ATE_SET_TRX = 0x1,
 	MCU_ATE_SET_FREQ_OFFSET = 0xa,
@@ -60,8 +65,23 @@ struct mt7915_mcu_ps_notify {
 	u8 wtbl_lower;
 	u8 ps_bit;
 	u8 wtbl_higher;
+	u8 limit;
+} __packed;
+
+struct mt7915_mcu_ps_notify_v2 {
+	struct mt76_connac2_mcu_rxd_hdr rxd;
+
+	__le16 wtbl_lower;
+	__le16 wtbl_higher;
+	__le16 limit;
+	u8 ps_bit;
 	u8 rsv;
 } __packed;
+
+enum {
+	MT7915_PS_LIMIT_TWT_MANY = 0x08,
+	MT7915_PS_LIMIT_TWT = 0x80,
+};
 
 struct mt7915_mcu_rdd_report {
 	struct mt76_connac2_mcu_rxd_hdr rxd;
@@ -287,6 +307,7 @@ enum {
 	MCU_WA_PARAM_PDMA_RX = 0x04,
 	MCU_WA_PARAM_CPU_UTIL = 0x0b,
 	MCU_WA_PARAM_RED = 0x0e,
+	MCU_WA_PARAM_WED_VERSION = 0x32,
 	MCU_WA_PARAM_RED_SETTING = 0x40,
 };
 

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause-Clear
 /* Copyright (C) 2023 MediaTek Inc. */
 
+#include <linux/math64.h>
 #include "mt792x.h"
 
 static void
@@ -49,11 +50,12 @@ int mt792x_tx_stats_show(struct seq_file *file, void *data)
 
 	seq_puts(file, "Tx MSDU stat:\n");
 	for (i = 0; i < ARRAY_SIZE(mib->tx_amsdu); i++) {
-		seq_printf(file, "AMSDU pack count of %d MSDU in TXD: %8d ",
+		seq_printf(file, "AMSDU pack count of %d MSDU in TXD: %8llu ",
 			   i + 1, mib->tx_amsdu[i]);
 		if (mib->tx_amsdu_cnt)
-			seq_printf(file, "(%3d%%)\n",
-				   mib->tx_amsdu[i] * 100 / mib->tx_amsdu_cnt);
+			seq_printf(file, "(%3llu%%)\n",
+				   div64_u64(mib->tx_amsdu[i] * 100,
+					     mib->tx_amsdu_cnt));
 		else
 			seq_puts(file, "\n");
 	}
@@ -166,3 +168,37 @@ int mt792x_pm_idle_timeout_get(void *data, u64 *val)
 	return 0;
 }
 EXPORT_SYMBOL_GPL(mt792x_pm_idle_timeout_get);
+
+/* send one perf_ind carrying the written value in every tx/rx byte field */
+int mt792x_perf_ind_trig(void *data, u64 val)
+{
+	struct mt76_dev *mdev = data;
+	struct mt792x_dev *dev = container_of(mdev, struct mt792x_dev, mt76);
+
+	return mt792x_perf_ind_trigger(dev, val);
+}
+EXPORT_SYMBOL_GPL(mt792x_perf_ind_trig);
+
+int mt792x_perf_ind_enable_get(void *data, u64 *val)
+{
+	struct mt76_dev *mdev = data;
+	struct mt792x_dev *dev = container_of(mdev, struct mt792x_dev, mt76);
+
+	*val = dev->perf.enabled;
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(mt792x_perf_ind_enable_get);
+
+int mt792x_perf_ind_enable_set(void *data, u64 val)
+{
+	struct mt76_dev *mdev = data;
+	struct mt792x_dev *dev = container_of(mdev, struct mt792x_dev, mt76);
+
+	dev->perf.enabled = !!val;
+	if (dev->perf.enabled)
+		mt792x_perf_ind_resched(dev);
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(mt792x_perf_ind_enable_set);
