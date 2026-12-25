@@ -29,7 +29,8 @@ static const struct pci_device_id mt7996_hif_device_table[] = {
 	{ },
 };
 
-static struct mt7996_hif *mt7996_pci_get_hif2(u32 idx)
+static struct mt7996_hif *mt7996_pci_get_hif2(u32 idx,
+					      struct device **hif_dev)
 {
 	struct mt7996_hif *hif;
 	u32 val;
@@ -42,7 +43,7 @@ static struct mt7996_hif *mt7996_pci_get_hif2(u32 idx)
 		if (val != idx)
 			continue;
 
-		get_device(hif->dev);
+		*hif_dev = get_device(hif->dev);
 		goto out;
 	}
 	hif = NULL;
@@ -53,19 +54,15 @@ out:
 	return hif;
 }
 
-static void mt7996_put_hif2(struct mt7996_hif *hif)
-{
-	if (!hif)
-		return;
-
-	put_device(hif->dev);
-}
-
-static struct mt7996_hif *mt7996_pci_init_hif2(struct pci_dev *pdev)
+static struct mt7996_hif *mt7996_pci_init_hif2(struct pci_dev *pdev,
+					       struct device **hif_dev)
 {
 	struct pci_dev *tmp_pdev;
+	u32 idx;
 
-	hif_idx++;
+	spin_lock_bh(&hif_lock);
+	idx = ++hif_idx;
+	spin_unlock_bh(&hif_lock);
 
 	tmp_pdev = pci_get_device(PCI_VENDOR_ID_MEDIATEK, MT7996_DEVICE_ID_2, NULL);
 	if (!tmp_pdev)
@@ -76,17 +73,17 @@ static struct mt7996_hif *mt7996_pci_init_hif2(struct pci_dev *pdev)
 		return NULL;
 	pci_dev_put(tmp_pdev);
 
-	writel(hif_idx | MT_PCIE_RECOG_ID_SEM,
+	writel(idx | MT_PCIE_RECOG_ID_SEM,
 	       pcim_iomap_table(pdev)[0] + MT_PCIE_RECOG_ID);
 
-	return mt7996_pci_get_hif2(hif_idx);
+	return mt7996_pci_get_hif2(idx, hif_dev);
 }
 
 static int mt7996_pci_hif2_probe(struct pci_dev *pdev)
 {
 	struct mt7996_hif *hif;
 
-	hif = devm_kzalloc_obj(&pdev->dev, *hif);
+	hif = devm_kzalloc(&pdev->dev, sizeof(*hif), GFP_KERNEL);
 	if (!hif)
 		return -ENOMEM;
 
@@ -143,7 +140,7 @@ static int mt7996_pci_probe(struct pci_dev *pdev,
 
 	mdev = &dev->mt76;
 	mt7996_wfsys_reset(dev);
-	hif2 = mt7996_pci_init_hif2(pdev);
+	hif2 = mt7996_pci_init_hif2(pdev, &dev->hif2_dev);
 	dev->hif2 = hif2;
 
 	mt76_npu_init(mdev, pci_resource_start(pdev, 0),
@@ -215,8 +212,6 @@ free_hif2_wed_irq_vector:
 			pci_free_irq_vectors(hif2_dev);
 	}
 free_hif2:
-	if (dev->hif2)
-		put_device(dev->hif2->dev);
 	devm_free_irq(mdev->dev, irq, dev);
 free_wed_or_irq_vector:
 	if (mtk_wed_device_active(&dev->mt76.mmio.wed))
@@ -224,6 +219,7 @@ free_wed_or_irq_vector:
 	else
 		pci_free_irq_vectors(pdev);
 free_device:
+	put_device(dev->hif2_dev);
 	mt76_free_device(&dev->mt76);
 
 	return ret;
@@ -233,18 +229,22 @@ static void mt7996_hif_remove(struct pci_dev *pdev)
 {
 	struct mt7996_hif *hif = pci_get_drvdata(pdev);
 
+	spin_lock_bh(&hif_lock);
 	list_del(&hif->list);
+	spin_unlock_bh(&hif_lock);
 }
 
 static void mt7996_pci_remove(struct pci_dev *pdev)
 {
 	struct mt76_dev *mdev;
 	struct mt7996_dev *dev;
+	struct device *hif2_dev;
 
 	mdev = pci_get_drvdata(pdev);
 	dev = container_of(mdev, struct mt7996_dev, mt76);
-	mt7996_put_hif2(dev->hif2);
+	hif2_dev = dev->hif2_dev;
 	mt7996_unregister_device(dev);
+	put_device(hif2_dev);
 }
 
 struct pci_driver mt7996_hif_driver = {

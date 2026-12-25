@@ -45,6 +45,8 @@ int mt76x2u_set_channel(struct mt76_phy *mphy)
 	mt76x2_mac_resume(dev);
 
 	mt76x02_pre_tbtt_enable(dev, true);
+	ieee80211_queue_delayed_work(mt76_hw(dev), &dev->mphy.mac_work,
+				     MT_MAC_WORK_INTERVAL);
 
 	return err;
 }
@@ -82,7 +84,7 @@ mt76x2u_config(struct ieee80211_hw *hw, int radio_idx, u32 changed)
 	mutex_unlock(&dev->mt76.mutex);
 
 	if (changed & IEEE80211_CONF_CHANGE_CHANNEL)
-		mt76_update_channel(&dev->mphy);
+		mt76x02_change_channel(dev);
 
 	return err;
 }

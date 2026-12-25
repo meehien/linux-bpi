@@ -28,10 +28,6 @@ static void mt76_scan_phy_complete(struct mt76_phy *phy, bool abort)
 
 	clear_bit(MT76_SCANNING, &phy->state);
 
-	/* Re-program the operating channel even when the scan never left it:
-	 * any channel set during the scan ran with MT76_SCANNING held, which
-	 * left DFS radar detection disabled
-	 */
 	if (phy->main_chandef.chan &&
 	    !test_bit(MT76_MCU_RESET, &dev->phy.state)) {
 		bool offchannel = phy->offchannel;
@@ -47,7 +43,7 @@ static void mt76_scan_phy_complete(struct mt76_phy *phy, bool abort)
 		 */
 		phy->offchannel = false;
 	}
-	mt76_put_vif_phy_link(phy, dev->scan.vif, phy->scan.mlink);
+	mt76_release_vif_phy_link(phy, dev->scan.vif, phy->scan.mlink);
 	memset(&phy->scan, 0, sizeof(phy->scan));
 
 	clear_bit(phy->band_idx, &dev->scan.phy_mask);
@@ -67,26 +63,20 @@ void mt76_abort_scan(struct mt76_dev *dev)
 	struct mt76_phy *phy;
 	int i;
 
+	lockdep_assert_wiphy(dev->hw->wiphy);
+
+	mutex_lock(&dev->mutex);
 	for (i = 0; i < ARRAY_SIZE(dev->phys); i++) {
 		phy = dev->phys[i];
-		if (!phy)
+		if (!phy || !mt76_phy_scanning(phy))
 			continue;
 
 		spin_lock_bh(&dev->scan_lock);
 		phy->scan.beacon_wait = false;
 		spin_unlock_bh(&dev->scan_lock);
 
-		disable_delayed_work_sync(&phy->scan_work);
-	}
-
-	mutex_lock(&dev->mutex);
-	for (i = 0; i < ARRAY_SIZE(dev->phys); i++) {
-		phy = dev->phys[i];
-		if (!phy)
-			continue;
-
+		wiphy_delayed_work_cancel(phy->hw->wiphy, &phy->scan_work);
 		mt76_scan_phy_complete(phy, true);
-		enable_delayed_work(&phy->scan_work);
 	}
 	mutex_unlock(&dev->mutex);
 }
@@ -157,7 +147,7 @@ void mt76_scan_rx_beacon(struct mt76_phy *phy, struct ieee80211_channel *chan)
 		goto out;
 
 	phy->scan.beacon_received = true;
-	ieee80211_queue_delayed_work(phy->hw, &phy->scan_work, 0);
+	wiphy_delayed_work_queue(phy->hw->wiphy, &phy->scan_work, 0);
 
 out:
 	spin_unlock(&dev->scan_lock);
@@ -175,7 +165,7 @@ static int mt76_scan_next_chan_idx(struct mt76_phy *phy)
 	return -1;
 }
 
-void mt76_scan_work(struct work_struct *work)
+void mt76_scan_work(struct wiphy *wiphy, struct wiphy_work *work)
 {
 	struct mt76_phy *phy = container_of(work, struct mt76_phy,
 					    scan_work.work);
@@ -247,7 +237,7 @@ out:
 			         msecs_to_jiffies(req->duration +
 						  (req->duration >> 5)));
 
-	ieee80211_queue_delayed_work(phy->hw, &phy->scan_work, duration);
+	wiphy_delayed_work_queue(phy->hw->wiphy, &phy->scan_work, duration);
 }
 
 int mt76_hw_scan(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
@@ -276,7 +266,8 @@ int mt76_hw_scan(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 	}
 
 	for_each_set_bit(i, &phy_mask, ARRAY_SIZE(dev->phys)) {
-		if (dev->phys[i]->roc_vif) {
+		if (dev->phys[i]->roc_vif ||
+		    mt76_phy_csa_active(dev->phys[i])) {
 			ret = -EBUSY;
 			goto out;
 		}
@@ -302,7 +293,7 @@ int mt76_hw_scan(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 	for_each_set_bit(i, &phy_mask, ARRAY_SIZE(dev->phys)) {
 		phy = dev->phys[i];
 		set_bit(MT76_SCANNING, &phy->state);
-		ieee80211_queue_delayed_work(phy->hw, &phy->scan_work, 0);
+		wiphy_delayed_work_queue(phy->hw->wiphy, &phy->scan_work, 0);
 	}
 
 	goto out;
