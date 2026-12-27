@@ -904,10 +904,50 @@ mt7996_unregister_phy(struct mt7996_phy *phy)
 		mt76_led_cleanup(phy->mt76);
 }
 
+/* The ROM patch switches these pads to mode 1, and the WFSYS reset does not
+ * switch them back. If they are left like this, the next ROM patch does not
+ * set up A-die 0, and the firmware asserts on the first channel switch.
+ *
+ * The values are the ones a BE14 card has after a power cycle.
+ */
+static void mt7996_reset_pad_mode(struct mt7996_dev *dev)
+{
+	static const struct {
+		u32 reg;
+		u32 mask;
+		u32 val;
+	} pads[] = {
+		/* GPIO 23 */
+		{ MT_CBTOP_PINMUX_320, GENMASK(31, 28), 0x00000000 },
+		/* GPIO 35-40 */
+		{ MT_CBTOP_PINMUX(0), GENMASK(31, 12), 0x22222000 },
+		{ MT_CBTOP_PINMUX(1), GENMASK(3, 0),   0x00000002 },
+		/* GPIO 49-54 */
+		{ MT_CBTOP_PINMUX(2), GENMASK(27, 4),  0x02222220 },
+		/* GPIO 63-68 */
+		{ MT_CBTOP_PINMUX(3), GENMASK(31, 28), 0x20000000 },
+		{ MT_CBTOP_PINMUX(4), GENMASK(19, 0),  0x00022222 },
+	};
+	int i;
+
+	/* leave the pads alone unless all of them are in mode 1 */
+	for (i = 0; i < ARRAY_SIZE(pads); i++)
+		if ((mt76_rr(dev, pads[i].reg) & pads[i].mask) !=
+		    (pads[i].mask & 0x11111111))
+			return;
+
+	dev_info(dev->mt76.dev,
+		 "pads still in the mode of the last firmware, resetting them\n");
+	for (i = 0; i < ARRAY_SIZE(pads); i++)
+		mt76_rmw(dev, pads[i].reg, pads[i].mask, pads[i].val);
+}
+
 void mt7996_wfsys_reset(struct mt7996_dev *dev)
 {
 	if (!is_mt7990(&dev->mt76)) {
 		mt76_set(dev, MT_WF_SUBSYS_RST, 0x1);
+		if (is_mt7996(&dev->mt76))
+			mt7996_reset_pad_mode(dev);
 		msleep(20);
 
 		mt76_clear(dev, MT_WF_SUBSYS_RST, 0x1);
