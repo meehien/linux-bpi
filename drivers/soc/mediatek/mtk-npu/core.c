@@ -54,6 +54,9 @@
 
 /* netsys TDMA and the PSE output queue in front of it (port 10) */
 #define NPU_PHYS_BASE			0x09100000
+/* bit 6 spreads the frames over all four TDMA RX rings, 0 after a reset */
+#define NETSYS_TDMA_RX_CFG		0x162c
+#define NETSYS_TDMA_RX_ALL_RINGS	BIT(6)
 #define TDMA_TX_BASE			0x6000
 #define TDMA_RX_BASE(r)			(0x6100 + 0x10 * (r))
 #define TDMA_RX_CNT(r)			(0x6104 + 0x10 * (r))
@@ -1031,6 +1034,10 @@ static void npu_dma_stop(struct mtk_npu *n)
 			dev_err(n->dev, "%u pages stay in PSE port 10 and are lost to all ports: reboot soon\n",
 				oq);
 		stuck |= !idle;
+
+		/* the next program may serve ring 0 alone */
+		npu_netsys_rmw(n, NETSYS_TDMA_RX_CFG,
+			       NETSYS_TDMA_RX_ALL_RINGS, 0);
 	}
 
 	WRITE_ONCE(n->dma_stuck, stuck);
