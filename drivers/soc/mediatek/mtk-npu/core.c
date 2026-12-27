@@ -645,9 +645,23 @@ static int npu_mem_show(struct seq_file *s, void *data)
 	struct mtk_npu *n = s->private;
 	u32 off = READ_ONCE(n->mem_off), words = READ_ONCE(n->mem_words);
 	u32 i;
+	int ret;
 
-	if (!n->powered || !npu_mem_valid(off, words))
+	if (!npu_mem_valid(off, words))
 		return -EINVAL;
+
+	/*
+	 * The TCMs belong to the cores: a read may never complete while the
+	 * core is held in reset, and that takes the whole system down. The
+	 * lock keeps the cores from being stopped or booted meanwhile.
+	 */
+	ret = mutex_lock_interruptible(&n->ctl);
+	if (ret)
+		return ret;
+	if (!n->running) {
+		mutex_unlock(&n->ctl);
+		return -ENODEV;
+	}
 
 	for (i = 0; i < words; i++) {
 		if (!(i % 4))
@@ -655,6 +669,7 @@ static int npu_mem_show(struct seq_file *s, void *data)
 		seq_printf(s, " %08x", npu_read(off + 4 * i));
 	}
 	seq_putc(s, '\n');
+	mutex_unlock(&n->ctl);
 
 	return 0;
 }
