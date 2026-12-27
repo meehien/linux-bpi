@@ -1492,6 +1492,10 @@ void mtk_stats_update_mac(struct mtk_mac *mac)
 	struct mtk_hw_stats *hw_stats = mac->hw_stats;
 	struct mtk_eth *eth = mac->hw;
 
+	/* A block that is held in reset never answers, and the CPU hangs */
+	if (test_bit(MTK_RESETTING, &eth->state))
+		return;
+
 	u64_stats_update_begin(&hw_stats->syncp);
 
 	if (MTK_HAS_CAPS(eth->soc->caps, MTK_SOC_MT7628)) {
@@ -1600,7 +1604,7 @@ void mtk_fe_drop_update(struct mtk_eth *eth)
 	int i, n = mtk_fe_drop_count(eth);
 
 	spin_lock_bh(&eth->fe_drop_lock);
-	for (i = 0; i < n; i++)
+	for (i = 0; i < n && !test_bit(MTK_RESETTING, &eth->state); i++)
 		eth->fe_drop[i] += mtk_r32(eth, mtk_fe_drop_regs[i].reg);
 	spin_unlock_bh(&eth->fe_drop_lock);
 }
@@ -8169,6 +8173,17 @@ static void mtk_pending_work(struct work_struct *work)
 
 	rtnl_lock();
 	set_bit(MTK_RESETTING, &eth->state);
+
+	/* wait for those that still read the counters */
+	for (i = 0; i < MTK_MAX_DEVS; i++) {
+		if (!eth->mac[i] || !eth->mac[i]->hw_stats)
+			continue;
+
+		spin_lock_bh(&eth->mac[i]->hw_stats->stats_lock);
+		spin_unlock_bh(&eth->mac[i]->hw_stats->stats_lock);
+	}
+	spin_lock_bh(&eth->fe_drop_lock);
+	spin_unlock_bh(&eth->fe_drop_lock);
 
 	mtk_prepare_for_reset(eth);
 	mtk_wed_fe_reset();
