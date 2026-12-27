@@ -285,6 +285,7 @@ mtk_wed_get_reserved_memory_region(struct mtk_wed_hw *hw, const char *name,
 {
 	const char *fallback_phandle = mtk_wed_region_fallback_phandle(name);
 	struct resource res;
+	void __iomem *addr;
 	int ret;
 
 	ret = mtk_wed_get_region_resource(hw->node, name,
@@ -292,11 +293,17 @@ mtk_wed_get_reserved_memory_region(struct mtk_wed_hw *hw, const char *name,
 	if (ret)
 		return 0;
 
+	/* mapped before: shared by the WO cores, or this core is attached again */
+	if (region->addr && region->phy_addr == res.start)
+		return 0;
+
+	addr = devm_ioremap(hw->dev, res.start, resource_size(&res));
+	if (!addr)
+		return -ENOMEM;
+
 	region->phy_addr = res.start;
 	region->size = resource_size(&res);
-	region->addr = devm_ioremap_resource(hw->dev, &res);
-	if (IS_ERR(region->addr))
-		return PTR_ERR(region->addr);
+	region->addr = addr;
 
 	return 0;
 }
