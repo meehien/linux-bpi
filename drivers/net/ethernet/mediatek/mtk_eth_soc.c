@@ -7791,6 +7791,12 @@ static int mtk_hw_init(struct mtk_eth *eth, bool reset)
 
 	msleep(100);
 
+	/* The MDIO controller is in one of the blocks that are held in reset,
+	 * and the PHYs of a switch are polled all the time.
+	 */
+	if (reset && eth->mii_bus)
+		mutex_lock(&eth->mii_bus->mdio_lock);
+
 	if (reset)
 		mtk_hw_warm_reset(eth);
 	else
@@ -7799,6 +7805,9 @@ static int mtk_hw_init(struct mtk_eth *eth, bool reset)
 	/* No MT7628/88 support yet */
 	if (reset && !MTK_HAS_CAPS(eth->soc->caps, MTK_SOC_MT7628))
 		mtk_mdio_config(eth);
+
+	if (reset && eth->mii_bus)
+		mutex_unlock(&eth->mii_bus->mdio_lock);
 
 	if (mtk_is_netsys_v3_or_greater(eth)) {
 		/* Set FE to PDMAv2 if necessary */
