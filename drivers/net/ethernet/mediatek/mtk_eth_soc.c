@@ -7666,37 +7666,64 @@ out:
  * leads to the frame engine reset: a hung TDMA stopped nothing but the traffic
  * steered to TOPS (measured on MT7988: a TX hang left WAN and LAN working for
  * 50 minutes), while the reset drops every port and resets WED under the Wi-Fi
- * driver. The answer is to steer nothing more to TOPS; the TOPS program (or a
- * reboot) resets the TDMA.
+ * driver. The answer is to steer nothing more to TOPS and to tell the driver of
+ * the TOPS cores, which empties PSE port 10 and restarts the program.
  *
  * TX hung: TX busy and no progress while descriptors are pending, TX busy with
  * TX disabled, or the TX coherence error. RX hung: frames for port 10 waiting
- * in the PSE and no RX ring index moving. Three checks in a row (3 s).
+ * in the PSE and no RX ring index moving for 10 ms on top of the second since
+ * the last check (the indices wrap, so two samples alone can match by chance).
+ * The queue may grow meanwhile. Three checks in a row (3 s).
  */
+static u32 mtk_tdma_rx_drx(struct mtk_eth *eth)
+{
+	u32 drx = 0;
+	int i;
+
+	for (i = 0; i < 4; i++)
+		drx |= (mtk_r32(eth, MTK_TDMA_RX_DRX(i)) & 0xff) << (8 * i);
+
+	return drx;
+}
+
 static void mtk_hw_check_tdma_hang(struct mtk_eth *eth)
 {
 	const struct mtk_reg_map *reg_map = eth->soc->reg_map;
-	u32 glo, dtx, ctx, sta, oq, drx = 0;
+	u32 glo, dtx, ctx, sta, oq, drx;
 	bool tx, rx;
 	int i;
 
-	if (!mtk_r32(eth, MTK_TDMA_TX_BASE) && !mtk_r32(eth, MTK_TDMA_RX_BASE(0)))
+	if (!mtk_r32(eth, MTK_TDMA_TX_BASE) && !mtk_r32(eth, MTK_TDMA_RX_BASE(0))) {
+		/* a frame engine reset cleared it, or nobody set it up */
+		eth->reset.tdma_tx_hang_count = 0;
+		eth->reset.tdma_rx_hang_count = 0;
+		eth->reset.tdma_hung = false;
 		return;
+	}
 
 	glo = mtk_r32(eth, MTK_TDMA_GLO_CFG);
 	dtx = mtk_r32(eth, MTK_TDMA_TX_DTX);
 	ctx = mtk_r32(eth, MTK_TDMA_TX_CTX);
 	sta = mtk_r32(eth, MTK_TDMA_INT_STA);
 	oq = mtk_r32(eth, MTK_PSE_OQ_STA_P10(reg_map)) & MTK_PSE_OQ_P10_PAGES;
-	for (i = 0; i < 4; i++)
-		drx |= (mtk_r32(eth, MTK_TDMA_RX_DRX(i)) & 0xff) << (8 * i);
+	drx = mtk_tdma_rx_drx(eth);
 
 	tx = (glo & MTK_TDMA_TX_BUSY) &&
 	     ((dtx == eth->reset.tdma_dtx && dtx != ctx) ||
 	      !(glo & MTK_TDMA_TX_EN) || (sta & MTK_TDMA_TX_COHERENT));
-	rx = oq && oq == eth->reset.tdma_oq && drx == eth->reset.tdma_drx;
+	rx = oq && drx == eth->reset.tdma_drx;
+	for (i = 0; rx && i < 5; i++) {
+		usleep_range(2000, 2500);
+		/* a reset that began meanwhile: do not touch the registers */
+		if (test_bit(MTK_RESETTING, &eth->state))
+			return;
+		rx = drx == mtk_tdma_rx_drx(eth) &&
+		     (mtk_r32(eth, MTK_PSE_OQ_STA_P10(reg_map)) & MTK_PSE_OQ_P10_PAGES);
+	}
+	/* a reset that began meanwhile explains anything seen here */
+	if (test_bit(MTK_RESETTING, &eth->state))
+		return;
 	eth->reset.tdma_dtx = dtx;
-	eth->reset.tdma_oq = oq;
 	eth->reset.tdma_drx = drx;
 
 	eth->reset.tdma_tx_hang_count = tx ? min(eth->reset.tdma_tx_hang_count + 1, 3) : 0;
@@ -7710,6 +7737,7 @@ static void mtk_hw_check_tdma_hang(struct mtk_eth *eth)
 			"TDMA %s hung (GLO_CFG 0x%08x INT_STA 0x%08x DTX %u CTX %u, port 10 queue %u pages, DRX 0x%08x): TOPS steering off, no frame engine reset\n",
 			eth->reset.tdma_tx_hang_count >= 3 ? "TX" : "RX", glo, sta,
 			dtx, ctx, oq, drx);
+		mtk_tops_notify(MTK_TOPS_TDMA_HUNG);
 	} else if (!tx && !rx && eth->reset.tdma_hung) {
 		eth->reset.tdma_hung = false;
 		dev_info(eth->dev, "TDMA no longer hung\n");
@@ -8228,6 +8256,17 @@ static void mtk_pending_work(struct work_struct *work)
 	spin_lock_bh(&eth->fe_drop_lock);
 	spin_unlock_bh(&eth->fe_drop_lock);
 
+	/* The reset takes the TDMA down under the TOPS program. Entries that
+	 * still go to TOPS would then fill the PSE buffers all ports share, and
+	 * the program does not notice the reset. Steering ends here and is
+	 * refused until the reset is over; the driver of the TOPS cores
+	 * stops them now and starts them again after the reset.
+	 */
+	if (mtk_is_netsys_v3_or_greater(eth)) {
+		mtk_ppe_tops_consumer(false);
+		mtk_tops_notify(MTK_TOPS_FE_RESET);
+	}
+
 	mtk_prepare_for_reset(eth);
 	mtk_wed_fe_reset();
 	/* Run again reset preliminary configuration in order to avoid any
@@ -8267,6 +8306,9 @@ static void mtk_pending_work(struct work_struct *work)
 	mtk_fe_ppe_link_down(eth, false);
 
 	clear_bit(MTK_RESETTING, &eth->state);
+
+	if (mtk_is_netsys_v3_or_greater(eth))
+		mtk_tops_notify(MTK_TOPS_FE_RESET_DONE);
 
 	mtk_wed_fe_reset_complete();
 
@@ -9844,6 +9886,9 @@ static void mtk_remove(struct platform_device *pdev)
 	 * before the clocks go off and the netdevs are freed.
 	 */
 	cancel_delayed_work_sync(&eth->stats_work);
+
+	/* the TOPS cores stop using the TDMA before its clocks go off */
+	mtk_ppe_tops_detach(eth);
 
 	/* stop all devices to make sure that dma is properly shut down */
 	for (i = 0; i < MTK_MAX_DEVS; i++) {

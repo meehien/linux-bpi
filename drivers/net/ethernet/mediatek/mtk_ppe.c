@@ -960,6 +960,9 @@ static bool mtk_tops_live;
 static struct mtk_eth *mtk_tops_eth;
 static struct mtk_eth *mtk_tops_dev;	/* the netsys v3 frame engine, for mtk-npu */
 static DEFINE_MUTEX(mtk_tops_lock);
+static BLOCKING_NOTIFIER_HEAD(mtk_tops_chain);
+static bool mtk_tops_fe_gone = true;	/* the last event was MTK_TOPS_FE_RESET */
+static DEFINE_MUTEX(mtk_tops_event_lock);	/* the events and mtk_tops_fe_gone */
 
 static bool mtk_foe_entry_has_mac(struct mtk_eth *eth, struct mtk_foe_entry *e,
 				  const u8 *mac)
@@ -1039,12 +1042,10 @@ static bool mtk_foe_entry_tops_match(struct mtk_eth *eth,
  * packet no longer shows after NAT (the AQM on TOPS shares the uplink per
  * device first). Going back, tops_entry is cleared again.
  */
-static void mtk_foe_entry_tops_set(struct mtk_eth *eth, struct mtk_foe_entry *e,
+static void mtk_foe_entry_tops_set(struct mtk_foe_entry *e,
+				   struct mtk_foe_mac_info *l2, int type,
 				   u16 tport)
 {
-	struct mtk_foe_mac_info *l2 = mtk_foe_entry_l2(eth, e);
-	int type = mtk_get_ib1_pkt_type(eth, e->ib1);
-
 	l2->tinfo &= ~MTK_FOE_TINFO_TOPS_ENTRY;
 	if (tport == MTK_FOE_TPORT_TOPS &&
 	    (type == MTK_PPE_PKT_TYPE_IPV4_HNAPT ||
@@ -1059,17 +1060,27 @@ static void mtk_foe_entry_tops_set(struct mtk_eth *eth, struct mtk_foe_entry *e,
  * The hardware copy of a selected entry goes to TOPS. Only the table entry
  * changes: the driver's own copy keeps the normal TPORT, so an entry rebinds
  * the normal way once steering is off and the entry was invalidated.
+ *
+ * The ib1 of hwe is not written yet and may still name another packet type:
+ * the layout comes from entry, whose data hwe already holds.
  */
 static void mtk_foe_entry_tops_steer(struct mtk_eth *eth,
+				     struct mtk_foe_entry *entry,
 				     struct mtk_foe_entry *hwe)
 {
-	if (!READ_ONCE(eth->tops_steer) || !READ_ONCE(mtk_tops_live) ||
+	unsigned long l2_ofs;
+
+	/* pairs with the release in mtk_ppe_tops_steer_set(): tops_sel is valid */
+	if (!smp_load_acquire(&eth->tops_steer) || !READ_ONCE(mtk_tops_live) ||
 	    !mtk_is_netsys_v3_or_greater(eth))
 		return;
-	if (!mtk_foe_entry_tops_match(eth, hwe, &eth->tops_sel))
+	if (!mtk_foe_entry_tops_match(eth, entry, &eth->tops_sel))
 		return;
 
-	mtk_foe_entry_tops_set(eth, hwe, MTK_FOE_TPORT_TOPS);
+	l2_ofs = (void *)mtk_foe_entry_l2(eth, entry) - (void *)entry;
+	mtk_foe_entry_tops_set(hwe, (void *)hwe + l2_ofs,
+			       mtk_get_ib1_pkt_type(eth, entry->ib1),
+			       MTK_FOE_TPORT_TOPS);
 }
 
 static void
@@ -1096,7 +1107,7 @@ __mtk_foe_entry_commit(struct mtk_ppe *ppe, struct mtk_foe_entry *entry,
 
 	hwe = mtk_foe_get_entry(ppe, hash);
 	memcpy(&hwe->data, &entry->data, eth->soc->foe_entry_size - sizeof(hwe->ib1));
-	mtk_foe_entry_tops_steer(eth, hwe);
+	mtk_foe_entry_tops_steer(eth, entry, hwe);
 	wmb();
 	hwe->ib1 = entry->ib1;
 
@@ -1173,7 +1184,9 @@ int mtk_ppe_tops_steer_flush(struct mtk_eth *eth, const struct mtk_tops_sel *sel
 					 MTK_FOE_IB2_PSE_QOS_V2) ? 1 : 0;
 			}
 
-			mtk_foe_entry_tops_set(eth, hwe, tport);
+			mtk_foe_entry_tops_set(hwe, l2,
+					       mtk_get_ib1_pkt_type(eth, hwe->ib1),
+					       tport);
 			hit = true;
 			n++;
 		}
@@ -1193,23 +1206,40 @@ int mtk_ppe_tops_steer_flush(struct mtk_eth *eth, const struct mtk_tops_sel *sel
  * to TOPS. A port outside mtk_ppe_tops_ports() is refused (-EINVAL). Returns
  * how many entries were switched to TOPS.
  */
-int mtk_ppe_tops_steer_set(struct mtk_eth *eth, const struct mtk_tops_sel *sel)
+static int __mtk_ppe_tops_steer_set(struct mtk_eth *eth,
+				    const struct mtk_tops_sel *sel)
 {
 	int n = 0;
+
+	lockdep_assert_held(&mtk_tops_lock);
 
 	if (sel && (!sel->ports || (sel->ports & ~mtk_ppe_tops_ports_all(eth))))
 		return -EINVAL;
 
-	mutex_lock(&mtk_tops_lock);
 	WRITE_ONCE(eth->tops_steer, false);
 	mtk_ppe_tops_steer_flush(eth, NULL);
 	if (sel) {
 		eth->tops_sel = *sel;
 		mtk_tops_eth = eth;
-		WRITE_ONCE(eth->tops_steer, true);
+		/*
+		 * The flush above took ppe_lock after tops_steer went off, so
+		 * no commit reads tops_sel while it changes. Pairs with the
+		 * acquire in mtk_foe_entry_tops_steer().
+		 */
+		smp_store_release(&eth->tops_steer, true);
 		if (READ_ONCE(mtk_tops_live))
 			n = mtk_ppe_tops_steer_flush(eth, sel);
 	}
+
+	return n;
+}
+
+int mtk_ppe_tops_steer_set(struct mtk_eth *eth, const struct mtk_tops_sel *sel)
+{
+	int n;
+
+	mutex_lock(&mtk_tops_lock);
+	n = __mtk_ppe_tops_steer_set(eth, sel);
 	mutex_unlock(&mtk_tops_lock);
 
 	return n;
@@ -1223,18 +1253,17 @@ int mtk_ppe_tops_steer_set(struct mtk_eth *eth, const struct mtk_tops_sel *sel)
 int mtk_ppe_tops_steer_any(u16 ports, bool on)
 {
 	struct mtk_tops_sel sel = { .any = true };
-	struct mtk_eth *eth;
+	int ret = -ENODEV;
 
+	/* held throughout: mtk_ppe_tops_detach() takes it to drop the pointer */
 	mutex_lock(&mtk_tops_lock);
-	eth = mtk_tops_dev;
+	if (mtk_tops_dev) {
+		sel.ports = ports ?: mtk_ppe_tops_ports(mtk_tops_dev);
+		ret = __mtk_ppe_tops_steer_set(mtk_tops_dev, on ? &sel : NULL);
+	}
 	mutex_unlock(&mtk_tops_lock);
-	if (!eth)
-		return -ENODEV;
-	if (!on)
-		return mtk_ppe_tops_steer_set(eth, NULL);
 
-	sel.ports = ports ?: mtk_ppe_tops_ports(eth);
-	return mtk_ppe_tops_steer_set(eth, &sel);
+	return ret;
 }
 EXPORT_SYMBOL_GPL(mtk_ppe_tops_steer_any);
 
@@ -1243,25 +1272,94 @@ bool mtk_ppe_tops_live(void)
 	return READ_ONCE(mtk_tops_live);
 }
 
-/* A TOPS program starts (live) or stops (!live) serving the TDMA RX rings. */
-void mtk_ppe_tops_consumer(bool live)
+/*
+ * A TOPS program starts (live) or stops (!live) serving the TDMA RX rings.
+ * Live is refused without a frame engine and from the start of its reset to
+ * the end: the reset takes the TDMA down under the program. mtk-npu calls it
+ * with !live once more when it hears of the reset, which undoes a live that
+ * came just before. Returns whether steering is on.
+ */
+bool mtk_ppe_tops_consumer(bool live)
 {
 	struct mtk_eth *eth;
 	int n = 0;
 
 	mutex_lock(&mtk_tops_lock);
+	if (live && (!mtk_tops_dev || READ_ONCE(mtk_tops_fe_gone)))
+		live = false;
+	if (!live && !mtk_tops_live) {
+		/* the flush that went with the change left nothing behind */
+		mutex_unlock(&mtk_tops_lock);
+		return false;
+	}
 	WRITE_ONCE(mtk_tops_live, live);
 	eth = mtk_tops_eth;
-	if (eth)
+	if (eth) {
 		n = mtk_ppe_tops_steer_flush(eth, live && READ_ONCE(eth->tops_steer) ?
 					     &eth->tops_sel : NULL);
-	mutex_unlock(&mtk_tops_lock);
-
-	if (eth)
 		dev_info(eth->dev, "TOPS consumer %s, %d entries switched\n",
 			 live ? "live" : "gone", n);
+	}
+	mutex_unlock(&mtk_tops_lock);
+
+	return live;
 }
 EXPORT_SYMBOL_GPL(mtk_ppe_tops_consumer);
+
+/*
+ * For mtk-npu: see enum mtk_tops_event. @gone: the frame engine resets already
+ * or is not there, MTK_TOPS_FE_RESET_DONE follows. Not the same as
+ * MTK_RESETTING, which a new MTU sets too, without an event.
+ */
+int mtk_tops_register_notifier(struct notifier_block *nb, bool *gone)
+{
+	int ret;
+
+	mutex_lock(&mtk_tops_event_lock);
+	ret = blocking_notifier_chain_register(&mtk_tops_chain, nb);
+	*gone = mtk_tops_fe_gone;
+	mutex_unlock(&mtk_tops_event_lock);
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(mtk_tops_register_notifier);
+
+int mtk_tops_unregister_notifier(struct notifier_block *nb)
+{
+	return blocking_notifier_chain_unregister(&mtk_tops_chain, nb);
+}
+EXPORT_SYMBOL_GPL(mtk_tops_unregister_notifier);
+
+void mtk_tops_notify(enum mtk_tops_event event)
+{
+	mutex_lock(&mtk_tops_event_lock);
+	if (event != MTK_TOPS_TDMA_HUNG)
+		WRITE_ONCE(mtk_tops_fe_gone, event == MTK_TOPS_FE_RESET);
+	blocking_notifier_call_chain(&mtk_tops_chain, event, NULL);
+	mutex_unlock(&mtk_tops_event_lock);
+}
+
+/* The frame engine goes away: no steering, and nothing keeps a pointer to it. */
+void mtk_ppe_tops_detach(struct mtk_eth *eth)
+{
+	bool dev;
+
+	mutex_lock(&mtk_tops_lock);
+	dev = mtk_tops_dev == eth;
+	if (dev)
+		mtk_tops_dev = NULL;
+	mutex_unlock(&mtk_tops_lock);
+
+	if (dev) {
+		mtk_ppe_tops_consumer(false);
+		mtk_tops_notify(MTK_TOPS_FE_RESET);
+	}
+
+	mutex_lock(&mtk_tops_lock);
+	if (mtk_tops_eth == eth)
+		mtk_tops_eth = NULL;
+	mutex_unlock(&mtk_tops_lock);
+}
 
 static int
 mtk_foe_entry_commit_l2(struct mtk_ppe *ppe, struct mtk_flow_entry *entry)
@@ -1540,10 +1638,15 @@ struct mtk_ppe *mtk_ppe_init(struct mtk_eth *eth, void __iomem *base, int index)
 		return NULL;
 
 	if (mtk_is_netsys_v3_or_greater(eth)) {
+		bool attached;
+
 		mutex_lock(&mtk_tops_lock);
-		if (!mtk_tops_dev)
+		attached = !mtk_tops_dev;
+		if (attached)
 			mtk_tops_dev = eth;
 		mutex_unlock(&mtk_tops_lock);
+		if (attached)
+			mtk_tops_notify(MTK_TOPS_FE_RESET_DONE);
 	}
 
 	rhashtable_init(&ppe->l2_flows, &mtk_flow_l2_ht_params);
@@ -1601,14 +1704,9 @@ err_free_l2_flows:
 
 void mtk_ppe_deinit(struct mtk_eth *eth)
 {
-	mutex_lock(&mtk_tops_lock);
-	if (mtk_tops_eth == eth)
-		mtk_tops_eth = NULL;
-	if (mtk_tops_dev == eth)
-		mtk_tops_dev = NULL;
-	mutex_unlock(&mtk_tops_lock);
-
 	int i;
+
+	mtk_ppe_tops_detach(eth);
 
 	for (i = 0; i < ARRAY_SIZE(eth->ppe); i++) {
 		if (!eth->ppe[i])

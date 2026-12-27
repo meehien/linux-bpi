@@ -4,6 +4,7 @@
 
 #include <linux/kconfig.h>
 #include <linux/errno.h>
+#include <linux/notifier.h>
 #include <linux/types.h>
 
 /*
@@ -11,14 +12,47 @@
  * The PPE steers flows to TOPS (mtk_eth_soc debugfs mtketh/tops_steer) only
  * while it is set: steered packets that nobody takes off the TDMA RX rings
  * fill the PSE buffers that all ports share. mtk-npu sets it from the
- * programs' mailbox messages and clears it before the cores stop.
+ * programs' mailbox messages and clears it before the cores stop. It is
+ * refused (false) while the frame engine resets or without a frame engine.
  */
+
+/*
+ * What mtk_eth_soc tells the driver of the TOPS cores (a blocking chain):
+ * @MTK_TOPS_FE_RESET:	    the frame engine, and the TDMA in it, resets or goes
+ *			    away as soon as the call returns: nothing may touch
+ *			    it from then on. RTNL may be held.
+ * @MTK_TOPS_FE_RESET_DONE: it works (again), with the TDMA in its reset state.
+ *			    RTNL may be held.
+ * @MTK_TOPS_TDMA_HUNG:	    the TDMA makes no progress; steering is off already.
+ *			    Must not wait for the cores.
+ */
+enum mtk_tops_event {
+	MTK_TOPS_FE_RESET,
+	MTK_TOPS_FE_RESET_DONE,
+	MTK_TOPS_TDMA_HUNG,
+};
+
 #if IS_REACHABLE(CONFIG_NET_MEDIATEK_SOC)
-void mtk_ppe_tops_consumer(bool live);
+bool mtk_ppe_tops_consumer(bool live);
 int mtk_ppe_tops_steer_any(u16 ports, bool on);
+int mtk_tops_register_notifier(struct notifier_block *nb, bool *gone);
+int mtk_tops_unregister_notifier(struct notifier_block *nb);
 #else
-static inline void mtk_ppe_tops_consumer(bool live)
+static inline bool mtk_ppe_tops_consumer(bool live)
 {
+	return false;
+}
+
+static inline int mtk_tops_register_notifier(struct notifier_block *nb,
+					     bool *gone)
+{
+	*gone = false;
+	return 0;
+}
+
+static inline int mtk_tops_unregister_notifier(struct notifier_block *nb)
+{
+	return 0;
 }
 
 static inline int mtk_ppe_tops_steer_any(u16 ports, bool on)

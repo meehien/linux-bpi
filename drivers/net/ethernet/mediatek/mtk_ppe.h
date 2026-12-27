@@ -7,6 +7,7 @@
 #include <linux/kernel.h>
 #include <linux/bitfield.h>
 #include <linux/rhashtable.h>
+#include <linux/soc/mediatek/mtk_tops.h>
 
 struct cfg80211_flow_info;
 
@@ -444,6 +445,8 @@ u16 mtk_ppe_tops_ports(struct mtk_eth *eth);
 int mtk_ppe_tops_steer_flush(struct mtk_eth *eth, const struct mtk_tops_sel *sel);
 int mtk_ppe_tops_steer_set(struct mtk_eth *eth, const struct mtk_tops_sel *sel);
 bool mtk_ppe_tops_live(void);
+void mtk_tops_notify(enum mtk_tops_event event);
+void mtk_ppe_tops_detach(struct mtk_eth *eth);
 int mtk_ppe_debugfs_init(struct mtk_ppe *ppe, int index);
 void mtk_foe_entry_get_stats(struct mtk_ppe *ppe, struct mtk_flow_entry *entry,
 			     int *idle);
