@@ -360,6 +360,7 @@ mtk_flow_offload_replace(struct mtk_eth *eth, struct flow_cls_offload *f,
 	u16 addr_type = 0;
 	u16 wcid = 0;
 	u16 dsa_vid;
+	bool keep_vlan = false;
 	u8 l4proto = 0;
 	u32 prio = 0;
 	int err = 0;
@@ -433,6 +434,7 @@ mtk_flow_offload_replace(struct mtk_eth *eth, struct flow_cls_offload *f,
 				return -EOPNOTSUPP;
 
 			data.vlan_in = match.key->vlan_id;
+			keep_vlan = true;
 		}
 		break;
 	case FLOW_DISSECTOR_KEY_IPV4_ADDRS:
@@ -471,6 +473,7 @@ mtk_flow_offload_replace(struct mtk_eth *eth, struct flow_cls_offload *f,
 			data.vlan.num++;
 			break;
 		case FLOW_ACTION_VLAN_POP:
+			keep_vlan = false;
 			break;
 		case FLOW_ACTION_PPPOE_PUSH:
 			if (data.pppoe.num == 1 ||
@@ -483,6 +486,19 @@ mtk_flow_offload_replace(struct mtk_eth *eth, struct flow_cls_offload *f,
 		default:
 			return -EOPNOTSUPP;
 		}
+	}
+
+	/* The PPE writes the L2 header from the entry, so a frame leaves with
+	 * the entry's tags only. A matched tag that no action takes off has to
+	 * be in the entry as well, behind the ones that are pushed.
+	 */
+	if (keep_vlan) {
+		if (data.vlan.num + data.pppoe.num == 2)
+			return -EOPNOTSUPP;
+
+		data.vlan.vlans[data.vlan.num].id = data.vlan_in;
+		data.vlan.vlans[data.vlan.num].proto = htons(ETH_P_8021Q);
+		data.vlan.num++;
 	}
 
 	if (!is_valid_ether_addr(data.eth.h_source) ||
