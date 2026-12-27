@@ -8313,7 +8313,6 @@ static int mtk_cleanup(struct mtk_eth *eth)
 	mtk_free_dev(eth);
 	cancel_work_sync(&eth->pending_work);
 	cancel_delayed_work_sync(&eth->reset.monitor_work);
-	cancel_delayed_work_sync(&eth->stats_work);
 
 	return 0;
 }
@@ -9807,6 +9806,11 @@ static void mtk_remove(struct platform_device *pdev)
 
 	if (eth->lro_inet_nb.notifier_call)
 		unregister_inetaddr_notifier(&eth->lro_inet_nb);
+
+	/* It reads registers and the MACs, and queues itself again: end it
+	 * before the clocks go off and the netdevs are freed.
+	 */
+	cancel_delayed_work_sync(&eth->stats_work);
 
 	/* stop all devices to make sure that dma is properly shut down */
 	for (i = 0; i < MTK_MAX_DEVS; i++) {
