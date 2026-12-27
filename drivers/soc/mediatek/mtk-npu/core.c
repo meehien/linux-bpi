@@ -16,6 +16,8 @@
 #include <linux/io.h>
 #include <linux/ktime.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
+#include <linux/notifier.h>
 #include <linux/nvmem-consumer.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
@@ -52,25 +54,48 @@
 
 /* netsys TDMA and the PSE output queue in front of it (port 10) */
 #define NPU_PHYS_BASE			0x09100000
+#define TDMA_TX_BASE			0x6000
 #define TDMA_RX_BASE(r)			(0x6100 + 0x10 * (r))
 #define TDMA_RX_CNT(r)			(0x6104 + 0x10 * (r))
 #define TDMA_RX_CRX(r)			(0x6108 + 0x10 * (r))
 #define TDMA_GLO_CFG			0x6204
+#define TDMA_RST_IDX			0x6208
+#define TDMA_RST_IDX_ALL		(BIT(0) | GENMASK(19, 16))
+#define TDMA_INT_STA			0x6220
+#define TDMA_TX_XDMA_FIFO		0x6238
+#define TDMA_TX_XDMA_CLR		(BIT(0) | BIT(4) | BIT(8) | BIT(12))
+#define TDMA_RX_XDMA_FIFO		0x623c
+#define TDMA_RX_XDMA_CLR		(TDMA_TX_XDMA_CLR | BIT(15) | BIT(18) | BIT(21))
 #define TDMA_GLO_TX_EN			BIT(0)
 #define TDMA_GLO_TX_BUSY		BIT(1)
 #define TDMA_GLO_RX_EN			BIT(2)
 #define TDMA_GLO_RX_BUSY		BIT(3)
 #define TDMA_PREF_TX_CFG		0x62d0
 #define TDMA_PREF_RX_CFG		0x62dc
+#define TDMA_PREF_TX_FIFO		0x62d4
+#define TDMA_PREF_RX_FIFO0		0x62e0
+#define TDMA_PREF_RX_FIFO1		0x63ec
+#define TDMA_PREF_RX_CLR		(BIT(0) | BIT(16))
+#define TDMA_PREF_SIDX			0x62e4
+#define TDMA_SIDX_CLR			(BIT(0) | GENMASK(7, 4))
 #define TDMA_PREF_EN			BIT(0)
 #define TDMA_PREF_BUSY			BIT(1)
 #define TDMA_WRBK_TX_CFG		0x6300
 #define TDMA_WRBK_RX_CFG		0x6344
+#define TDMA_WRBK_TX_FIFO		0x6304
+#define TDMA_WRBK_RX_FIFO(r)		(0x6348 + 4 * (r))
+#define TDMA_WRBK_SIDX			0x6388
 #define TDMA_WRBK_EN			BIT(30)
 #define TDMA_WRBK_BUSY			BIT(0)
 #define TDMA_RX_DDONE			BIT(31)
 #define TDMA_RX_LS0			BIT(30)
-#define TDMA_RX_BUF_LEN			1600
+/* the buffer size of tops-aqm, in the packet SRAM and in DRAM */
+#define TDMA_RX_BUF_LEN			1536
+#define TDMA_RX_DESC_SIZE		32
+/* HPDMA of the cluster, the copy engine to and from the DRAM frames: a channel per core */
+#define HPDMA_CLUST_START(c)		(0x506014 + 0x100 * (c))
+#define HPDMA_START_GO			BIT(15)
+#define HPDMA_START_BUSY		BIT(0)
 /* PSE output queue status 5 (pse_oq_sta + 0x14): port 10 in bits 11:0, in pages */
 #define PSE_OQ_STA_TDMA			0x01b4
 #define PSE_OQ_TDMA_PAGES		GENMASK(11, 0)
@@ -160,6 +185,7 @@ MODULE_PARM_DESC(aqm_dram, "AQM frames in 8 MiB of DRAM instead of the packet SR
 #define AQM_CMD_TIMEOUT_MS		2000
 #define AQM_STALL_CHECKS		3
 #define AQM_MAX_FAILS			5
+#define AQM_FE_RESET_DELAY_MS		2000
 
 static bool wait_init = true;
 module_param(wait_init, bool, 0444);
@@ -242,6 +268,19 @@ struct mtk_npu {
 	u32 mem_words;
 	struct work_struct tops_work;	/* consumer state to mtk_eth_soc */
 	int tops_want;			/* 1 live, 0 gone */
+	bool tops_open;			/* LIVE and STOP messages count, under lock */
+	/*
+	 * ctl: held to start, command and stop the cores and the DMA engines, so
+	 * also over the fields below. Taken under RTNL (npu_tops_event()): no
+	 * holder may take RTNL, and long waits end early with fe_abort.
+	 */
+	struct mutex ctl;
+	struct notifier_block tops_nb;
+	bool tops_nb_on;
+	bool fe_abort;			/* a frame engine reset waits for ctl */
+	bool fe_gone;			/* the frame engine resets: do not touch it */
+	bool tdma_hung;			/* reported by mtk_eth_soc */
+	bool dma_stuck;			/* TDMA or HPDMA busy after the stop */
 	/* aqm: the supervisor (npu_aqm_work) */
 	struct delayed_work aqm_work;
 	bool aqm_running;
@@ -250,7 +289,9 @@ struct mtk_npu {
 	unsigned int aqm_stall;
 	unsigned long aqm_fail_at[AQM_MAX_FAILS];
 	unsigned int aqm_fails;
+	bool aqm_requeue;		/* start again after the frame engine reset */
 	dma_addr_t aqm_chunk[AQM_CHUNKS];	/* 0: frames in the packet SRAM */
+	void *aqm_chunk_va[AQM_CHUNKS];
 };
 
 static inline u32 npu_read(u32 reg)
@@ -282,7 +323,7 @@ static bool npu_init_settled(struct mtk_npu *n)
 
 	spin_lock_irqsave(&n->lock, flags);
 	settled = n->init_done == CORE_NPU_MASK || n->other_msg ||
-		  n->wdt_cores;
+		  n->wdt_cores || READ_ONCE(n->fe_abort);
 	spin_unlock_irqrestore(&n->lock, flags);
 
 	return settled;
@@ -298,11 +339,13 @@ static enum mbox_msg_cnt npu_core_ctrl_msg(struct mailbox_dev *mdev,
 	n->last_msg[mdev->core][0] = msg->msg1;
 	n->last_msg[mdev->core][1] = msg->msg2;
 	n->msgs[mdev->core]++;
-	if (msg->msg1 == NPU_MSG_TOPS_LIVE || msg->msg1 == NPU_MSG_TOPS_STOP) {
+	/* a message of cores that were stopped meanwhile changes nothing */
+	if (n->tops_open &&
+	    (msg->msg1 == NPU_MSG_TOPS_LIVE || msg->msg1 == NPU_MSG_TOPS_STOP)) {
 		WRITE_ONCE(n->tops_want, msg->msg1 == NPU_MSG_TOPS_LIVE);
 		schedule_work(&n->tops_work);
 	}
-	if (aqm && msg->msg1 == NPU_MSG_TOPS_STOP && msg->msg2 == 1) {
+	if (n->tops_open && aqm && msg->msg1 == NPU_MSG_TOPS_STOP && msg->msg2 == 1) {
 		WRITE_ONCE(n->aqm_gave_up, true);
 		mod_delayed_work(system_wq, &n->aqm_work, 0);
 	}
@@ -338,20 +381,20 @@ static irqreturn_t npu_wdt_irq(int irq, void *data)
 	 * Cores held in reset do not reload their watchdogs any more: that is
 	 * not a fault, and it must not cut the AQM back-off short.
 	 */
-	if (!READ_ONCE(n->running)) {
+	spin_lock(&n->lock);
+	if (!n->running) {
+		spin_unlock(&n->lock);
 		dev_dbg(n->dev, "watchdog of stopped cores 0x%x\n", status);
 		return IRQ_HANDLED;
 	}
 
-	spin_lock(&n->lock);
 	n->wdt_cores |= status;
+	WRITE_ONCE(n->tops_want, 0);
+	schedule_work(&n->tops_work);
+	mod_delayed_work(system_wq, &n->aqm_work, 0);
 	spin_unlock(&n->lock);
 
 	dev_err(n->dev, "watchdog timeout, cores 0x%x\n", status);
-	WRITE_ONCE(n->tops_want, 0);
-	schedule_work(&n->tops_work);
-	if (aqm)
-		mod_delayed_work(system_wq, &n->aqm_work, 0);
 	wake_up(&n->wait);
 
 	return IRQ_HANDLED;
@@ -458,65 +501,6 @@ static int npu_netsys_init(struct mtk_npu *n)
 	return 0;
 }
 
-static int npu_boot(struct mtk_npu *n)
-{
-	unsigned long flags;
-	ktime_t start;
-	u32 done;
-	int ret;
-
-	mtk_npu_mbox_clear_all_cmd();
-
-	spin_lock_irqsave(&n->lock, flags);
-	n->init_done = 0;
-	n->other_msg = 0;
-	n->wdt_cores = 0;
-	memset(n->msgs, 0, sizeof(n->msgs));
-	spin_unlock_irqrestore(&n->lock, flags);
-
-	if (n->netsys)
-		npu_netsys_read(n, n->netsys_before);
-
-	start = ktime_get();
-	ret = mtk_npu_fw_bring_up_cores(fw_mgmt, fw_offload);
-	if (ret) {
-		npu_stop_cores();
-		return ret;
-	}
-	n->running = true;
-
-	if (!wait_init) {
-		dev_info(n->dev, "cores started, not waiting for INIT_DONE\n");
-		return 0;
-	}
-
-	wait_event_timeout(n->wait, npu_init_settled(n),
-			   msecs_to_jiffies(NPU_INIT_TIMEOUT_MS));
-	n->boot_us = ktime_us_delta(ktime_get(), start);
-
-	if (n->netsys) {
-		npu_netsys_read(n, n->netsys_after);
-		npu_netsys_report(n);
-	}
-
-	done = npu_init_mask(n);
-	if (done != CORE_NPU_MASK) {
-		dev_err(n->dev,
-			"INIT_DONE from cores 0x%x of 0x%lx after %lld us (other 0x%x, watchdog 0x%x)\n",
-			done, CORE_NPU_MASK, n->boot_us, n->other_msg,
-			n->wdt_cores);
-		npu_stop_cores();
-		n->running = false;
-		mtk_npu_fw_clean_up();
-		return -ETIMEDOUT;
-	}
-
-	dev_info(n->dev, "all %d cores reported INIT_DONE in %lld us\n",
-		 CORE_NPU_NUM, n->boot_us);
-
-	return 0;
-}
-
 static void npu_show_fw(struct seq_file *s, enum npu_role_type role,
 			const char *name)
 {
@@ -536,7 +520,12 @@ static int npu_status_show(struct seq_file *s, void *data)
 	unsigned long flags;
 	u32 done, other, wdt;
 	u32 last[CORE_NPU_NUM][2], msgs[CORE_NPU_NUM];
-	int i;
+	int i, ret;
+
+	/* the firmware info and the register window stay while ctl is held */
+	ret = mutex_lock_interruptible(&n->ctl);
+	if (ret)
+		return ret;
 
 	spin_lock_irqsave(&n->lock, flags);
 	done = n->init_done;
@@ -548,8 +537,10 @@ static int npu_status_show(struct seq_file *s, void *data)
 
 	seq_printf(s, "powered %s, running %s\n", str_yes_no(n->powered),
 		   str_yes_no(n->running));
+	if (n->dma_stuck)
+		seq_puts(s, "a DMA engine did not stop, see the kernel log\n");
 	if (!n->running)
-		return 0;
+		goto out;
 
 	seq_printf(s, "init_done 0x%x of 0x%lx in %lld us, other 0x%x, watchdog 0x%x\n",
 		   done, CORE_NPU_MASK, n->boot_us, other, wdt);
@@ -575,6 +566,8 @@ static int npu_status_show(struct seq_file *s, void *data)
 	}
 
 	seq_printf(s, "wdt status 0x%x\n", npu_read(WDT_IRQ_STATUS));
+out:
+	mutex_unlock(&n->ctl);
 
 	return 0;
 }
@@ -626,12 +619,12 @@ static const struct {
 
 #define NPU_MEM_MAX_WORDS	1024
 
-static bool npu_mem_valid(u32 off, u32 words)
+static bool npu_mem_in_range(u32 off, u32 words)
 {
 	u64 end = (u64)off + 4ULL * words;
 	int i;
 
-	if (off & 3 || !words || words > NPU_MEM_MAX_WORDS)
+	if (off & 3 || !words)
 		return false;
 	for (i = 0; i < ARRAY_SIZE(npu_mem_ranges); i++)
 		if (off >= npu_mem_ranges[i].start &&
@@ -639,6 +632,11 @@ static bool npu_mem_valid(u32 off, u32 words)
 			return true;
 
 	return false;
+}
+
+static bool npu_mem_valid(u32 off, u32 words)
+{
+	return words <= NPU_MEM_MAX_WORDS && npu_mem_in_range(off, words);
 }
 
 /* write "<offset> [words]" (offset in the host window), then read */
@@ -739,7 +737,12 @@ static ssize_t npu_send_write(struct file *file, const char __user *ubuf,
 	    core >= CORE_NPU_NUM)
 		return -EINVAL;
 
+	/* the supervisor uses the same mailbox */
+	ret = mutex_lock_interruptible(&n->ctl);
+	if (ret)
+		return ret;
 	ret = npu_send(n, core, msg1, msg2);
+	mutex_unlock(&n->ctl);
 
 	return ret ? ret : count;
 }
@@ -826,31 +829,55 @@ static void npu_mbox_unregister(struct mtk_npu *n)
 	unregister_mbox_dev(MBOX_RECV, &n->mgmt_mdev);
 }
 
+/* the program set the TDMA up: both rings have a base and RX is on */
+static bool npu_tdma_serving(struct mtk_npu *n)
+{
+	return n->netsys && readl(n->netsys + TDMA_TX_BASE) &&
+	       readl(n->netsys + TDMA_RX_BASE(0)) &&
+	       (readl(n->netsys + TDMA_GLO_CFG) & TDMA_GLO_RX_EN);
+}
+
 static void npu_tops_work(struct work_struct *work)
 {
 	struct mtk_npu *n = container_of(work, struct mtk_npu, tops_work);
 
-	mtk_ppe_tops_consumer(READ_ONCE(n->tops_want));
+	if (!READ_ONCE(n->tops_want)) {
+		mtk_ppe_tops_consumer(false);
+		return;
+	}
+	if (!npu_tdma_serving(n)) {
+		dev_err(n->dev, "a program reports live without a running TDMA, no steering\n");
+		mtk_ppe_tops_consumer(false);
+		return;
+	}
+	mtk_ppe_tops_consumer(true);
+}
+
+static void npu_netsys_rmw(struct mtk_npu *n, u32 reg, u32 clr, u32 set)
+{
+	writel((readl(n->netsys + reg) & ~clr) | set, n->netsys + reg);
+}
+
+/* set and clear bits, with the read back that pushes each write out */
+static void npu_netsys_pulse(struct mtk_npu *n, u32 reg, u32 mask)
+{
+	npu_netsys_rmw(n, reg, 0, mask);
+	readl(n->netsys + reg);
+	npu_netsys_rmw(n, reg, mask, 0);
+	readl(n->netsys + reg);
 }
 
 /*
- * After the cores stopped: take what is left off the TDMA RX rings from the
- * host until the PSE queue in front of the TDMA is empty, then switch the
- * TDMA off in the order of the MediaTek driver. Packets left in that queue
- * hold PSE buffers that every port shares (a WAN that stops receiving).
- * Bounded: 1 s of draining, 10 ms per busy bit.
+ * Take what is left off the TDMA RX rings until the PSE queue in front of the
+ * TDMA is empty. Packets left in that queue hold PSE buffers that every port
+ * shares (a WAN that stops receiving). Bounded to 1 s and, per pass and ring,
+ * to one round of the ring. Returns the pages left in the queue.
  */
-static void npu_tdma_drain_stop(struct mtk_npu *n)
+static u32 npu_tdma_drain(struct mtk_npu *n, u32 *frames)
 {
 	unsigned long end = jiffies + msecs_to_jiffies(1000);
-	u32 glo, oq, frames = 0, v;
-	int r, err = 0;
-
-	if (!n->netsys)
-		return;
-	glo = readl(n->netsys + TDMA_GLO_CFG);
-	if (!(glo & (TDMA_GLO_TX_EN | TDMA_GLO_RX_EN)))
-		return;
+	u32 oq;
+	int r;
 
 	for (;;) {
 		u32 moved = 0;
@@ -859,13 +886,15 @@ static void npu_tdma_drain_stop(struct mtk_npu *n)
 			u32 base = readl(n->netsys + TDMA_RX_BASE(r));
 			u32 cnt = readl(n->netsys + TDMA_RX_CNT(r));
 			u32 crx = readl(n->netsys + TDMA_RX_CRX(r));
+			u32 k;
 
 			if (!cnt || cnt > 1024 || base < NPU_PHYS_BASE ||
-			    !npu_mem_valid(base - NPU_PHYS_BASE, cnt * 8))
+			    !npu_mem_in_range(base - NPU_PHYS_BASE,
+					      cnt * TDMA_RX_DESC_SIZE / 4))
 				continue;
-			for (;;) {
+			for (k = 0; k < cnt; k++) {
 				u32 i = (crx + 1) % cnt;
-				u32 d = base - NPU_PHYS_BASE + i * 32;
+				u32 d = base - NPU_PHYS_BASE + i * TDMA_RX_DESC_SIZE;
 
 				if (!(npu_read(d + 4) & TDMA_RX_DDONE))
 					break;
@@ -878,39 +907,223 @@ static void npu_tdma_drain_stop(struct mtk_npu *n)
 				writel(i, n->netsys + TDMA_RX_CRX(r));
 				crx = i;
 				moved++;
-				frames++;
 			}
 		}
+		*frames += moved;
 		oq = readl(n->netsys + PSE_OQ_STA_TDMA) & PSE_OQ_TDMA_PAGES;
 		if ((!moved && !oq) || time_after(jiffies, end))
-			break;
+			return oq;
 		if (!moved)
 			usleep_range(100, 200);
 	}
+}
 
-	writel(readl(n->netsys + TDMA_PREF_TX_CFG) & ~TDMA_PREF_EN,
-	       n->netsys + TDMA_PREF_TX_CFG);
-	writel(readl(n->netsys + TDMA_PREF_RX_CFG) & ~TDMA_PREF_EN,
-	       n->netsys + TDMA_PREF_RX_CFG);
+/* TDMA off in the order of the MediaTek driver; 10 ms per busy bit. Returns whether it is idle. */
+static bool npu_tdma_off(struct mtk_npu *n)
+{
+	u32 v;
+	int err = 0;
+
+	npu_netsys_rmw(n, TDMA_PREF_TX_CFG, TDMA_PREF_EN, 0);
+	npu_netsys_rmw(n, TDMA_PREF_RX_CFG, TDMA_PREF_EN, 0);
 	err |= readl_poll_timeout(n->netsys + TDMA_PREF_TX_CFG, v,
 				  !(v & TDMA_PREF_BUSY), 10, 10000);
 	err |= readl_poll_timeout(n->netsys + TDMA_PREF_RX_CFG, v,
 				  !(v & TDMA_PREF_BUSY), 10, 10000);
+	readl_poll_timeout(n->netsys + TDMA_GLO_CFG, v,
+			   !(v & TDMA_GLO_RX_BUSY), 10, 10000);
+	npu_netsys_rmw(n, TDMA_GLO_CFG, TDMA_GLO_RX_EN, 0);
+	readl_poll_timeout(n->netsys + TDMA_GLO_CFG, v,
+			   !(v & TDMA_GLO_TX_BUSY), 10, 10000);
+	npu_netsys_rmw(n, TDMA_GLO_CFG, TDMA_GLO_TX_EN, 0);
+	npu_netsys_rmw(n, TDMA_WRBK_TX_CFG, TDMA_WRBK_EN, 0);
+	npu_netsys_rmw(n, TDMA_WRBK_RX_CFG, TDMA_WRBK_EN, 0);
+	err |= readl_poll_timeout(n->netsys + TDMA_WRBK_TX_CFG, v,
+				  !(v & TDMA_WRBK_BUSY), 10, 10000);
+	err |= readl_poll_timeout(n->netsys + TDMA_WRBK_RX_CFG, v,
+				  !(v & TDMA_WRBK_BUSY), 10, 10000);
+	/* what counts is that nothing is busy now that everything is off */
 	err |= readl_poll_timeout(n->netsys + TDMA_GLO_CFG, v,
-				  !(v & TDMA_GLO_RX_BUSY), 10, 10000);
-	writel(readl(n->netsys + TDMA_GLO_CFG) & ~TDMA_GLO_RX_EN,
-	       n->netsys + TDMA_GLO_CFG);
-	err |= readl_poll_timeout(n->netsys + TDMA_GLO_CFG, v,
-				  !(v & TDMA_GLO_TX_BUSY), 10, 10000);
-	writel(readl(n->netsys + TDMA_GLO_CFG) & ~TDMA_GLO_TX_EN,
-	       n->netsys + TDMA_GLO_CFG);
-	writel(readl(n->netsys + TDMA_WRBK_TX_CFG) & ~TDMA_WRBK_EN,
-	       n->netsys + TDMA_WRBK_TX_CFG);
-	writel(readl(n->netsys + TDMA_WRBK_RX_CFG) & ~TDMA_WRBK_EN,
-	       n->netsys + TDMA_WRBK_RX_CFG);
+				  !(v & (TDMA_GLO_RX_BUSY | TDMA_GLO_TX_BUSY)),
+				  10, 10000);
 
-	dev_info(n->dev, "TDMA drained (%u frames, PSE port 10 queue %u) and stopped%s\n",
-		 frames, oq, err ? ", a busy bit did not clear" : "");
+	return !err;
+}
+
+/* the TDMA's own FIFO and index reset (tdma_reset() of tops-aqm), for a TDMA that stays busy */
+static void npu_tdma_fifo_reset(struct mtk_npu *n)
+{
+	int r;
+
+	npu_netsys_pulse(n, TDMA_PREF_TX_FIFO, BIT(0));
+	npu_netsys_pulse(n, TDMA_PREF_RX_FIFO0, TDMA_PREF_RX_CLR);
+	npu_netsys_pulse(n, TDMA_PREF_RX_FIFO1, TDMA_PREF_RX_CLR);
+	npu_netsys_pulse(n, TDMA_TX_XDMA_FIFO, TDMA_TX_XDMA_CLR);
+	npu_netsys_pulse(n, TDMA_RX_XDMA_FIFO, TDMA_RX_XDMA_CLR);
+	npu_netsys_pulse(n, TDMA_WRBK_TX_FIFO, BIT(0));
+	for (r = 0; r < 4; r++)
+		npu_netsys_pulse(n, TDMA_WRBK_RX_FIFO(r), BIT(0));
+	npu_netsys_rmw(n, TDMA_RST_IDX, 0, TDMA_RST_IDX_ALL);
+	npu_netsys_pulse(n, TDMA_PREF_SIDX, TDMA_SIDX_CLR);
+	npu_netsys_pulse(n, TDMA_WRBK_SIDX, TDMA_SIDX_CLR);
+	writel(BIT(29), n->netsys + TDMA_INT_STA);	/* TX coherence error */
+}
+
+/*
+ * After the cores stopped: empty and stop the DMA engines that a program may
+ * have left running, and find out whether they are idle (n->dma_stuck). While
+ * they are not, their memory (the DRAM chunks, the rings in the L2 SRAM) must
+ * stay as it is.
+ */
+static void npu_dma_stop(struct mtk_npu *n)
+{
+	bool stuck = false;
+	u32 v, oq = 0, frames = 0;
+	int c;
+
+	lockdep_assert_held(&n->ctl);
+
+	/* an earlier load may have used it even if this one does not */
+	for (c = 0; c < CORE_OFFLOAD_NUM; c++)
+		if (readl_poll_timeout(npu.base + HPDMA_CLUST_START(c), v,
+				       !(v & (HPDMA_START_GO | HPDMA_START_BUSY)),
+				       10, 10000)) {
+			dev_err(n->dev, "HPDMA channel %d does not stop (0x%x)\n",
+				c, v);
+			stuck = true;
+		}
+
+	/* no base: never set up, or reset together with the frame engine */
+	if (n->netsys && !n->fe_gone &&
+	    (readl(n->netsys + TDMA_TX_BASE) ||
+	     readl(n->netsys + TDMA_RX_BASE(0)))) {
+		bool idle, on = readl(n->netsys + TDMA_GLO_CFG) &
+				(TDMA_GLO_TX_EN | TDMA_GLO_RX_EN);
+
+		if (readl(n->netsys + TDMA_GLO_CFG) & TDMA_GLO_RX_EN)
+			oq = npu_tdma_drain(n, &frames);
+		idle = npu_tdma_off(n);
+		if (!idle) {
+			npu_tdma_fifo_reset(n);
+			idle = npu_tdma_off(n);
+			dev_warn(n->dev, "TDMA stayed busy, FIFO reset %s\n",
+				 idle ? "cleared it" : "did not help");
+		}
+		if (on || !idle)
+			dev_info(n->dev, "TDMA drained (%u frames, PSE port 10 queue %u) and %s\n",
+				 frames, oq, idle ? "stopped" : "still busy");
+		if (oq)
+			dev_err(n->dev, "%u pages stay in PSE port 10 and are lost to all ports: reboot soon\n",
+				oq);
+		stuck |= !idle;
+	}
+
+	WRITE_ONCE(n->dma_stuck, stuck);
+}
+
+/*
+ * No more steering to TOPS (the traffic goes on in the PPE), cores stopped,
+ * PSE port 10 drained, DMA off. The first consumer(false) comes while the
+ * cores still serve; the second undoes a LIVE that was already on its way.
+ */
+static void npu_halt(struct mtk_npu *n)
+{
+	unsigned long flags;
+	bool running;
+
+	lockdep_assert_held(&n->ctl);
+
+	mtk_ppe_tops_consumer(false);
+
+	spin_lock_irqsave(&n->lock, flags);
+	running = n->running;
+	n->running = false;
+	n->tops_open = false;
+	WRITE_ONCE(n->tops_want, 0);
+	spin_unlock_irqrestore(&n->lock, flags);
+
+	if (running)
+		npu_stop_cores();
+	cancel_work_sync(&n->tops_work);
+	mtk_ppe_tops_consumer(false);
+
+	npu_dma_stop(n);
+	mtk_npu_fw_clean_up();
+	n->aqm_running = false;
+}
+
+static int npu_boot(struct mtk_npu *n)
+{
+	unsigned long flags;
+	ktime_t start;
+	u32 done;
+	int ret;
+
+	lockdep_assert_held(&n->ctl);
+
+	/* the program would set up a TDMA that is held in reset */
+	if (READ_ONCE(n->fe_abort)) {
+		dev_err(n->dev, "frame engine not ready, cores not started\n");
+		return -EAGAIN;
+	}
+
+	/* nothing of an earlier program is left once a handler that runs now is through */
+	mtk_npu_mbox_clear_all_cmd();
+	synchronize_irq(n->mbox_irq);
+
+	spin_lock_irqsave(&n->lock, flags);
+	n->init_done = 0;
+	n->other_msg = 0;
+	n->wdt_cores = 0;
+	memset(n->msgs, 0, sizeof(n->msgs));
+	n->tops_want = 0;
+	n->tops_open = true;
+	spin_unlock_irqrestore(&n->lock, flags);
+	WRITE_ONCE(n->tdma_hung, false);
+
+	if (n->netsys && !n->fe_gone)
+		npu_netsys_read(n, n->netsys_before);
+
+	start = ktime_get();
+	ret = mtk_npu_fw_bring_up_cores(fw_mgmt, fw_offload);
+	if (ret) {
+		npu_stop_cores();
+		npu_halt(n);
+		return ret;
+	}
+	spin_lock_irqsave(&n->lock, flags);
+	n->running = true;
+	spin_unlock_irqrestore(&n->lock, flags);
+
+	if (!wait_init) {
+		dev_info(n->dev, "cores started, not waiting for INIT_DONE\n");
+		return 0;
+	}
+
+	wait_event_timeout(n->wait, npu_init_settled(n),
+			   msecs_to_jiffies(NPU_INIT_TIMEOUT_MS));
+	n->boot_us = ktime_us_delta(ktime_get(), start);
+
+	if (n->netsys && !n->fe_gone) {
+		npu_netsys_read(n, n->netsys_after);
+		npu_netsys_report(n);
+	}
+
+	done = npu_init_mask(n);
+	if (done != CORE_NPU_MASK) {
+		dev_err(n->dev,
+			"INIT_DONE from cores 0x%x of 0x%lx after %lld us (other 0x%x, watchdog 0x%x)%s\n",
+			done, CORE_NPU_MASK, n->boot_us, n->other_msg,
+			n->wdt_cores,
+			READ_ONCE(n->fe_abort) ? ", frame engine reset" : "");
+		npu_halt(n);
+		return -ETIMEDOUT;
+	}
+
+	dev_info(n->dev, "all %d cores reported INIT_DONE in %lld us\n",
+		 CORE_NPU_NUM, n->boot_us);
+
+	return 0;
 }
 
 static bool npu_mgmt_answered(struct mtk_npu *n, u32 before, u32 cmd)
@@ -945,9 +1158,12 @@ static int npu_mgmt_cmd(struct mtk_npu *n, u32 cmd, u32 arg, u32 *reply)
 	ret = npu_send(n, CORE_MGMT, cmd, arg);
 	if (ret)
 		return ret;
-	if (!wait_event_timeout(n->wait, npu_mgmt_answered(n, before, cmd),
+	if (!wait_event_timeout(n->wait, npu_mgmt_answered(n, before, cmd) ||
+				READ_ONCE(n->fe_abort),
 				msecs_to_jiffies(AQM_CMD_TIMEOUT_MS)))
 		return -ETIMEDOUT;
+	if (READ_ONCE(n->fe_abort))
+		return -ESHUTDOWN;
 
 	spin_lock_irqsave(&n->lock, flags);
 	*reply = n->last_msg[CORE_MGMT][1];
@@ -977,6 +1193,8 @@ static int npu_aqm_start(struct mtk_npu *n)
 	u32 reply;
 	int i, ret;
 
+	WRITE_ONCE(n->aqm_gave_up, false);
+
 	/* the DRAM chunks first, as the program runs from the SRAM unless it has both */
 	for (i = 0; i < AQM_CHUNKS && n->aqm_chunk[i]; i++) {
 		ret = npu_mgmt_cmd(n, 0x1c, (u32)n->aqm_chunk[i] | i, &reply);
@@ -1004,41 +1222,39 @@ static int npu_aqm_start(struct mtk_npu *n)
 	}
 	n->aqm_hb = npu_read(AQM_HEARTBEAT);
 	n->aqm_stall = 0;
-	WRITE_ONCE(n->aqm_gave_up, false);
 
 	return 0;
 }
 
 /*
- * The AQM stopped working: no more steering to TOPS (the traffic goes on in
- * the PPE without the AQM), cores stopped, port 10 drained, TDMA off. The next
- * start resets the TDMA itself (tops-aqm start()).
- */
-static void npu_aqm_stop(struct mtk_npu *n)
-{
-	mtk_ppe_tops_consumer(false);
-	if (n->running) {
-		npu_stop_cores();
-		n->running = false;
-		mtk_npu_fw_clean_up();
-	}
-	npu_tdma_drain_stop(n);
-	n->aqm_running = false;
-}
-
-/*
  * The AQM supervisor: start (or restart) the program, then check it every
  * second. A restart waits 10 s, 60 s, then 10 min; after AQM_MAX_FAILS
- * failures within an hour the AQM stays off (the traffic is not affected).
+ * failures within an hour the AQM stays off (the traffic is not affected). A
+ * frame engine reset is no failure: npu_tops_event() stops the program before
+ * it and queues the work again after it.
  */
-static void npu_aqm_work(struct work_struct *work)
+static void npu_aqm_check(struct mtk_npu *n)
 {
-	struct mtk_npu *n = container_of(to_delayed_work(work), struct mtk_npu,
-					 aqm_work);
 	static const unsigned int backoff_s[] = { 10, 60, 600 };
 	const char *why = NULL;
 	unsigned int recent = 0, i;
 	int ret;
+
+	if (READ_ONCE(n->fe_abort)) {
+		n->aqm_requeue = true;
+		return;
+	}
+
+	if (!aqm) {
+		/* a program started by hand: nothing restarts it */
+		if ((READ_ONCE(n->tdma_hung) || READ_ONCE(n->wdt_cores)) &&
+		    n->running) {
+			dev_err(n->dev, "%s, cores stopped; load the module again to start them\n",
+				READ_ONCE(n->tdma_hung) ? "TDMA hung" : "watchdog");
+			npu_halt(n);
+		}
+		return;
+	}
 
 	if (n->aqm_running) {
 		u32 hb = npu_read(AQM_HEARTBEAT);
@@ -1049,6 +1265,8 @@ static void npu_aqm_work(struct work_struct *work)
 			why = "watchdog";
 		else if (READ_ONCE(n->aqm_gave_up))
 			why = "TX fault it could not clear";
+		else if (READ_ONCE(n->tdma_hung))
+			why = "TDMA hung";
 		else if (n->aqm_stall >= AQM_STALL_CHECKS)
 			why = "heartbeat stopped";
 		if (!why) {
@@ -1056,8 +1274,15 @@ static void npu_aqm_work(struct work_struct *work)
 			return;
 		}
 		dev_err(n->dev, "AQM: %s, steering off, restarting\n", why);
-		npu_aqm_stop(n);
+		npu_halt(n);
 		goto failed;
+	}
+
+	/* the program would use memory that a DMA engine still works on */
+	if (n->dma_stuck) {
+		dev_err(n->dev, "AQM: a DMA engine did not stop, it stays off until the frame engine reset or a reboot\n");
+		n->aqm_requeue = true;
+		return;
 	}
 
 	if (!n->running) {
@@ -1067,7 +1292,7 @@ static void npu_aqm_work(struct work_struct *work)
 	}
 	ret = npu_aqm_start(n);
 	if (ret) {
-		npu_aqm_stop(n);
+		npu_halt(n);
 		goto failed;
 	}
 	n->aqm_running = true;
@@ -1077,6 +1302,10 @@ static void npu_aqm_work(struct work_struct *work)
 	return;
 
 failed:
+	if (READ_ONCE(n->fe_abort)) {
+		n->aqm_requeue = true;
+		return;
+	}
 	n->aqm_fail_at[n->aqm_fails++ % AQM_MAX_FAILS] = jiffies;
 	for (i = 0; i < AQM_MAX_FAILS && i < n->aqm_fails; i++)
 		if (time_before(jiffies, n->aqm_fail_at[i] + 3600 * HZ))
@@ -1086,55 +1315,155 @@ failed:
 			recent);
 		return;
 	}
-	schedule_delayed_work(&n->aqm_work,
-			      backoff_s[min_t(unsigned int, recent - 1,
-					      ARRAY_SIZE(backoff_s) - 1)] * HZ);
+	/* mod: an interrupt may have queued it for now while the cores stopped */
+	mod_delayed_work(system_wq, &n->aqm_work,
+			 backoff_s[min_t(unsigned int, recent - 1,
+					 ARRAY_SIZE(backoff_s) - 1)] * HZ);
+}
+
+static void npu_aqm_work(struct work_struct *work)
+{
+	struct mtk_npu *n = container_of(to_delayed_work(work), struct mtk_npu,
+					 aqm_work);
+
+	mutex_lock(&n->ctl);
+	npu_aqm_check(n);
+	mutex_unlock(&n->ctl);
+}
+
+/* from mtk_eth_soc, see enum mtk_tops_event */
+static int npu_tops_event(struct notifier_block *nb, unsigned long event,
+			  void *data)
+{
+	struct mtk_npu *n = container_of(nb, struct mtk_npu, tops_nb);
+	unsigned long flags;
+
+	switch (event) {
+	case MTK_TOPS_FE_RESET:
+		WRITE_ONCE(n->fe_abort, true);
+		wake_up(&n->wait);
+		mutex_lock(&n->ctl);
+		if (n->aqm_running)
+			n->aqm_requeue = true;
+		else if (n->running && !aqm)
+			dev_warn(n->dev, "frame engine reset, cores stopped; load the module again to start them\n");
+		npu_halt(n);
+		n->fe_gone = true;
+		mutex_unlock(&n->ctl);
+		break;
+	case MTK_TOPS_FE_RESET_DONE:
+		mutex_lock(&n->ctl);
+		n->fe_gone = false;
+		/* started during the reset (this driver was just loaded): start over */
+		if (n->aqm_running)
+			n->aqm_requeue = true;
+		/* also looks again whether the DMA engines are idle now */
+		npu_halt(n);
+		WRITE_ONCE(n->fe_abort, false);
+		if (aqm && n->aqm_requeue)
+			mod_delayed_work(system_wq, &n->aqm_work,
+					 msecs_to_jiffies(AQM_FE_RESET_DELAY_MS));
+		n->aqm_requeue = false;
+		mutex_unlock(&n->ctl);
+		break;
+	case MTK_TOPS_TDMA_HUNG:
+		spin_lock_irqsave(&n->lock, flags);
+		if (n->running) {
+			WRITE_ONCE(n->tdma_hung, true);
+			mod_delayed_work(system_wq, &n->aqm_work, 0);
+		}
+		spin_unlock_irqrestore(&n->lock, flags);
+		break;
+	}
+
+	return NOTIFY_OK;
+}
+
+/*
+ * Stop for good. Nothing can start the cores or steering again: the supervisor
+ * ends first (disabled, so that neither an interrupt nor an event can queue it
+ * any more), then the interrupts. The events of mtk_eth_soc end last, so that a
+ * frame engine reset still waits while the TDMA is stopped here.
+ */
+static void npu_quiesce(struct mtk_npu *n)
+{
+	/* no steering to TOPS from here on, while the cores still serve */
+	if (aqm)
+		mtk_ppe_tops_steer_any(0, false);
+	mtk_ppe_tops_consumer(false);
+
+	disable_delayed_work_sync(&n->aqm_work);
+	if (n->wdt_irq_on)
+		disable_irq(n->wdt_irq);
+	n->wdt_irq_on = false;
+	if (n->mbox_irq_on)
+		disable_irq(n->mbox_irq);
+	n->mbox_irq_on = false;
+
+	mutex_lock(&n->ctl);
+	npu_halt(n);
+	mutex_unlock(&n->ctl);
+	disable_work_sync(&n->tops_work);
+
+	if (n->tops_nb_on)
+		mtk_tops_unregister_notifier(&n->tops_nb);
+	n->tops_nb_on = false;
+}
+
+static void npu_free_chunks(struct mtk_npu *n)
+{
+	int i;
+
+	for (i = 0; i < AQM_CHUNKS; i++) {
+		if (n->aqm_chunk_va[i])
+			dma_free_coherent(n->dev, AQM_CHUNK_SIZE,
+					  n->aqm_chunk_va[i], n->aqm_chunk[i]);
+		n->aqm_chunk_va[i] = NULL;
+		n->aqm_chunk[i] = 0;
+	}
 }
 
 static void npu_teardown(struct mtk_npu *n)
 {
-	/* no steering to TOPS from here on, before the cores stop serving */
-	cancel_delayed_work_sync(&n->aqm_work);
-	if (aqm)
-		mtk_ppe_tops_steer_any(0, false);
-	cancel_work_sync(&n->tops_work);
-	mtk_ppe_tops_consumer(false);
+	int i;
 
-	if (n->wdt_irq_on)
-		disable_irq(n->wdt_irq);
-	if (n->mbox_irq_on)
-		disable_irq(n->mbox_irq);
-
-	if (n->running) {
-		npu_stop_cores();
-		n->running = false;
-		mtk_npu_fw_clean_up();
-	}
-	cancel_work_sync(&n->tops_work);
-	if (n->powered)
-		npu_tdma_drain_stop(n);
-
+	npu_quiesce(n);
 	npu_mbox_unregister(n);
+
+	if (WARN_ON(n->dma_stuck)) {
+		/*
+		 * A DMA engine may still use the DRAM chunks and the rings in
+		 * the L2 SRAM: neither freed nor powered off, on purpose. The
+		 * references on the power domains outlive this driver.
+		 */
+		dev_err(n->dev, "a DMA engine did not stop: its memory stays reserved and powered, reboot\n");
+		for (i = 0; n->pds && i < n->pds->num_pds; i++)
+			pm_runtime_get_noresume(n->pds->pd_devs[i]);
+		return;
+	}
+
+	npu_free_chunks(n);
 	npu_power_off(n);
+	dev_pm_domain_detach_list(n->pds);
 }
 
 /*
- * The AQM's DRAM chunks, kept for the lifetime of the device: devres frees
- * them after remove() has stopped the cores and the TDMA. They lie below
- * 4 GiB as HPDMA takes 32-bit addresses. Without them the program keeps its
- * frames in the packet SRAM.
+ * The AQM's DRAM chunks, kept for the lifetime of the device and freed by
+ * npu_teardown() only once the DMA engines are idle. They lie below 4 GiB as
+ * HPDMA takes 32-bit addresses. Without them the program keeps its frames in
+ * the packet SRAM.
  */
 static void npu_aqm_alloc_chunks(struct mtk_npu *n)
 {
-	void *va;
 	int i;
 
 	if (dma_set_mask_and_coherent(n->dev, DMA_BIT_MASK(32)))
 		goto fail;
 	for (i = 0; i < AQM_CHUNKS; i++) {
-		va = dmam_alloc_coherent(n->dev, AQM_CHUNK_SIZE, &n->aqm_chunk[i],
-					 GFP_KERNEL);
-		if (!va)
+		n->aqm_chunk_va[i] = dma_alloc_coherent(n->dev, AQM_CHUNK_SIZE,
+							&n->aqm_chunk[i],
+							GFP_KERNEL);
+		if (!n->aqm_chunk_va[i])
 			goto fail;
 	}
 	dev_info(n->dev, "AQM frames in DRAM: %pad, %pad\n", &n->aqm_chunk[0],
@@ -1142,8 +1471,28 @@ static void npu_aqm_alloc_chunks(struct mtk_npu *n)
 	return;
 fail:
 	dev_warn(n->dev, "AQM: no DRAM chunks, frames in the packet SRAM\n");
-	for (i = 0; i < AQM_CHUNKS; i++)
-		n->aqm_chunk[i] = 0;
+	npu_free_chunks(n);
+}
+
+/* checked before anything is powered */
+static int npu_aqm_check_params(struct mtk_npu *n)
+{
+	if (!load_fw || (aqm_wan_port != 1 && aqm_wan_port != 2 &&
+			 aqm_wan_port != 15)) {
+		dev_err(n->dev, "aqm needs load_fw and aqm_wan_port 1, 2 or 15\n");
+		return -EINVAL;
+	}
+	if (aqm_ports > U16_MAX) {
+		dev_err(n->dev, "aqm_ports is a mask of PSE ports 0-15\n");
+		return -EINVAL;
+	}
+	/* without the frame engine registers the TDMA cannot be stopped */
+	if (!n->netsys) {
+		dev_err(n->dev, "aqm needs mediatek,netsys in the device tree\n");
+		return -EINVAL;
+	}
+
+	return 0;
 }
 
 static int mtk_npu_probe(struct platform_device *pdev)
@@ -1164,6 +1513,8 @@ static int mtk_npu_probe(struct platform_device *pdev)
 
 	n->dev = dev;
 	spin_lock_init(&n->lock);
+	mutex_init(&n->ctl);
+	n->tops_nb.notifier_call = npu_tops_event;
 	INIT_WORK(&n->tops_work, npu_tops_work);
 	INIT_DELAYED_WORK(&n->aqm_work, npu_aqm_work);
 	init_waitqueue_head(&n->wait);
@@ -1185,10 +1536,6 @@ static int mtk_npu_probe(struct platform_device *pdev)
 	if (ret)
 		return dev_err_probe(dev, ret, "getting the clocks\n");
 
-	ret = devm_pm_domain_attach_list(dev, &pd_data, &n->pds);
-	if (ret < 0)
-		return dev_err_probe(dev, ret, "attaching the power domains\n");
-
 	ret = devm_pm_runtime_enable(dev);
 	if (ret)
 		return ret;
@@ -1204,16 +1551,53 @@ static int mtk_npu_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+	if (aqm) {
+		ret = npu_aqm_check_params(n);
+		if (ret)
+			goto err_unmap;
+	}
+
+	/* not devm: npu_teardown() may have to keep them on */
+	ret = dev_pm_domain_attach_list(dev, &pd_data, &n->pds);
+	if (ret < 0) {
+		dev_err_probe(dev, ret, "attaching the power domains\n");
+		goto err_unmap;
+	}
+
 	ret = npu_power_on(n);
 	if (ret) {
 		dev_err(dev, "power on failed: %d\n", ret);
-		goto err_unmap;
+		goto err_detach;
+	}
+	/* tops-aqm counts time in cycles of its cores and takes 800 MHz for granted */
+	for (i = 0; i < ARRAY_SIZE(npu_clk_names); i++)
+		dev_info(dev, "clock %s: %lu Hz\n", npu_clk_names[i],
+			 clk_get_rate(n->clks[i].clk));
+
+	ret = mtk_tops_register_notifier(&n->tops_nb, &n->fe_gone);
+	if (ret)
+		goto err_power_off;
+	n->tops_nb_on = true;
+
+	/*
+	 * An engine that an earlier load of this driver could not stop still
+	 * uses the L2 SRAM: look before the memory test writes to it.
+	 */
+	mutex_lock(&n->ctl);
+	/* a reset that began before the notifier was there: only its end comes */
+	if (n->fe_gone)
+		WRITE_ONCE(n->fe_abort, true);
+	npu_dma_stop(n);
+	mutex_unlock(&n->ctl);
+	if (n->dma_stuck) {
+		ret = -EBUSY;
+		goto err_teardown;
 	}
 
 	/* the mailbox and watchdog registers answer only with power on */
 	ret = mtk_npu_mbox_init(pdev);
 	if (ret)
-		goto err_power_off;
+		goto err_teardown;
 	n->mbox_irq_on = true;
 
 	ret = devm_request_irq(dev, n->wdt_irq, npu_wdt_irq, 0,
@@ -1237,26 +1621,25 @@ static int mtk_npu_probe(struct platform_device *pdev)
 			 ktime_us_delta(ktime_get(), start));
 
 	if (aqm) {
-		if (!load_fw || (aqm_wan_port != 1 && aqm_wan_port != 2 &&
-				 aqm_wan_port != 15)) {
-			dev_err(dev, "aqm needs load_fw and aqm_wan_port 1, 2 or 15\n");
-			ret = -EINVAL;
-			goto err_teardown;
-		}
 		if (aqm_dram)
 			npu_aqm_alloc_chunks(n);
 		/* armed now, active once the program reports LIVE */
 		ret = mtk_ppe_tops_steer_any(aqm_ports, true);
-		if (ret < 0)
+		if (ret < 0) {
 			dev_err(dev, "AQM: steering not armed: %d\n", ret);
+			goto err_teardown;
+		}
 	}
 
-	if (load_fw) {
+	/* the supervisor boots the cores itself, and again when that fails */
+	if (load_fw && aqm) {
+		schedule_delayed_work(&n->aqm_work, 0);
+	} else if (load_fw) {
+		mutex_lock(&n->ctl);
 		ret = npu_boot(n);
-		if (ret && !aqm)
+		mutex_unlock(&n->ctl);
+		if (ret)
 			goto err_teardown;
-		if (aqm)
-			schedule_delayed_work(&n->aqm_work, 0);
 	}
 
 	n->dbg = debugfs_create_dir("mtk-npu", NULL);
@@ -1277,6 +1660,8 @@ err_teardown:
 
 err_power_off:
 	npu_power_off(n);
+err_detach:
+	dev_pm_domain_detach_list(n->pds);
 err_unmap:
 	if (n->netsys)
 		iounmap(n->netsys);
@@ -1293,6 +1678,12 @@ static void mtk_npu_remove(struct platform_device *pdev)
 		iounmap(n->netsys);
 }
 
+/* reboot and kexec: no DMA into memory that the next kernel uses */
+static void mtk_npu_shutdown(struct platform_device *pdev)
+{
+	npu_quiesce(platform_get_drvdata(pdev));
+}
+
 static const struct of_device_id mtk_npu_match[] = {
 	{ .compatible = "mediatek,mt7988-npu" },
 	{ }
@@ -1302,6 +1693,7 @@ MODULE_DEVICE_TABLE(of, mtk_npu_match);
 static struct platform_driver mtk_npu_driver = {
 	.probe = mtk_npu_probe,
 	.remove = mtk_npu_remove,
+	.shutdown = mtk_npu_shutdown,
 	.driver = {
 		.name = "mtk-npu",
 		.of_match_table = mtk_npu_match,
