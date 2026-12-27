@@ -1925,7 +1925,6 @@ struct mtk_eth {
 		u8 tdma_tx_hang_count;
 		bool tdma_hung;
 		u32 tdma_dtx;
-		u32 tdma_oq;
 		u32 tdma_drx;
 	} reset;
 };
