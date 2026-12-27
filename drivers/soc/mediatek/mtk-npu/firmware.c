@@ -6,6 +6,7 @@
  */
 
 #include <linux/arm-smccc.h>
+#include <linux/crc32.h>
 #include <linux/device.h>
 #include <linux/dma-mapping.h>
 #include <linux/err.h>
@@ -15,6 +16,9 @@
 #include <linux/of_device.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
+#include <linux/slab.h>
+#include <linux/string.h>
+#include <linux/unaligned.h>
 
 #include "npu/firmware.h"
 #include "npu/internal.h"
@@ -194,7 +198,6 @@ const char *mtk_npu_fw_attr_get_property(enum npu_role_type rtype, u32 idx)
 const char *mtk_npu_fw_attr_get_value(enum npu_role_type rtype,
 				       const char *property)
 {
-	u32 plen = strlen(property);
 	u32 nattr;
 	u32 i;
 
@@ -203,7 +206,7 @@ const char *mtk_npu_fw_attr_get_value(enum npu_role_type rtype,
 
 	nattr = npu_fw_infos[rtype].nattr;
 	for (i = 0; i < nattr; i++) {
-		if (!strncmp(property, npu_fw_infos[rtype].attrs[i].property, plen))
+		if (!strcmp(property, npu_fw_infos[rtype].attrs[i].property))
 			return npu_fw_infos[rtype].attrs[i].value;
 	}
 
@@ -221,10 +224,18 @@ static bool mtk_npu_fw_support_plat(const struct npu_fw_header *fw_hdr)
 	return false;
 }
 
-static int mtk_npu_fw_valid_hdr(const struct npu_fw *tfw, uint32_t fw_size)
+/* CRC32 as the images have it, that of zlib */
+static u32 mtk_npu_fw_crc(const void *p, size_t len)
+{
+	return ~crc32_le(~0, p, len);
+}
+
+static int mtk_npu_fw_valid_hdr(const struct npu_fw *tfw, size_t fw_size,
+				enum npu_role_type role)
 {
 	const struct npu_fw_header *fw_hdr = &tfw->hdr;
-	u32 total_size;
+	struct npu_fw_header hdr;
+	u32 payload_len;
 	u32 ph_len;
 
 	if (fw_size < FW_HLEN) {
@@ -237,15 +248,21 @@ static int mtk_npu_fw_valid_hdr(const struct npu_fw *tfw, uint32_t fw_size)
 		return -EBADF;
 	}
 
-	if (le16_to_cpu(fw_hdr->hdr_ver) != NPU_FW_HDR_VER) {
-		NPU_ERR("unsupport npu fw header: %u\n",
-			      le16_to_cpu(fw_hdr->hdr_ver));
+	if (fw_hdr->hdr_ver != NPU_FW_HDR_VER) {
+		NPU_ERR("unsupport npu fw header: %u\n", fw_hdr->hdr_ver);
 		return -EBADF;
 	}
 
 	if (le16_to_cpu(fw_hdr->hdr_len) != sizeof(struct npu_fw_header)) {
 		NPU_ERR("npu fw header length mismatch\n");
 		return -EBADF;
+	}
+
+	hdr = *fw_hdr;
+	hdr.hdr_crc = 0;
+	if (mtk_npu_fw_crc(&hdr, sizeof(hdr)) != le32_to_cpu(fw_hdr->hdr_crc)) {
+		NPU_ERR("npu fw header CRC mismatch\n");
+		return -EBADMSG;
 	}
 
 	if (fw_hdr->part_hdr_len != sizeof(struct npu_fw_part_hdr)) {
@@ -260,8 +277,9 @@ static int mtk_npu_fw_valid_hdr(const struct npu_fw *tfw, uint32_t fw_size)
 		return -EBADF;
 	}
 
-	if (fw_hdr->role >= __NPU_ROLE_TYPE_MAX) {
-		NPU_ERR("unsupport npu role: %u\n", fw_hdr->role);
+	/* the two images are not interchangeable */
+	if (fw_hdr->role != role) {
+		NPU_ERR("npu fw role %u, expected %u\n", fw_hdr->role, role);
 		return -EBADF;
 	}
 
@@ -272,22 +290,41 @@ static int mtk_npu_fw_valid_hdr(const struct npu_fw *tfw, uint32_t fw_size)
 	}
 
 	ph_len = fw_hdr->part_hdr_len * fw_hdr->num_parts;
-	total_size = fw_hdr->hdr_len + ph_len + fw_hdr->payload_len;
-
-	if (total_size > fw_size) {
+	payload_len = le32_to_cpu(fw_hdr->payload_len);
+	if (fw_size - FW_HLEN < ph_len ||
+	    fw_size - FW_HLEN - ph_len < payload_len) {
 		NPU_ERR("firmware incomplete\n");
 		return -EBADF;
+	}
+
+	if (mtk_npu_fw_crc(FW_DATA(tfw), ph_len) !=
+	    le32_to_cpu(fw_hdr->part_hdr_crc) ||
+	    mtk_npu_fw_crc(FW_DATA(tfw) + ph_len, payload_len) !=
+	    le32_to_cpu(fw_hdr->payload_crc)) {
+		NPU_ERR("npu fw CRC mismatch\n");
+		return -EBADMSG;
 	}
 
 	return 0;
 }
 
+/* the memory behind each part, for both roles alike */
+static const u32 npu_part_max[__NPU_PART_TYPE_MAX] = {
+	[NPU_PART_TYPE_IRAM0] = CORE_X_XTCM_LEN,
+	[NPU_PART_TYPE_DRAM0] = CORE_X_XTCM_LEN,
+	[NPU_PART_TYPE_L2SRAM] = L2SRAM_COM_LEN,
+	[NPU_PART_TYPE_METADATA] = SZ_64K,
+};
+static_assert(CORE_M_XTCM_LEN == CORE_X_XTCM_LEN);
+
+/* mtk_npu_fw_valid_hdr() has shown that the headers and payload_len are in the file */
 static int mtk_npu_fw_init_part_data(const struct npu_fw *fw,
 				     struct npu_fw_part *part)
 {
+	const u8 *payload = FW_DATA(fw) + FW_PART_HLEN(fw) * FW_NUM_PARTS(fw);
+	u32 left = le32_to_cpu(fw->hdr.payload_len);
 	const struct npu_fw_part_hdr *phdr;
-	uint32_t part_off = FW_PART_HLEN(fw) * FW_NUM_PARTS(fw);
-	int ret = 0;
+	u32 size;
 	u8 i;
 
 	for (i = 0; i < FW_NUM_PARTS(fw); i++) {
@@ -297,16 +334,29 @@ static int mtk_npu_fw_init_part_data(const struct npu_fw *fw,
 			NPU_ERR("unknown part type: %u\n", phdr->part_type);
 			return -EBADF;
 		}
+		if (part->hdr[phdr->part_type]) {
+			NPU_ERR("part type %u twice\n", phdr->part_type);
+			return -EBADF;
+		}
+
+		size = le32_to_cpu(phdr->size);
+		if (size > left || size > npu_part_max[phdr->part_type] ||
+		    (phdr->part_type != NPU_PART_TYPE_METADATA && size % 4)) {
+			NPU_ERR("part type %u: bad size %u\n",
+				phdr->part_type, size);
+			return -EBADF;
+		}
 
 		part->hdr[phdr->part_type] = phdr;
+		part->payload[phdr->part_type] = payload;
 
-		/* get part payload */
-		part->payload[phdr->part_type] = FW_DATA(fw) + part_off;
-
-		part_off += ALIGN(le32_to_cpu(phdr->size), PAYLOAD_ALIGNMENT);
+		/* the padding of the last part may be missing */
+		size = min(ALIGN(size, PAYLOAD_ALIGNMENT), left);
+		payload += size;
+		left -= size;
 	}
 
-	return ret;
+	return 0;
 }
 
 #if defined(CONFIG_MTK_NPU_SECURE_FW)
@@ -553,143 +603,107 @@ static int __mtk_npu_fw_bring_up_core(const struct npu_fw *tfw,
 }
 #endif /* defined(CONFIG_MTK_NPU_SECURE_FW) */
 
+static void mtk_npu_fw_free_info(struct npu_fw_info *info)
+{
+	u32 i;
+
+	for (i = 0; i < info->nattr; i++) {
+		kfree(info->attrs[i].property);
+		kfree(info->attrs[i].value);
+	}
+	kfree(info->attrs);
+	memset(info, 0, sizeof(*info));
+}
+
+/* a string that ends inside the metadata, NULL if there is none at ofs */
+static const char *mtk_npu_fw_meta_str(const u8 *meta, u32 len, u32 ofs)
+{
+	if (!ofs || ofs >= len || !meta[ofs] ||
+	    strnlen(meta + ofs, len - ofs) == len - ofs)
+		return NULL;
+
+	return meta + ofs;
+}
+
+/*
+ * The metadata: the number of attributes, the offsets of property and value of
+ * each, then the strings. nattr only counts complete pairs.
+ */
 static int mtk_npu_fw_get_info(const struct npu_fw *tfw, struct npu_fw_part *part)
 {
-	const struct npu_fw_part_hdr *phdr;
-	const u8 *payload;
-	struct npu_fw_info *fw_info;
-	struct npu_fw_attr *attrs;
-	u32 kofs, klen, vofs, vlen;
-	u32 meta_len;
-	u32 ofs = 0;
-	u32 nattr;
-	int i;
+	const struct npu_fw_part_hdr *phdr = part->hdr[NPU_PART_TYPE_METADATA];
+	const u8 *meta = part->payload[NPU_PART_TYPE_METADATA];
+	struct npu_fw_info *info = &npu_fw_infos[FW_ROLE(tfw)];
+	u32 len, nattr, i;
 
-	if (!tfw || !part)
-		return -EINVAL;
+	mtk_npu_fw_free_info(info);
+	info->git_commit_id = le64_to_cpu(FW_GIT_ID(tfw));
+	info->build_ts = le32_to_cpu(FW_BUILD_TS(tfw));
 
-	if (FW_ROLE(tfw) >= __NPU_ROLE_TYPE_MAX)
-		return -EINVAL;
-
-	phdr = part->hdr[NPU_PART_TYPE_METADATA];
-	payload = part->payload[NPU_PART_TYPE_METADATA];
-	if (!phdr || !payload)
+	len = phdr ? le32_to_cpu(phdr->size) : 0;
+	if (!len)
 		return 0;
+	if (len < 4)
+		goto bad;
 
-	meta_len = le32_to_cpu(phdr->size);
-	if (!meta_len)
-		return 0;
+	nattr = get_unaligned_le32(meta);
+	if (nattr > (len - 4) / 8)
+		goto bad;
 
-	fw_info = &npu_fw_infos[FW_ROLE(tfw)];
-	fw_info->nattr = nattr = le32_to_cpu(*((u32 *)payload));
-	ofs += 0x4;
-
-	fw_info->attrs = devm_kcalloc(npu.dev,
-				      nattr * 2,
-				      sizeof(char *),
-				      GFP_KERNEL);
-	if (!fw_info->attrs) {
-		fw_info->nattr = 0;
-		return -ENOMEM;
-	}
-	attrs = fw_info->attrs;
+	info->attrs = kcalloc(nattr, sizeof(*info->attrs), GFP_KERNEL);
+	if (!info->attrs)
+		goto no_mem;
 
 	for (i = 0; i < nattr; i++) {
-		struct npu_fw_attr *attr = &attrs[i];
+		struct npu_fw_attr *attr = &info->attrs[i];
+		const char *key, *val;
 
-		/* get property offset */
-		if (ofs + (i * 2) * 0x4 >= meta_len)
-			break;
-		kofs = le32_to_cpu(*((u32 *)(payload + ofs + (i * 2) * 0x4)));
+		key = mtk_npu_fw_meta_str(meta, len,
+					  get_unaligned_le32(meta + 4 + i * 8));
+		val = mtk_npu_fw_meta_str(meta, len,
+					  get_unaligned_le32(meta + 8 + i * 8));
+		if (!key || !val)
+			goto bad;
 
-		/* get value offset */
-		if (ofs + (i * 2 + 1) * 0x4 >= meta_len)
-			break;
-		vofs = le32_to_cpu(*((u32 *)(payload + ofs + (i * 2 + 1) * 0x4)));
-
-		klen = strlen(payload + kofs);
-		vlen = strlen(payload + vofs);
-		if (!kofs || !vofs || !klen || !vlen) {
-			NPU_ERR("invalid attribute property value pair, kofs: %u, klen: %u, vofs: %u, vlen: %u\n",
-				 kofs, klen, vofs, vlen);
-			break;
-		}
-
-		attr->property = devm_kzalloc(npu.dev,
-					 sizeof(char) * klen + 1,
-					 GFP_KERNEL);
-		if (!attr->property)
-			goto err_out;
-
-		attr->value = devm_kzalloc(npu.dev,
-					 sizeof(char) * vlen + 1,
-					 GFP_KERNEL);
-		if (!attr->value) {
-			devm_kfree(npu.dev, attr->property);
-			goto err_out;
-		}
-
-		memcpy(attr->property, payload + kofs, klen);
-		memcpy(attr->value, payload + vofs, vlen);
+		attr->property = kstrdup(key, GFP_KERNEL);
+		attr->value = kstrdup(val, GFP_KERNEL);
+		/* free_info() takes a pair with one half missing */
+		info->nattr = i + 1;
+		if (!attr->property || !attr->value)
+			goto no_mem;
 	}
-
-	fw_info->git_commit_id = le64_to_cpu(FW_GIT_ID(tfw));
-	fw_info->build_ts = le32_to_cpu(FW_BUILD_TS(tfw));
 
 	return 0;
 
-err_out:
-	fw_info->git_commit_id = 0;
-	fw_info->build_ts = 0;
+bad:
+	NPU_ERR("invalid firmware metadata\n");
+	mtk_npu_fw_free_info(info);
+	return -EBADF;
 
-	for (i = i - 1; i >= 0; i--) {
-		devm_kfree(npu.dev, attrs[i].property);
-		devm_kfree(npu.dev, attrs[i].value);
-	}
-
-	devm_kfree(npu.dev, attrs);
-
+no_mem:
+	mtk_npu_fw_free_info(info);
 	return -ENOMEM;
 }
 
 static void mtk_npu_fw_put_info(void)
 {
 	enum npu_role_type rtype;
-	struct npu_fw_attr *attrs;
-	u32 nattr;
-	u32 i;
 
-	for (rtype = NPU_ROLE_TYPE_MGMT; rtype < __NPU_ROLE_TYPE_MAX; rtype++) {
-		nattr = npu_fw_infos[rtype].nattr;
-		attrs = npu_fw_infos[rtype].attrs;
-
-		npu_fw_infos[rtype].git_commit_id = 0;
-		npu_fw_infos[rtype].build_ts = 0;
-
-		if (!nattr)
-			continue;
-
-		for (i = 0; i < nattr; i++) {
-			devm_kfree(npu.dev, attrs[i].property);
-			devm_kfree(npu.dev, attrs[i].value);
-		}
-
-		devm_kfree(npu.dev, attrs);
-
-		npu_fw_infos[rtype].nattr = 0;
-		npu_fw_infos[rtype].attrs = NULL;
-	}
+	for (rtype = NPU_ROLE_TYPE_MGMT; rtype < __NPU_ROLE_TYPE_MAX; rtype++)
+		mtk_npu_fw_free_info(&npu_fw_infos[rtype]);
 }
 
-static int mtk_npu_fw_bring_up_core(const char *fw_path)
+static int mtk_npu_fw_bring_up_core(const char *fw_path, enum npu_role_type role)
 {
 	const struct firmware *fw;
 	const struct npu_fw *tfw;
 	struct npu_fw_part part = {};
 	struct tm tm = {0};
+	const char *ver;
 	int ret;
 
-	ret = request_firmware(&fw, fw_path, npu.dev);
+	/* direct: no wait for a user space helper */
+	ret = request_firmware_direct(&fw, fw_path, npu.dev);
 	if (ret) {
 		NPU_ERR("request %s firmware failed\n", fw_path);
 		return ret;
@@ -697,7 +711,7 @@ static int mtk_npu_fw_bring_up_core(const char *fw_path)
 
 	tfw = (const void *)fw->data;
 
-	ret = mtk_npu_fw_valid_hdr(tfw, fw->size);
+	ret = mtk_npu_fw_valid_hdr(tfw, fw->size, role);
 	if (ret) {
 		NPU_ERR("valid fw: %s image failed: %d\n", fw_path, ret);
 		goto err_out;
@@ -718,15 +732,14 @@ static int mtk_npu_fw_bring_up_core(const char *fw_path)
 	ret = __mtk_npu_fw_bring_up_core(tfw, &part);
 	if (ret) {
 		NPU_ERR("bring up core %s failed\n", fw_path);
-		mtk_npu_fw_put_info();
 		goto err_out;
 	}
 
 	mtk_npu_fw_get_built_date(FW_ROLE(tfw), &tm);
 
 	NPU_NOTICE("NPU Load Firmware: %s\n", fw_path);
-	NPU_NOTICE("\tFirmware version:\t%s\n",
-		    mtk_npu_fw_attr_get_value(FW_ROLE(tfw), "version"));
+	ver = mtk_npu_fw_attr_get_value(FW_ROLE(tfw), "version");
+	NPU_NOTICE("\tFirmware version:\t%s\n", ver ? ver : "-");
 	NPU_NOTICE("\tGit revision:\t\t%llx\n",
 		    mtk_npu_fw_get_git_commit_id(FW_ROLE(tfw)));
 	NPU_NOTICE("\tBuilt date:\t\t%04ld/%02d/%02d %02d:%02d:%02d\n",
@@ -743,11 +756,14 @@ int mtk_npu_fw_bring_up_cores(const char *mgmt, const char *offload)
 {
 	int ret;
 
-	ret = mtk_npu_fw_bring_up_core(mgmt);
+	ret = mtk_npu_fw_bring_up_core(mgmt, NPU_ROLE_TYPE_MGMT);
+	if (!ret)
+		ret = mtk_npu_fw_bring_up_core(offload, NPU_ROLE_TYPE_CLUSTER);
+	/* the caller stops the core that may run already */
 	if (ret)
-		return ret;
+		mtk_npu_fw_put_info();
 
-	return mtk_npu_fw_bring_up_core(offload);
+	return ret;
 }
 
 #if defined(CONFIG_MTK_NPU_CORE_DEBUG)
