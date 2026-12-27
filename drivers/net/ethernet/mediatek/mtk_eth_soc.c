@@ -3755,6 +3755,11 @@ int mtk_qos_lookup(struct mtk_eth *eth, int id, u32 prio)
 			return READ_ONCE(t->queue[band - 1]);
 	}
 
+	/* a TBF alone: everything goes through its one queue */
+	q = READ_ONCE(t->tbf_queue);
+	if (q >= 0)
+		return q;
+
 	if (prio) {
 		for (i = 0; i < MTK_QOS_PRIO_NUM; i++) {
 			q = READ_ONCE(m->queue[i]);
@@ -3816,6 +3821,8 @@ static bool mtk_qos_queue_mapped(struct mtk_eth *eth, int q)
 		for (j = 0; j < eth->qos.tc[i].bands; j++)
 			if (eth->qos.tc[i].queue[j] == q)
 				return true;
+		if (eth->qos.tc[i].tbf_queue == q)
+			return true;
 		m = &eth->qos.map[i];
 		if (m->def == q)
 			return true;
@@ -4083,7 +4090,8 @@ out:
 /* Offloaded tc qdiscs (TC_SETUP_QDISC_TBF / _ETS) on a GMAC that is not a
  * DSA conduit, so the QDMA can be set up the standard way, e.g. from
  * systemd-networkd's [TokenBucketFilter] and [EnhancedTransmissionSelection]:
- *  - a TBF on the root becomes a scheduler (1-3) with the TBF's rate;
+ *  - a TBF on the root becomes a scheduler (1-3) with the TBF's rate and,
+ *    while no ETS is under it, one queue (8-15) that takes all the traffic;
  *  - an ETS on the root or under that TBF gets a free queue (8-15) per band
  *    on that scheduler (WFQ). The strict band, at most one and the first as
  *    in ETS, gets the scheduler's rate as its minimum: a queue under its
@@ -4214,6 +4222,33 @@ static void mtk_qos_tc_put_sched(struct mtk_eth *eth, struct mtk_qos_tc *t)
 	t->sched = -1;
 }
 
+static void mtk_qos_tc_tbf_queue_clear(struct mtk_eth *eth, struct mtk_qos_tc *t)
+{
+	int q = t->tbf_queue;
+
+	if (q < 0)
+		return;
+	WRITE_ONCE(t->tbf_queue, -1);
+	mtk_qos_tc_clear_queue(eth, q);
+}
+
+/* Without a queue on it the TBF's scheduler shapes nothing. */
+static int mtk_qos_tc_tbf_queue_set(struct mtk_eth *eth, struct mtk_qos_tc *t)
+{
+	int q = t->tbf_queue;
+
+	if (q < 0)
+		q = mtk_qos_free_queue(eth);
+	if (q < 0)
+		return q;
+	mtk_qos_tc_write_queue(eth, q, t->sched,
+			       min_t(u32, t->tbf_kbps, MTK_QOS_TC_DRR_MIN_KBPS),
+			       15);
+	WRITE_ONCE(t->tbf_queue, q);
+
+	return 0;
+}
+
 static int mtk_qos_tc_get_sched(struct mtk_eth *eth, struct mtk_qos_tc *t)
 {
 	int s;
@@ -4269,6 +4304,17 @@ int mtk_qos_setup_tc_tbf(struct net_device *dev, struct tc_tbf_qopt_offload *opt
 		if (t->strict >= 0)
 			mtk_qos_tc_write_queue(eth, t->queue[t->strict], t->sched,
 					       kbps, 15);
+		if (!t->ets) {
+			err = mtk_qos_tc_tbf_queue_set(eth, t);
+			if (err) {
+				NL_SET_ERR_MSG_MOD(opt->extack,
+						   "QDMA offload: no free queue");
+				t->tbf = 0;
+				t->tbf_kbps = 0;
+				mtk_qos_tc_put_sched(eth, t);
+				break;
+			}
+		}
 		netdev_info(dev, "QDMA scheduler %d: %llu kbit/s\n", t->sched,
 			    kbps);
 		break;
@@ -4277,6 +4323,7 @@ int mtk_qos_setup_tc_tbf(struct net_device *dev, struct tc_tbf_qopt_offload *opt
 			break;
 		t->tbf = 0;
 		t->tbf_kbps = 0;
+		mtk_qos_tc_tbf_queue_clear(eth, t);
 		if (t->sched >= 0)
 			mtk_qos_tc_write_sched(eth, t->sched, 0);
 		mtk_qos_tc_put_sched(eth, t);
@@ -4329,6 +4376,7 @@ int mtk_qos_setup_tc_ets(struct net_device *dev, struct tc_ets_qopt_offload *opt
 		}
 		/* a new setup replaces the old one as a whole */
 		mtk_qos_tc_ets_clear(eth, t);
+		mtk_qos_tc_tbf_queue_clear(eth, t);
 		err = mtk_qos_tc_get_sched(eth, t);
 		if (err)
 			break;
@@ -4358,6 +4406,8 @@ int mtk_qos_setup_tc_ets(struct net_device *dev, struct tc_ets_qopt_offload *opt
 		}
 		if (err) {
 			mtk_qos_tc_ets_clear(eth, t);
+			if (t->tbf)
+				mtk_qos_tc_tbf_queue_set(eth, t);
 			mtk_qos_tc_put_sched(eth, t);
 			netdev_warn(dev, "QDMA offload: not enough free queues\n");
 			break;
@@ -4371,6 +4421,8 @@ int mtk_qos_setup_tc_ets(struct net_device *dev, struct tc_ets_qopt_offload *opt
 		if (t->ets != opt->handle)
 			break;
 		mtk_qos_tc_ets_clear(eth, t);
+		if (t->tbf)
+			mtk_qos_tc_tbf_queue_set(eth, t);
 		mtk_qos_tc_put_sched(eth, t);
 		break;
 	case TC_ETS_STATS:
@@ -4397,6 +4449,7 @@ static void mtk_qos_init(struct mtk_eth *eth)
 			eth->qos.map[i].queue[j] = -1;
 		eth->qos.tc[i].sched = -1;
 		eth->qos.tc[i].strict = -1;
+		eth->qos.tc[i].tbf_queue = -1;
 		for (j = 0; j < MTK_QOS_TC_BANDS; j++)
 			eth->qos.tc[i].queue[j] = -1;
 	}

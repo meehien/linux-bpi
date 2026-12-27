@@ -1686,6 +1686,7 @@ struct mtk_qos_map {
  * @tbf_kbps:		its rate as programmed
  * @ets:		handle of the ETS qdisc, 0 for none (written last)
  * @sched:		the scheduler both use, -1 for none
+ * @tbf_queue:		the queue of a TBF without ETS, -1 for none
  * @bands:		ETS bands, one queue each in @queue
  * @strict:		the strict band, -1 for none
  * @queue:		the QDMA queue of each band
@@ -1696,6 +1697,7 @@ struct mtk_qos_tc {
 	u32	tbf_kbps;
 	u32	ets;
 	s8	sched;
+	s8	tbf_queue;
 	u8	bands;
 	s8	strict;
 	s8	queue[MTK_QOS_TC_BANDS];
