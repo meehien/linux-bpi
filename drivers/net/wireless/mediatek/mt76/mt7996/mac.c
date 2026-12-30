@@ -1575,6 +1575,21 @@ out:
 	mt76_put_txwi(mdev, t);
 }
 
+/* frames that WED got from the PPE: it has taken their tokens back itself */
+static void
+mt7996_mac_wed_tx_done(struct mt7996_dev *dev, struct mt76_wcid *wcid,
+		       u32 count)
+{
+	struct mtk_wed_device *wed;
+
+	if (!count || !wcid)
+		return;
+
+	wed = mt7996_band_wed(dev, wcid->phy_idx);
+	if (mtk_wed_device_active(wed))
+		mtk_wed_device_tx_done(wed, wcid->idx, count);
+}
+
 static void
 mt7996_mac_tx_free(struct mt7996_dev *dev, void *data, int len)
 {
@@ -1589,6 +1604,7 @@ mt7996_mac_tx_free(struct mt7996_dev *dev, void *data, int len)
 	LIST_HEAD(free_list);
 	struct sk_buff *skb, *tmp;
 	void *end = data + len;
+	u32 wed_done = 0;
 	bool wake = false;
 	u16 total, count = 0;
 	u8 ver;
@@ -1625,6 +1641,9 @@ mt7996_mac_tx_free(struct mt7996_dev *dev, void *data, int len)
 			unsigned long valid_links;
 			unsigned int id;
 			u16 idx;
+
+			mt7996_mac_wed_tx_done(dev, wcid, wed_done);
+			wed_done = 0;
 
 			idx = FIELD_GET(MT_TXFREE_INFO_WLAN_ID, info);
 			wcid = mt76_wcid_ptr(dev, idx);
@@ -1695,6 +1714,8 @@ next:
 					trace_mt7996_mac_tx_free(dev,
 						MT7996_TXFREE_INVALID_MSDU_ID, data, len,
 						wcid ? wcid->idx : 0, msdu);
+				else
+					wed_done++;
 				continue;
 			}
 
@@ -1702,6 +1723,7 @@ next:
 					 &free_list);
 		}
 	}
+	mt7996_mac_wed_tx_done(dev, wcid, wed_done);
 
 	if (wake)
 		mt76_set_tx_blocked(&dev->mt76, false);
