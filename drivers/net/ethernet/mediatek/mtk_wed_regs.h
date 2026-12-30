@@ -168,6 +168,8 @@ struct mtk_wdma_desc {
 #define MTK_WED_TX_TKID_DYN_THR_HI			GENMASK(22, 16)
 
 #define MTK_WED_TX_TKID_STATUS				0x0e4
+/* the free tokens, observed on MT7988 */
+#define MTK_WED_TX_TKID_STATUS_FREE			GENMASK(15, 0)
 #define MTK_WED_TX_TKID_RECYC				0x0e8
 
 #define MTK_WED_TX_FREE_TO_TX_TKID_TKID_MIB		0x1c0
