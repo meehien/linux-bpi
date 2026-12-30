@@ -1329,6 +1329,18 @@ static inline u8 mt7996_max_interface_num(struct mt7996_dev *dev)
 		   MT7996_WTBL_BMC_SIZE);
 }
 
+/* the WED that takes the frames from the PPE to a station of this band */
+static inline struct mtk_wed_device *
+mt7996_band_wed(struct mt7996_dev *dev, u8 band_idx)
+{
+	if (dev->hif2 &&
+	    ((is_mt7996(&dev->mt76) && band_idx == MT_BAND2) ||
+	     (is_mt7992(&dev->mt76) && band_idx == MT_BAND1)))
+		return &dev->mt76.mmio.wed_hif2;
+
+	return &dev->mt76.mmio.wed;
+}
+
 static inline u16 mt7996_wtbl_size(struct mt7996_dev *dev)
 {
 	return (dev->wtbl_size_group << 8) + MT7996_WTBL_BMC_SIZE;

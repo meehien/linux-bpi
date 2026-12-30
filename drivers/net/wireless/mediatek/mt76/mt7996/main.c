@@ -4499,17 +4499,6 @@ out:
 	return ret;
 }
 
-static struct mtk_wed_device *
-mt7996_sta_wed(struct mt7996_dev *dev, struct mt7996_sta_link *msta_link)
-{
-	if (dev->hif2 &&
-	    ((is_mt7996(&dev->mt76) && msta_link->wcid.phy_idx == MT_BAND2) ||
-	     (is_mt7992(&dev->mt76) && msta_link->wcid.phy_idx == MT_BAND1)))
-		return &dev->mt76.mmio.wed_hif2;
-
-	return &dev->mt76.mmio.wed;
-}
-
 struct mt7996_flow_wcid {
 	struct mtk_wed_device *wed;
 	u16 idx;
@@ -4535,7 +4524,7 @@ mt7996_sta_flow_wcids(struct mt7996_dev *dev, struct ieee80211_sta *sta,
 		if (!msta_link)
 			continue;
 
-		wed = mt7996_sta_wed(dev, msta_link);
+		wed = mt7996_band_wed(dev, msta_link->wcid.phy_idx);
 		if (!mtk_wed_device_active(wed))
 			continue;
 
@@ -4670,7 +4659,7 @@ mt7996_net_fill_forward_path(struct ieee80211_hw *hw,
 	    msta_link->wcid.idx >= mt7996_wtbl_sta_limit(dev))
 		return -EIO;
 
-	wed = mt7996_sta_wed(dev, msta_link);
+	wed = mt7996_band_wed(dev, msta_link->wcid.phy_idx);
 
 	if (!mtk_wed_device_active(wed) &&
 	    !mt76_npu_device_active(&dev->mt76))
