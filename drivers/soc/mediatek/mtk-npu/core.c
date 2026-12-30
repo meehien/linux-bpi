@@ -180,12 +180,26 @@ static bool aqm_dram = true;
 module_param(aqm_dram, bool, 0444);
 MODULE_PARM_DESC(aqm_dram, "AQM frames in 8 MiB of DRAM instead of the packet SRAM (default on)");
 
+/*
+ * aqm_sta_us: what the Wi-Fi chip holds of one station's downloads, as the time
+ * the chip takes to send it. The rest waits in the AQM, which is fair between
+ * the flows and keeps the queue short, while the chip has one long queue for
+ * each station. The program counts the frames it sends to a station, and
+ * mtk_eth_soc those that the chip is done with, see struct mtk_tops_tx_done.
+ * Bits 18:16: let at least so many A-MPDUs into the chip, 0 for the default of
+ * the program (3). With fewer the chip may have none ready for its next turn.
+ */
+static unsigned int aqm_sta_us;
+module_param(aqm_sta_us, uint, 0444);
+MODULE_PARM_DESC(aqm_sta_us, "time in us that downloads to one Wi-Fi station may wait in the chip, needs aqm_dram (0: no limit, default)");
+
 #define AQM_CHUNKS			2
 #define AQM_CHUNK_SIZE			SZ_4M
 
 /* the AQM heartbeat (milliseconds while it runs): word 126 of the management DTCM */
 #define AQM_HEARTBEAT			(TOP_CORE_M_DTCM + 126 * 4)
 #define AQM_CMD_TIMEOUT_MS		2000
+#define AQM_UNKNOWN_CMD			0xffff
 #define AQM_STALL_CHECKS		3
 #define AQM_MAX_FAILS			5
 #define AQM_FE_RESET_DELAY_MS		2000
@@ -295,6 +309,8 @@ struct mtk_npu {
 	bool aqm_requeue;		/* start again after the frame engine reset */
 	dma_addr_t aqm_chunk[AQM_CHUNKS];	/* 0: frames in the packet SRAM */
 	void *aqm_chunk_va[AQM_CHUNKS];
+	struct mtk_tops_tx_done *aqm_done;	/* NULL: the program gets none */
+	dma_addr_t aqm_done_dma;
 };
 
 static inline u32 npu_read(u32 reg)
@@ -1231,6 +1247,18 @@ static int npu_aqm_start(struct mtk_npu *n)
 			return ret ? ret : -EIO;
 		}
 	}
+	if (n->aqm_done) {
+		ret = npu_mgmt_cmd(n, 0x27, (u32)n->aqm_done_dma, &reply);
+		if (!ret && !reply)
+			ret = npu_mgmt_cmd(n, 0x28, aqm_sta_us, &reply);
+		if (ret)
+			return ret;
+		if (reply == AQM_UNKNOWN_CMD)
+			dev_info_once(n->dev, "AQM program has no limit for a Wi-Fi station\n");
+		else if (reply)
+			dev_warn(n->dev, "AQM: no limit for a Wi-Fi station, answer 0x%x\n",
+				 reply);
+	}
 	for (i = 0; i < ARRAY_SIZE(cfg); i++) {
 		if (!cfg[i].always && !cfg[i].arg)
 			continue;
@@ -1443,6 +1471,10 @@ static void npu_free_chunks(struct mtk_npu *n)
 		n->aqm_chunk_va[i] = NULL;
 		n->aqm_chunk[i] = 0;
 	}
+	if (n->aqm_done)
+		dma_free_coherent(n->dev, sizeof(*n->aqm_done), n->aqm_done,
+				  n->aqm_done_dma);
+	n->aqm_done = NULL;
 }
 
 static void npu_teardown(struct mtk_npu *n)
@@ -1451,6 +1483,9 @@ static void npu_teardown(struct mtk_npu *n)
 
 	npu_quiesce(n);
 	npu_mbox_unregister(n);
+	/* mtk_eth_soc does not write to the page any more after this */
+	if (n->aqm_done)
+		mtk_tops_set_tx_done(NULL);
 
 	if (WARN_ON(n->dma_stuck)) {
 		/*
@@ -1490,6 +1525,17 @@ static void npu_aqm_alloc_chunks(struct mtk_npu *n)
 	}
 	dev_info(n->dev, "AQM frames in DRAM: %pad, %pad\n", &n->aqm_chunk[0],
 		 &n->aqm_chunk[1]);
+
+	/* kept like the chunks: the program reads it with the same HPDMA */
+	n->aqm_done = dma_alloc_coherent(n->dev, sizeof(*n->aqm_done),
+					 &n->aqm_done_dma, GFP_KERNEL);
+	if (n->aqm_done && mtk_tops_set_tx_done(n->aqm_done)) {
+		dma_free_coherent(n->dev, sizeof(*n->aqm_done), n->aqm_done,
+				  n->aqm_done_dma);
+		n->aqm_done = NULL;
+	}
+	if (!n->aqm_done && aqm_sta_us)
+		dev_warn(n->dev, "AQM: no limit for a Wi-Fi station\n");
 	return;
 fail:
 	dev_warn(n->dev, "AQM: no DRAM chunks, frames in the packet SRAM\n");
