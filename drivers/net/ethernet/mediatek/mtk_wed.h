@@ -225,6 +225,8 @@ static inline void mtk_wed_fe_reset_complete(void)
 }
 #endif
 
+void mtk_wed_tx_done_show(struct mtk_wed_hw *hw, struct seq_file *s);
+
 #ifdef CONFIG_DEBUG_FS
 void mtk_wed_hw_add_debugfs(struct mtk_wed_hw *hw);
 #else

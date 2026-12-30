@@ -13,6 +13,7 @@
 #include <linux/of_reserved_mem.h>
 #include <linux/mfd/syscon.h>
 #include <linux/debugfs.h>
+#include <linux/soc/mediatek/mtk_tops.h>
 #include <linux/soc/mediatek/mtk_wed.h>
 #include <net/flow_offload.h>
 #include <net/pkt_cls.h>
@@ -50,6 +51,10 @@
 
 static struct mtk_wed_hw *hw_list[3];
 static DEFINE_MUTEX(hw_lock);
+/* protects tx_done, the page behind it and tx_done_tokens */
+static DEFINE_SPINLOCK(tx_done_lock);
+static struct mtk_tops_tx_done *tx_done;
+static u32 tx_done_tokens[2];		/* by WED, 0 while it is stopped */
 
 static int mtk_wed_get_region_resource(struct device_node *np,
 				       const char *name,
@@ -1087,8 +1092,111 @@ mtk_wed_check_wfdma_rx_fill(struct mtk_wed_device *dev,
 }
 
 static void
+mtk_wed_tx_done_write(int i)
+{
+	lockdep_assert_held(&tx_done_lock);
+
+	if (!tx_done || le32_to_cpu(tx_done->wed[i].tokens) == tx_done_tokens[i])
+		return;
+
+	WRITE_ONCE(tx_done->wed[i].tokens, 0);
+	WRITE_ONCE(tx_done->wed[i].used, 0);
+	if (tx_done_tokens[i])
+		le32_add_cpu(&tx_done->wed[i].starts, 1);
+	dma_wmb();
+	WRITE_ONCE(tx_done->wed[i].tokens, cpu_to_le32(tx_done_tokens[i]));
+}
+
+/* tell the TOPS program whether this WED takes frames */
+static void
+mtk_wed_tx_done_state(struct mtk_wed_device *dev, bool running)
+{
+	int i = dev->hw->index;
+
+	if (i >= ARRAY_SIZE(tx_done_tokens))
+		return;
+
+	spin_lock_bh(&tx_done_lock);
+	tx_done_tokens[i] = running ? dev->wlan.nbuf : 0;
+	mtk_wed_tx_done_write(i);
+	spin_unlock_bh(&tx_done_lock);
+}
+
+/**
+ * mtk_tops_set_tx_done - count what WED is done with
+ * @page: DMA memory that the program on the TOPS cores reads, or NULL: the page
+ *	  from before is not touched any more when this returns
+ */
+int mtk_tops_set_tx_done(struct mtk_tops_tx_done *page)
+{
+	int i, ret = 0;
+
+	spin_lock_bh(&tx_done_lock);
+	if (page && tx_done) {
+		ret = -EBUSY;
+	} else {
+		if (page)
+			memset(page, 0, sizeof(*page));
+		WRITE_ONCE(tx_done, page);
+		for (i = 0; i < ARRAY_SIZE(tx_done_tokens); i++)
+			mtk_wed_tx_done_write(i);
+	}
+	spin_unlock_bh(&tx_done_lock);
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(mtk_tops_set_tx_done);
+
+/* a TX free event of the WLAN chip has @count frames from the PPE to @wcid */
+static void
+mtk_wed_tx_done(struct mtk_wed_device *dev, u16 wcid, u32 count)
+{
+	int i = dev->hw->index;
+	u32 free;
+
+	if (!READ_ONCE(tx_done) || i >= ARRAY_SIZE(tx_done_tokens) ||
+	    wcid >= MTK_TOPS_TX_DONE_WCIDS)
+		return;
+
+	spin_lock_bh(&tx_done_lock);
+	if (tx_done && tx_done->wed[i].tokens) {
+		free = FIELD_GET(MTK_WED_TX_TKID_STATUS_FREE,
+				 wed_r32(dev, MTK_WED_TX_TKID_STATUS));
+		le32_add_cpu(&tx_done->done[wcid], count);
+		WRITE_ONCE(tx_done->wed[i].used,
+			   cpu_to_le32(dev->wlan.nbuf -
+				       min(free, dev->wlan.nbuf)));
+		dma_wmb();
+		le32_add_cpu(&tx_done->wed[i].events, 1);
+	}
+	spin_unlock_bh(&tx_done_lock);
+}
+
+/* debugfs: what mtk_wed_tx_done() counted. The wcids are those of both WEDs. */
+void mtk_wed_tx_done_show(struct mtk_wed_hw *hw, struct seq_file *s)
+{
+	int i = hw->index;
+
+	spin_lock_bh(&tx_done_lock);
+	if (tx_done && i < ARRAY_SIZE(tx_done->wed)) {
+		seq_printf(s, "tokens %u used %u events %u starts %u\n",
+			   le32_to_cpu(tx_done->wed[i].tokens),
+			   le32_to_cpu(tx_done->wed[i].used),
+			   le32_to_cpu(tx_done->wed[i].events),
+			   le32_to_cpu(tx_done->wed[i].starts));
+		for (i = 0; i < ARRAY_SIZE(tx_done->done); i++)
+			if (tx_done->done[i])
+				seq_printf(s, "wcid %d done %u\n", i,
+					   le32_to_cpu(tx_done->done[i]));
+	}
+	spin_unlock_bh(&tx_done_lock);
+}
+
+static void
 mtk_wed_dma_disable(struct mtk_wed_device *dev)
 {
+	mtk_wed_tx_done_state(dev, false);
+
 	wed_clr(dev, MTK_WED_WPDMA_GLO_CFG,
 		MTK_WED_WPDMA_GLO_CFG_TX_DRV_EN |
 		MTK_WED_WPDMA_GLO_CFG_RX_DRV_EN);
@@ -2557,6 +2665,7 @@ mtk_wed_start(struct mtk_wed_device *dev, u32 irq_mask)
 
 	mtk_wed_dma_enable(dev);
 	dev->running = true;
+	mtk_wed_tx_done_state(dev, true);
 }
 
 static int
@@ -2964,6 +3073,7 @@ void mtk_wed_add_hw(struct device_node *np, struct mtk_eth *eth,
 		.irq_set_mask = mtk_wed_irq_set_mask,
 		.detach = mtk_wed_detach,
 		.ppe_check = mtk_wed_ppe_check,
+		.tx_done = mtk_wed_tx_done,
 		.setup_tc = mtk_wed_setup_tc,
 		.start_hw_rro = mtk_wed_start_hw_rro,
 		.rro_rx_ring_setup = mtk_wed_rro_rx_ring_setup,
