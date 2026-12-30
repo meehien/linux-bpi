@@ -2,6 +2,7 @@
 #ifndef __LINUX_SOC_MEDIATEK_MTK_TOPS_H
 #define __LINUX_SOC_MEDIATEK_MTK_TOPS_H
 
+#include <linux/build_bug.h>
 #include <linux/kconfig.h>
 #include <linux/errno.h>
 #include <linux/notifier.h>
@@ -58,6 +59,41 @@ static inline int mtk_tops_unregister_notifier(struct notifier_block *nb)
 static inline int mtk_ppe_tops_steer_any(u16 ports, bool on)
 {
 	return -ENODEV;
+}
+#endif
+
+/*
+ * What the Wi-Fi chip is done with, for a program that limits what waits in it.
+ * A page of coherent memory, which mtk_eth_soc writes and the program reads:
+ * @tokens:	TX tokens of this WED, 0 while it is stopped
+ * @used:	those in use at the last TX free event for a frame from the PPE
+ * @events:	how many of these events there were, written last
+ * @starts:	how often this WED was started: the frames from before are gone
+ * @done:	by wcid, how many frames from the PPE the chip has sent or
+ *		dropped. Counts up from any value and wraps, also when the wcid
+ *		goes to another station.
+ */
+#define MTK_TOPS_TX_DONE_WCIDS	1008
+
+struct mtk_tops_tx_done {
+	struct {
+		__le32 tokens;
+		__le32 used;
+		__le32 events;
+		__le32 starts;
+	} wed[2];
+	__le32 rsv[8];
+	__le32 done[MTK_TOPS_TX_DONE_WCIDS];
+};
+static_assert(sizeof(struct mtk_tops_tx_done) == 4096);
+
+#if IS_REACHABLE(CONFIG_NET_MEDIATEK_SOC) && \
+	IS_ENABLED(CONFIG_NET_MEDIATEK_SOC_WED)
+int mtk_tops_set_tx_done(struct mtk_tops_tx_done *page);
+#else
+static inline int mtk_tops_set_tx_done(struct mtk_tops_tx_done *page)
+{
+	return page ? -ENODEV : 0;
 }
 #endif
 
