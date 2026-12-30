@@ -566,6 +566,18 @@ static void mtk_pcie_devices_power_down(struct mtk_gen3_pcie *pcie)
 	pci_pwrctrl_power_off_devices(pcie->dev);
 }
 
+static int mtk_pcie_get_controller_max_link_speed(struct mtk_gen3_pcie *pcie)
+{
+	u32 val;
+	int ret;
+
+	val = readl_relaxed(pcie->base + PCIE_BASE_CFG_REG);
+	val = FIELD_GET(PCIE_BASE_CFG_SPEED, val);
+	ret = fls(val);
+
+	return ret > 0 ? ret : -EINVAL;
+}
+
 static int mtk_pcie_startup_port(struct mtk_gen3_pcie *pcie)
 {
 	struct resource_entry *entry;
@@ -682,7 +694,12 @@ static int mtk_pcie_startup_port(struct mtk_gen3_pcie *pcie)
 		return 0;
 	}
 
-	pci_host_common_link_train_delay(pcie->max_link_speed);
+	/*
+	 * The delay is for every port that supports more than 5.0 GT/s, so
+	 * without a limit from the device tree the controller's maximum counts.
+	 */
+	pci_host_common_link_train_delay(pcie->max_link_speed ?:
+					 mtk_pcie_get_controller_max_link_speed(pcie));
 
 	return 0;
 }
@@ -1277,18 +1294,6 @@ static void mtk_pcie_power_down(struct mtk_gen3_pcie *pcie)
 	phy_exit(pcie->phy);
 	reset_control_bulk_assert(pcie->soc->phy_resets.num_resets,
 				  pcie->phy_resets);
-}
-
-static int mtk_pcie_get_controller_max_link_speed(struct mtk_gen3_pcie *pcie)
-{
-	u32 val;
-	int ret;
-
-	val = readl_relaxed(pcie->base + PCIE_BASE_CFG_REG);
-	val = FIELD_GET(PCIE_BASE_CFG_SPEED, val);
-	ret = fls(val);
-
-	return ret > 0 ? ret : -EINVAL;
 }
 
 static int mtk_pcie_setup(struct mtk_gen3_pcie *pcie)
