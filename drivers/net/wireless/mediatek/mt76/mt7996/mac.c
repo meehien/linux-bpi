@@ -2482,6 +2482,7 @@ static void
 mt7996_update_vif_beacon(void *priv, u8 *mac, struct ieee80211_vif *vif)
 {
 	struct mt7996_beacon_update_data *data = priv;
+	struct mt7996_vif *mvif = (struct mt7996_vif *)vif->drv_priv;
 	struct ieee80211_bss_conf *link_conf;
 	struct mt7996_dev *dev = data->phy->dev;
 	unsigned int link_id;
@@ -2498,6 +2499,13 @@ mt7996_update_vif_beacon(void *priv, u8 *mac, struct ieee80211_vif *vif)
 	for_each_vif_active_link(vif, link_conf, link_id) {
 		struct mt7996_vif_link *link;
 		struct mt7996_phy *link_phy;
+
+		/* After a full reset the firmware does not know the BSS until
+		 * mac80211 adds the link again. mac80211 enables the beacon
+		 * after that.
+		 */
+		if (!(mvif->mt76.valid_links & BIT(link_id)))
+			continue;
 
 		link = mt7996_vif_link(dev, vif, link_id);
 		if (!link)
